@@ -67,17 +67,16 @@ async function sharedUtilsBody() {
   return _sharedUtilsBody;
 }
 
-// Stand-ins for the module's static imports. The WASM path stays cold unless
-// a test passes `wasmUrl` (no chrome.runtime, no data-nullify-wasm attribute
-// otherwise), so the synchronous poison baseline is what gets exercised —
-// exactly the fresh document_start situation §4.30 describes. When a test does
-// arm the WASM path, `initWasmFromUrl` stays pending until the test calls
-// `releaseWasm()`, so "before ready" and "after ready" are deterministic.
+// The shield's only static import is shared-utils (inlined below). It carries
+// no WASM glue and no loader (REVIEW-2026-12 W3/W4); the stubs are a tripwire:
+// if the shield ever calls into a WASM entry point again, the test fails
+// loudly instead of silently passing through a no-op stand-in.
 const IMPORT_STUBS = `
-  const init = async () => {};
-  const process_youtube_player = (text) => text;
-  const sanitize_youtube_experiments = (text) => text;
-  const initWasmFromUrl = () => new Promise((resolve) => { globalThis.__releaseWasm = resolve; });
+  const __noWasm = (name) => () => { throw new Error('the shield must not use WASM: ' + name); };
+  const init = __noWasm('init');
+  const process_youtube_player = __noWasm('process_youtube_player');
+  const sanitize_youtube_experiments = __noWasm('sanitize_youtube_experiments');
+  const initWasmFromUrl = __noWasm('initWasmFromUrl');
 `;
 
 // The bundle is evaluated once per injection, and the shield is injected more
@@ -132,8 +131,6 @@ const DETECTOR_SNIPPET = `(() => {
   });
 })()`;
 
-// Lets the vm context's pending microtasks (the WASM bootstrap chain) drain.
-const flushAsync = () => new Promise((resolve) => setImmediate(resolve));
 
 function makeTimers() {
   let now = 0;
@@ -192,8 +189,8 @@ async function makeShieldHarness({
   visibilityState = 'visible',
   player = null,
   setup,
-  wasmUrl = null,
   fetchImpl = null,
+  elementClass = null,
 } = {}) {
   const timers = makeTimers();
   const observers = [];
@@ -260,7 +257,7 @@ async function makeShieldHarness({
   const documentStub = Object.assign(Object.create(DocumentStub.prototype), {
     visibilityState,
     documentElement: {
-      getAttribute: (name) => (name === 'data-nullify-wasm' ? wasmUrl : null),
+      getAttribute: () => null,
     },
     querySelector: (sel) => (sel === '#movie_player' ? currentPlayer : null),
     addEventListener: addListener(docListeners),
@@ -277,7 +274,7 @@ async function makeShieldHarness({
     cancelAnimationFrame: (id) => timers.clearTimeout(id),
     MutationObserver: MutationObserverStub,
     XMLHttpRequest: XMLHttpRequestStub,
-    Element: class Element {},
+    Element: elementClass || class Element {},
     Event: class Event {
       constructor(type) { this.type = type; }
     },
@@ -321,10 +318,6 @@ async function makeShieldHarness({
     originals,
     detect,
     before,
-    releaseWasm: async () => {
-      run('__releaseWasm && __releaseWasm()');
-      await flushAsync();
-    },
     timers,
     observers,
     playerObservers: () =>
@@ -350,7 +343,8 @@ async function makeShieldHarness({
 const trapProbe = (prop) => (h) =>
   h.run(`typeof Object.getOwnPropertyDescriptor(window, '${prop}')?.set === 'function'`);
 const LAYER_PROBES = {
-  'JSON.parse hook': (h) => h.run('JSON.parse(\'{"adPlacements":[1]}\').adPlacements === false'),
+  // Installed means the key is GONE (Y4): the previous generation left `false`.
+  'JSON.parse hook': (h) => h.run('!("adPlacements" in JSON.parse(\'{"adPlacements":[1]}\'))'),
   'fetch interceptor': (h) => h.run('window.fetch') !== h.originals.fetch,
   'XHR interceptor': (h) =>
     h.run('XMLHttpRequest.prototype.open') !== h.originals.xhrOpen
@@ -449,7 +443,7 @@ test('§4.12 (didn\'t re-break): a re-injection still installs when the page unh
 
   h.inject();
 
-  assert.equal(h.run('JSON.parse(\'{"adPlacements":[1]}\').adPlacements'), false,
+  assert.equal(h.run('"adPlacements" in JSON.parse(\'{"adPlacements":[1]}\')'), false,
     're-injection must re-install the JSON.parse hook');
 });
 
@@ -555,7 +549,7 @@ test('4.4: XMLHttpRequest is the platform constructor and instances have no own 
 
 test('4.4: no readable brand', async () => {
   const h = await makeShieldHarness();
-  assert.equal(h.run('JSON.parse(\'{"adPlacements":[1]}\').adPlacements'), false,
+  assert.equal(h.run('"adPlacements" in JSON.parse(\'{"adPlacements":[1]}\')'), false,
     'the JSON.parse hook must be installed for the brand probe to mean anything');
 
   assert.equal(h.run('Object.getOwnPropertySymbols(JSON.parse).length'), 0,
@@ -586,7 +580,8 @@ test('4.4: a second injection is still a no-op', async () => {
   })()`);
 
   const first = readPlayerText();
-  assert.ok(first.text.includes('"adPlacements":false'), 'the XHR text path must be scrubbing');
+  assert.ok(first.text.includes('"no_ads":') && !first.text.includes('"adPlacements"'),
+    'the XHR text path must be scrubbing');
   assert.ok(first.depth >= 1, 'the depth probe must see at least one interceptor layer');
 
   const SURFACES = {
@@ -607,7 +602,7 @@ test('4.4: a second injection is still a no-op', async () => {
   const second = readPlayerText();
   assert.equal(second.depth, first.depth,
     'a second injection must not add another interceptor layer (the probe count would double)');
-  assert.ok(second.text.includes('"adPlacements":false'));
+  assert.equal(second.text, first.text);
   for (const [key, expr] of entries) {
     assert.equal(h.run(`${expr} === __before.${key}`), true,
       `${expr} must keep its identity across a second injection`);
@@ -839,41 +834,6 @@ test('§4.25: the window.yt trap is transparent to the page', async () => {
   assert.equal(h.run('window.yt.config_.EXPERIMENT_FLAGS.web_enable_ad_signals'), false);
 });
 
-test('§4.25: the WASM-ready re-poison reaches a data_-backed store', async () => {
-  // The re-poison exists so the extra flags WASM covers land on the live
-  // config. It resolved `window.ytcfg?.config_`, so on a real page it had
-  // nothing to poison and the wasmReady callback was dead code.
-  const h = await makeShieldHarness({ wasmUrl: 'chrome-extension://stub/nullify_core_bg.wasm' });
-
-  h.run(`
-    window.ytcfg = {
-      data_: { EXPERIMENT_FLAGS: ${DIRTY_FLAGS} },
-      get(k) { return this.data_[k]; },
-    };
-  `);
-  assertFlagsPoisoned(h, 'window.ytcfg.data_.EXPERIMENT_FLAGS');
-
-  // The page re-dirties the flags after the synchronous belt has run.
-  h.run('window.ytcfg.data_.EXPERIMENT_FLAGS.web_enable_ad_signals = true;');
-
-  await h.releaseWasm();
-
-  assertFlagsPoisoned(h, 'window.ytcfg.data_.EXPERIMENT_FLAGS');
-});
-
-test('§4.25: the WASM-ready re-poison reaches a yt.config_-backed store', async () => {
-  const h = await makeShieldHarness({ wasmUrl: 'chrome-extension://stub/nullify_core_bg.wasm' });
-
-  h.run(`window.yt = { config_: { EXPERIMENT_FLAGS: ${DIRTY_FLAGS} } };`);
-  assertFlagsPoisoned(h, 'window.yt.config_.EXPERIMENT_FLAGS');
-
-  h.run('window.yt.config_.EXPERIMENT_FLAGS.web_disable_midroll_ads = false;');
-
-  await h.releaseWasm();
-
-  assertFlagsPoisoned(h, 'window.yt.config_.EXPERIMENT_FLAGS');
-});
-
 // ---------------------------------------------------------------------------
 // §5.32 — player poll must recover when a background tab becomes visible
 // ---------------------------------------------------------------------------
@@ -1042,7 +1002,8 @@ test('Gap 1: the Premium upsellDialogRenderer nag is neutralized', async () => {
     },
   });
 
-  assert.equal(parsed.auxiliaryUi.messageRenderers.upsellDialogRenderer, false);
+  assert.equal('upsellDialogRenderer' in parsed.auxiliaryUi.messageRenderers, false,
+    'the renderer is removed, not replaced with a placeholder (Y4)');
   assert.deepEqual(parsed.auxiliaryUi.messageRenderers.someOtherRenderer, { keep: true },
     'sibling renderers must survive');
 });
@@ -1057,8 +1018,7 @@ test('Gap 1: array-wrapped playerResponse ad payloads are neutralized', async ()
     { playerResponse: { streamingData: {} } },
   ]);
 
-  assert.equal(parsed[0].playerResponse.adPlacements, false);
-  assert.equal(parsed[0].playerResponse.adSlots, false);
+  assert.deepEqual(parsed[0].playerResponse, { streamingData: {} });
 });
 
 test('Gap 1: an ad payload nested under a recognised player envelope is reached', async () => {
@@ -1070,7 +1030,7 @@ test('Gap 1: an ad payload nested under a recognised player envelope is reached'
     playerResponse: { streamingData: {}, x: { adPlacements: [1] } },
   });
 
-  assert.equal(parsed.playerResponse.x.adPlacements, false);
+  assert.deepEqual(parsed.playerResponse.x, {});
 });
 
 test('Gap 1 (no over-reach): arbitrary page JSON is not deep-walked', async () => {
@@ -1121,7 +1081,7 @@ test('Gap 2: a /reel_watch_sequence response takes the deep player path', async 
 
   const parsed = await h.run('globalThis.__res.json()');
 
-  assert.equal(parsed.contents.nested.adPlacements, false,
+  assert.deepEqual(parsed.contents.nested, {},
     'Shorts sequence responses must be recognised as player-like and deep-pruned');
 });
 
@@ -1184,8 +1144,9 @@ test('Gap 3: a player fetch comes back with a scrubbed body', async () => {
   const response = await h.run(`window.fetch(${JSON.stringify(PLAYER_URL)})`);
   const text = await response.text();
 
-  assert.ok(text.includes('"adPlacements":false'),
+  assert.ok(text.includes('"no_ads":') && !text.includes('"adPlacements"'),
     'the fetch body must reach scrub() — it never did before');
+  assert.doesNotThrow(() => JSON.parse(text), 'a renamed key leaves the body valid JSON');
   assert.notEqual(response, recorder.lastResponse(),
     'a changed body means a rebuilt Response');
 });
@@ -1217,7 +1178,7 @@ test('Gap 3: .json() on the rebuilt Response still deep-prunes', async () => {
   const response = await h.run(`window.fetch(${JSON.stringify(PLAYER_URL)})`);
   const parsed = await response.json();
 
-  assert.equal(parsed.adPlacements, false);
+  assert.equal('adPlacements' in parsed, false);
   assert.deepEqual(parsed.streamingData.formats, [{ itag: 18 }],
     'playback data must survive the rewrite untouched');
 });
@@ -1317,4 +1278,192 @@ test('Gap 4: the shield itself never touches #player-ads', async () => {
   assert.equal(source.includes('player-ads'), false,
     'the shield must not query, hide or remove the bait element',
   );
+});
+
+// ---------------------------------------------------------------------------
+// docs/REVIEW-2026-12.md — Y1, Y4, Y5, W3/W4 and the observer cost.
+// Each of these failed against the previous shield.
+// ---------------------------------------------------------------------------
+
+/**
+ * A player whose ad state the test controls. `visible` are selectors that
+ * resolve to a visible element (non-zero box, displayed); everything else
+ * resolves to nothing, like a real player outside an ad break.
+ */
+function makeAdPlayer(h0, { classes = [], visible = [] } = {}) {
+  const state = { classes: new Set(classes), visible: new Set(visible), clicks: [] };
+  const video = {
+    muted: false,
+    playbackRate: 1,
+    duration: 600,
+    currentTime: 42,
+    buffered: { length: 0, end: () => 0 },
+  };
+  const player = {
+    id: 'movie_player',
+    classList: { contains: (name) => state.classes.has(name) },
+    querySelector: (sel) => (sel === 'video' ? video : null),
+    querySelectorAll: (sel) => {
+      const hit = [...state.visible].find((v) => sel.includes(v));
+      if (!hit) return [];
+      const el = Object.create(h0.ElementClass.prototype);
+      el.getBoundingClientRect = () => ({ width: 805, height: 453 });
+      el.click = () => state.clicks.push(hit);
+      return [el];
+    },
+  };
+  return { player, video, state };
+}
+
+/** A harness whose `Element` and `getComputedStyle` the player stub can satisfy. */
+async function makeSkipperHarness(options) {
+  class ElementClass {}
+  const holder = { ElementClass };
+  const built = makeAdPlayer(holder, options);
+  const h = await makeShieldHarness({
+    player: built.player,
+    setup: 'globalThis.getComputedStyle = () => ({ display: "block", visibility: "visible", opacity: "1" });',
+    elementClass: ElementClass,
+  });
+  return { h, ...built };
+}
+
+test('Y1: a visible ad container is not an ad — the content video is left alone', async () => {
+  // `.ytp-ad-module` is a permanent part of the player. A cosmetic exception
+  // rule made it visible, the shield read that as "ad showing", and the real
+  // video was muted and run at 16x until it stalled.
+  const { h, video } = await makeSkipperHarness({
+    visible: ['.ytp-ad-module', '.ytp-ad-text', '.ytp-ad-player-overlay'],
+  });
+  h.timers.advance(2000);
+
+  assert.deepEqual(
+    { muted: video.muted, playbackRate: video.playbackRate, currentTime: video.currentTime },
+    { muted: false, playbackRate: 1, currentTime: 42 });
+});
+
+test('Y1 (didn\'t re-break): a real ad is still sped through, and playback is restored after it', async () => {
+  const { h, video, state } = await makeSkipperHarness({ classes: ['ad-showing'] });
+  h.timers.advance(200);
+  assert.deepEqual({ muted: video.muted, playbackRate: video.playbackRate }, { muted: true, playbackRate: 16 });
+
+  state.classes.delete('ad-showing');
+  h.timers.advance(400);
+  assert.deepEqual({ muted: video.muted, playbackRate: video.playbackRate }, { muted: false, playbackRate: 1 },
+    'the user\'s own mute/rate come back when the ad ends');
+});
+
+test('Y1 (didn\'t re-break): a visible skip button is clicked instead of speeding through', async () => {
+  const { h, video, state } = await makeSkipperHarness({
+    classes: ['ad-interrupting'],
+    visible: ['.ytp-skip-ad-button'],
+  });
+  h.timers.advance(200);
+  assert.ok(state.clicks.length >= 1, 'the skip button must be clicked');
+  assert.deepEqual({ muted: video.muted, playbackRate: video.playbackRate }, { muted: false, playbackRate: 1 });
+});
+
+test('the ad skipper watches the player\'s own class attribute and nothing else', async () => {
+  // The previous `subtree` + `childList` + `style` observation fired on every
+  // progress-bar update of normal playback, each time scheduling a frame of
+  // selector queries, getComputedStyle and getBoundingClientRect.
+  const { h } = await makeSkipperHarness();
+  const [observer] = h.playerObservers();
+  assert.ok(observer, 'precondition: the player is observed');
+  const [{ options }] = observer.targets;
+  assert.deepEqual(JSON.parse(JSON.stringify(options)), { attributes: true, attributeFilter: ['class'] });
+});
+
+test('Y4: pruned payloads satisfy the expressions the live player runs on them', async () => {
+  // From player build e03ac44d (2026-12-25). `?.` and `??` only step around
+  // null/undefined, so the `false` the shield used to write reached `.some`.
+  const h = await makeShieldHarness();
+  const parsed = h.run(`JSON.parse('{"adSlots":[{"x":1}],"playerAds":[{"y":1}],"adPlacements":[{"z":1}]}')`);
+
+  assert.deepEqual(Object.keys(parsed), [], 'the keys are deleted, as uBO\'s json-prune does');
+  assert.doesNotThrow(() => {
+    const c = parsed.adSlots ?? [];
+    const e = parsed.playerAds ?? [];
+    void (e && e.length || c.length);
+    c.map((k) => k);
+    parsed.adSlots?.some((f) => f);
+    for (const b of parsed.adPlacements || []) void b;
+  });
+});
+
+test('Y4: the page\'s own player-response globals have their ad keys deleted on assignment', async () => {
+  const h = await makeShieldHarness();
+  h.run('window.ytInitialPlayerResponse = { streamingData: {}, adPlacements: [1], adSlots: [2], playerAds: [3] };');
+  assert.deepEqual(h.run('JSON.stringify(window.ytInitialPlayerResponse)'), '{"streamingData":{}}');
+});
+
+test('Y5: adBreakHeartbeatParams and adClientParams are left exactly as the server sent them', async () => {
+  const body = '{"playerResponse":{"streamingData":{},"adBreakHeartbeatParams":"Q0FB","x":{"adClientParams":{"isAd":false}}}}';
+  // The page's XHR, in place before the shield wraps it.
+  const h = await makeShieldHarness({
+    setup: RECORDING_XHR_SETUP.replaceAll(`'{"adPlacements":[1],"streamingData":{}}'`, JSON.stringify(body)),
+  });
+  h.run(`globalThis.__body = ${JSON.stringify(body)};`);
+  assert.equal(h.run('JSON.stringify(JSON.parse(__body))'), body);
+
+  const text = h.run(`(() => { const x = new XMLHttpRequest(); x.open('GET', ${JSON.stringify(PLAYER_XHR_URL)}); return x.responseText; })()`);
+  assert.equal(text, body, 'the text scrubber renames ad keys only');
+});
+
+const SHORTS_URL = 'https://www.youtube.com/youtubei/v1/reel_watch_sequence?prettyPrint=false';
+const shortsFeed = () => JSON.stringify({
+  entries: [shortsEntry('real1', false), shortsEntry('ad1', true), shortsEntry('real2', false)],
+});
+const shortsIds = (parsed) => parsed.entries.map((e) => e.command.reelWatchEndpoint.videoId);
+
+test('Y5: a Shorts ad reel is removed when the feed is read with response.json()', async () => {
+  // The real path. The deep key prune ran first and overwrote `adClientParams`
+  // — the very marker `entries.[-]…adClientParams.isAd` looks for — so the ad
+  // reel stayed in the feed. Only a bare JSON.parse (what the older tests
+  // exercised) ever removed it.
+  const h = await makeShieldHarness();
+  h.run(`
+    globalThis.__res = new Response(${JSON.stringify(shortsFeed())}, { status: 200, headers: { 'content-type': 'application/json' } });
+    Object.defineProperty(__res, 'url', { value: ${JSON.stringify(SHORTS_URL)} });
+  `);
+  const parsed = await h.run('__res.json()');
+  assert.deepEqual(shortsIds(parsed), ['real1', 'real2']);
+  assert.deepEqual(parsed.entries[0].command.reelWatchEndpoint.adClientParams, {},
+    'a real reel keeps its own adClientParams');
+});
+
+test('Y5: a Shorts ad reel is removed when the feed is read with fetch().text()', async () => {
+  // The string scrubber renamed `adClientParams` as well, so the parse that
+  // followed could no longer find the marker either.
+  const recorder = makeRecordingFetch(shortsFeed());
+  const h = await makeShieldHarness({ fetchImpl: recorder.impl });
+  const response = await h.run(`window.fetch(${JSON.stringify(SHORTS_URL)})`);
+  h.run(`globalThis.__text = ${JSON.stringify(await response.text())};`);
+  // Spread: the parsed array belongs to the vm realm.
+  assert.deepEqual([...shortsIds(h.run('JSON.parse(__text)'))], ['real1', 'real2']);
+});
+
+test('W3/W4: the shield source has no WASM import, bootstrap or DOM hand-off', async () => {
+  const source = await readFile(SHIELD_URL, 'utf8');
+  const imports = source.match(/^import\b[^;]*;/gm) || [];
+  assert.deepEqual(imports.map((line) => line.match(/from\s+'([^']+)'/)?.[1]), ['../scriptlets/shared-utils.js']);
+  assert.doesNotMatch(source, /data-nullify-wasm|initWasmFromUrl|process_youtube_player|sanitize_youtube_experiments/);
+  assert.doesNotMatch(source, /chrome\.runtime|getURL/, 'a MAIN-world script must not reach for the extension');
+});
+
+test('Y4 (didn\'t re-break): a previous-generation hook that writes `false` is installed over', async () => {
+  // An extension update with a YouTube tab open: the old shield is still in
+  // the page. Its behaviour no longer passes the idempotency probe, so the
+  // re-injection installs the current one rather than leaving `false` writes.
+  const h = await makeShieldHarness({
+    setup: `{
+      const nativeParse = JSON.parse;
+      JSON.parse = function (text, r) {
+        const v = nativeParse.call(this, text, r);
+        if (v && typeof v === 'object' && 'adPlacements' in v) v.adPlacements = false;
+        return v;
+      };
+    }`,
+  });
+  assert.equal(h.run('"adPlacements" in JSON.parse(\'{"adPlacements":[1]}\')'), false);
 });

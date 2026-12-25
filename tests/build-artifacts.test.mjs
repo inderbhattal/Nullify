@@ -42,13 +42,29 @@ test('connect-src explicitly allows every remote filter-list origin', () => {
   const listBlock = swSource.match(
     /const REMOTE_FILTER_LISTS = \[([\s\S]*?)\];/);
   assert.ok(listBlock, 'REMOTE_FILTER_LISTS not found in service-worker.js');
-  const swUrls = [...listBlock[1].matchAll(/url:\s*'(https:\/\/[^']+)'/g)]
-    .map((m) => m[1]);
-  assert.ok(swUrls.length > 0, 'REMOTE_FILTER_LISTS has no URLs');
+  // Network-only lists (URLhaus) ship as static DNR and are never fetched by
+  // the extension, so the policy must NOT carry their origin.
+  const networkOnlyBlock = swSource.match(
+    /const NETWORK_ONLY_LIST_IDS = new Set\(\[([^\]]*)\]\)/);
+  assert.ok(networkOnlyBlock, 'NETWORK_ONLY_LIST_IDS not found in service-worker.js');
+  const networkOnly = new Set(
+    [...networkOnlyBlock[1].matchAll(/'([\w-]+)'/g)].map((m) => m[1]));
+  const swEntries = [...listBlock[1].matchAll(/id:\s*'([\w-]+)',\s*url:\s*'(https:\/\/[^']+)'/g)]
+    .map((m) => ({ id: m[1], url: m[2] }));
+  assert.ok(swEntries.length > 0, 'REMOTE_FILTER_LISTS has no URLs');
+  const swUrls = swEntries.filter((e) => !networkOnly.has(e.id)).map((e) => e.url);
 
   // Build-time source of truth: the SRI lock over the same lists.
   const lock = readJson('scripts/filter-lists.lock.json');
-  const lockUrls = Object.values(lock).map((e) => e.url);
+  const lockUrls = Object.entries(lock)
+    .filter(([id]) => !networkOnly.has(id)).map(([, e]) => e.url);
+
+  for (const e of swEntries.filter((entry) => networkOnly.has(entry.id))) {
+    const origin = new URL(e.url).origin;
+    if ([...swUrls, ...lockUrls].some((u) => new URL(u).origin === origin)) continue;
+    assert.equal(allowedOrigins.has(origin), false,
+      `connect-src admits ${origin}, which only the never-fetched ${e.id} list uses`);
+  }
 
   for (const url of [...swUrls, ...lockUrls]) {
     const origin = new URL(url).origin;
@@ -120,10 +136,32 @@ test('system-unbreak rule ids are unique', () => {
 // webpack.config.js — splitChunks must exclude content scripts (§5.51)
 // ---------------------------------------------------------------------------
 
+// The config is a function of `--mode` (REVIEW-2026-12 W2), so every test
+// below asks for the mode it means; anything structural must hold in both.
+async function webpackConfigs() {
+  const { default: makeConfig } = await import('../webpack.config.js');
+  assert.equal(typeof makeConfig, 'function', 'webpack.config.js exports (env, argv) => config');
+  return ['production', 'development'].map((mode) => [mode, makeConfig({}, { mode })]);
+}
+
+test('W2: a development build is not eval-wrapped', async () => {
+  // webpack's development default devtool is `eval`. The extension CSP
+  // (`script-src 'self' 'wasm-unsafe-eval'`) forbids eval, so `npm run dev`
+  // produced a service worker that registered no listeners and content
+  // scripts that did nothing.
+  for (const [mode, config] of await webpackConfigs()) {
+    assert.ok(config.devtool === false || typeof config.devtool === 'string',
+      `${mode}: devtool must be set explicitly, never left to webpack's default`);
+    assert.doesNotMatch(String(config.devtool), /eval/, `${mode}: devtool must not use eval`);
+  }
+  const manifest = readJson('manifest.json');
+  assert.doesNotMatch(manifest.content_security_policy.extension_pages, /'unsafe-eval'/,
+    'precondition: the extension CSP still forbids eval');
+});
+
 test('splitChunks is off: no bundle here can load a shared chunk', async () => {
-  const { default: config } = await import('../webpack.config.js');
-  assert.equal(
-    config.optimization?.splitChunks, false,
+  for (const [mode, config] of await webpackConfigs()) assert.equal(
+    config.optimization?.splitChunks, false, `${mode}: ` +
     'no entry can load a shared chunk — the SW, the content scripts and the '
     + 'MAIN-world bundle have no chunk-loading runtime, and popup.html and '
     + 'options.html each load exactly one script by name (§9.15)');
@@ -355,17 +393,22 @@ test('the release build compiles rules offline from committed snapshots', () => 
 // WASM web-accessible resource carries a per-session URL (§4.13)
 // ---------------------------------------------------------------------------
 
-test('the WASM blob is exposed through a dynamic, per-session URL', () => {
-  // exposeYouTubeWasmUrl() publishes this URL into every YouTube page before
-  // the allowlist is even known. Without use_dynamic_url it is
-  // chrome-extension://<stable-extension-id>/… — a one-line fingerprint.
+test('W3: the WASM blob is not web-accessible, and no page-side bundle asks for it', () => {
+  // The YouTube shield used to fetch the core from inside the page, which
+  // needed the binary exposed to <all_urls> and its URL written into the
+  // page's DOM. The shield carries no WASM now, so neither exists: only the
+  // service worker (same origin) loads the binary.
   const manifest = readJson('manifest.json');
   const entries = manifest.web_accessible_resources || [];
   const wasmEntries = entries.filter((e) =>
-    (e.resources || []).some((r) => r.endsWith('nullify_core_bg.wasm')));
-  assert.equal(wasmEntries.length, 1, 'the wasm blob must be declared exactly once');
-  assert.equal(wasmEntries[0].use_dynamic_url, true);
-  assert.deepEqual(wasmEntries[0].matches, ['<all_urls>']);
+    (e.resources || []).some((r) => r.endsWith('.wasm')));
+  assert.deepEqual(wasmEntries, [], 'no .wasm may be web-accessible');
+
+  for (const file of ['src/content/youtube-shield.js', 'src/content/content-main.js']) {
+    const source = fs.readFileSync(path.join(ROOT, file), 'utf8');
+    assert.doesNotMatch(source, /^import\b[^;]*\bwasm\b/m, `${file} must not import the WASM glue or loader`);
+    assert.doesNotMatch(source, /data-nullify-wasm|nullify_core_bg/, `${file} must not hand a WASM URL to the page`);
+  }
 });
 
 test('all three engines agree on the runtime allowlist band', async () => {
@@ -678,7 +721,7 @@ test('9.14: every CopyWebpackPlugin target is relative to output.path', async ()
   // into the repo's own dist/ — overwriting the WASM file a loaded unpacked
   // extension is running, while dist/service-worker.js kept the old glue. It
   // was invisible for as long as the two copies happened to be byte-identical.
-  const { default: config } = await import('../webpack.config.js');
+  const [[, config]] = await webpackConfigs();
   const copyPlugins = (config.plugins || []).filter(
     (p) => p?.constructor?.name === 'CopyPlugin' || p?.constructor?.name === 'CopyWebpackPlugin');
   assert.ok(copyPlugins.length > 0, 'precondition: the config still copies files');

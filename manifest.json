@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Nullify",
-  "version": "4.11.1",
+  "version": "4.12.0",
   "minimum_chrome_version": "120",
   "description": "Nullify — reduce ads to nothing. A powerful, privacy-focused ad blocker built on Manifest V3.",
   "author": "Nullify",
@@ -147,18 +147,9 @@
       "matches": [
         "<all_urls>"
       ]
-    },
-    {
-      "resources": [
-        "dist/nullify_core_bg.wasm"
-      ],
-      "matches": [
-        "<all_urls>"
-      ],
-      "use_dynamic_url": true
     }
   ],
   "content_security_policy": {
-    "extension_pages": "default-src 'self'; connect-src 'self' https://easylist.to https://raw.githubusercontent.com https://malware-filter.gitlab.io; script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"
+    "extension_pages": "default-src 'self'; connect-src 'self' https://easylist.to https://raw.githubusercontent.com; script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"
   }
 }

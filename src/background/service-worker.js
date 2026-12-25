@@ -73,7 +73,9 @@ import {
 import {RulesDB} from '../shared/db.js';
 import {BloomFilter} from '../shared/bloom.js';
 import {fetchAndExpand, parseFilterList, parseExpiresHeader, COSMETIC_SCOPE_OPTIONS} from '../shared/filter-parser.js';
-import { normalizeAllowlist, normalizeHostname, isValidAllowlistDomain } from '../shared/hostname.js';
+import {
+  entityKeys, isValidAllowlistDomain, normalizeAllowlist, normalizeHostname, scopeCoversHostname,
+} from '../shared/hostname.js';
 import { ancestorDomains, isPublicSuffix } from '../shared/psl.js';
 import { encodeBinaryRules } from '../shared/rule-transport.js';
 import { applyScriptletExceptions } from '../shared/filter-syntax.js';
@@ -117,6 +119,12 @@ const REMOTE_FILTER_LISTS = [
   { id: 'ubo-filters', url: 'https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters.txt' },
   { id: 'ubo-unbreak', url: 'https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/unbreak.txt' },
   { id: 'annoyances',  url: 'https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/annoyances.txt' },
+  // In NETWORK_ONLY_LIST_IDS: URLhaus is a pure URL blocklist — no cosmetic or scriptlet
+  // line in it. Its rules ship as static DNR; the runtime refresh, which keeps
+  // only cosmetic/scriptlet rules, has nothing to take from it. Fetching it
+  // anyway downloaded up to 16 MB of a ~33 MB file on every refresh, failed
+  // the byte budget, logged an error, and (having stored no meta) retried on
+  // the next alarm.
   { id: 'malware',     url: 'https://malware-filter.gitlab.io/malware-filter/urlhaus-filter-online.txt' },
   { id: 'anti-adblock',url: 'https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/badware.txt' },
   { id: 'ubo-cookie-annoyances', url: 'https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/annoyances-cookies.txt' },
@@ -128,6 +136,9 @@ const REMOTE_FILTER_LISTS = [
   { id: 'ubo-quick-fixes', url: 'https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/quick-fixes.txt' },
 ];
 const REMOTE_FILTER_LIST_IDS = REMOTE_FILTER_LISTS.map((list) => list.id);
+/** The lists the runtime refresh actually downloads. */
+const NETWORK_ONLY_LIST_IDS = new Set(['malware']);
+const REFRESHABLE_FILTER_LISTS = REMOTE_FILTER_LISTS.filter((list) => !NETWORK_ONLY_LIST_IDS.has(list.id));
 const ALL_KNOWN_LIST_IDS = [
   'system-unbreak',
   ...REMOTE_FILTER_LIST_IDS,
@@ -147,6 +158,28 @@ function runtimeAssetCandidates(filename) {
   }));
 }
 
+/**
+ * Is this failure "the binary does not belong to this JavaScript"?
+ *
+ * The wasm-bindgen glue is compiled into this bundle; the `.wasm` it drives is
+ * a separate file read from disk when the worker starts. Rebuild `dist/`
+ * without reloading the extension and Chrome keeps running the old worker
+ * script next to a new binary whose import names no longer match:
+ *
+ *   LinkError: WebAssembly.instantiate(): Import #17 "./nullify_core_bg.js"
+ *   "__wbg_now_…": function import requires a callable
+ *
+ * (REVIEW-2026-12 W1.) The generic "failed to initialize" report said nothing
+ * about why or what to do; this failure has exactly one remedy, so the message
+ * names it.
+ */
+function isWasmBuildMismatch(err) {
+  const WA = globalThis.WebAssembly;
+  if (WA && (err instanceof WA.LinkError || err instanceof WA.CompileError)) return true;
+  return /LinkError|CompileError|function import requires a callable|expected magic word/i
+    .test(`${err?.name || ''} ${err?.message || ''}`);
+}
+
 async function initWasmFromRuntimeAsset(initFn, filename) {
   const failures = [];
   for (const candidate of runtimeAssetCandidates(filename)) {
@@ -154,6 +187,15 @@ async function initWasmFromRuntimeAsset(initFn, filename) {
       await initWasmFromUrl(initFn, candidate.url);
       return candidate;
     } catch (err) {
+      if (isWasmBuildMismatch(err)) {
+        // No point trying the other path: it is the same build on disk.
+        throw new Error(
+          `${candidate.path} does not match this build's JavaScript ` +
+          `(${err?.name || 'Error'}: ${err?.message || String(err)}). ` +
+          'The extension\'s files changed on disk after it was loaded — ' +
+          'reload the extension from chrome://extensions.'
+        );
+      }
       failures.push(`${candidate.path}: ${err?.message || String(err)}`);
     }
   }
@@ -180,6 +222,10 @@ let cachedSettings = null;
 let cachedAllowlist = new Set();
 let cachedGenericCss = null;
 let cachedGenericProceduralRules = [];
+// Generic selectors that at least one site excepts. They are kept OUT of the
+// shared generic sheet and applied per page instead — see
+// publishGenericCosmetics().
+let cachedGenericExceptionProne = [];
 let cachedGenericCosmeticExcludedDomains = [];
 let domainRulesCache = new Map(); // hostname -> packaged page bundle (LRU, max 100 entries)
 const _inFlightRules = new Map();
@@ -230,7 +276,11 @@ const STATS_CLEANUP_INTERVAL_MINUTES = 30;
 // A1c): release 1 shipped fixed compilers (B1, C1a/C1b, A1b) with unchanged
 // vendored snapshots, so without the bump the hash — and every cached cssText
 // carrying what the pre-fix engines emitted — would have survived the update.
-const RULE_DATA_SCHEMA_VERSION = 4;
+// 4 → 5 (REVIEW-2026-12 Y1/C1): generic selectors that any site excepts moved
+// out of the shared generic sheet into the page bundles. Stored generic CSS and
+// page bundles from 4 still carry `revert` exception rules, so they must be
+// rebuilt rather than reused.
+const RULE_DATA_SCHEMA_VERSION = 5;
 
 // ---------------------------------------------------------------------------
 // Feature flags (REMEDIATION-2026-09 §2 conventions). One storage key,
@@ -238,17 +288,22 @@ const RULE_DATA_SCHEMA_VERSION = 4;
 // or absent read yields the defaults below. A flag ships OFF in the release
 // that introduces it and ON in the next — a one-line flip here.
 //
+// All five below shipped OFF in v4.9.0/v4.10.0 and are ON as of the release
+// after v4.11.1 (REVIEW-2026-12): nothing ever wrote the storage key, so until
+// the flip none of these fixes ran for any user. A stored `false` still
+// switches one off.
+//
 // `isFeatureEnabled` is synchronous so the paths that consume a flag never
 // await storage. The cache is filled once by `ensureFeatureFlagsLoaded()`
 // (stage 1 of every boot, before the rule-data merge that consumes it) and
 // re-read by `refreshMemoryCache()` on every wake.
 // ---------------------------------------------------------------------------
 const FEATURE_DEFAULTS = Object.freeze({
-  refreshCadenceV2: false, // §4.5 — A2a: Expires-driven refresh cadence
-  rulesetDeltaApply: false, // §5.1 — A2b: apply only the static-ruleset delta
-  privacyRulesDiff: false, // §5.2 — A2c: write only the privacy rules that changed
-  singleCssInjection: false, // §5.11 — A2f: report the early CSS so the content script can skip its copy
-  shieldNoReinject: false, // §5.18 — F2/A2g: do not re-inject an unchanged shield registration
+  refreshCadenceV2: true, // §4.5 — A2a: Expires-driven refresh cadence
+  rulesetDeltaApply: true, // §5.1 — A2b: apply only the static-ruleset delta
+  privacyRulesDiff: true, // §5.2 — A2c: write only the privacy rules that changed
+  singleCssInjection: true, // §5.11 — A2f: report the early CSS so the content script can skip its copy
+  shieldNoReinject: true, // §5.18 — F2/A2g: do not re-inject an unchanged shield registration
 });
 let cachedFeatureFlags = { ...FEATURE_DEFAULTS };
 let _featureFlagsPromise = null;
@@ -972,16 +1027,32 @@ let _cssBuilderOverride = null;
  * whole rule for one selector it cannot parse, so selectors that must not
  * void each other are built at 1 (PICKER-2026-09 SW3).
  */
+/**
+ * An exception (`site#@#selector`, a `~site` exclusion, a user `#@#`) is
+ * honoured by leaving the selector OUT of the hide CSS — never by a rule that
+ * un-hides it (REVIEW-2026-12 Y1/C1). The previous design injected
+ * `selector { display: revert !important }` from the USER origin. `revert`
+ * there does not mean "ignore our hide rule"; it rolls the property back to
+ * the user-agent default and discards the *site's own* CSS along with ours.
+ * On YouTube that forced the player's ad container (`.video-ads`, hidden by
+ * YouTube's stylesheet whenever no ad is playing) to `display:block`, which
+ * the shield then read as a running ad. `exceptionCss` is kept in the bundle
+ * shape, always empty; `rules.exceptions` still reaches the procedural engine.
+ */
 function buildPageBundle(rawRules, cssChunkSize = 150) {
   const buildWithWasm = _pageBundleBuilderOverride || (wasmReady ? build_page_bundle : null);
   if (buildWithWasm) {
     try {
-      return buildWithWasm(
+      const bundle = buildWithWasm(
         rawRules.generic || [],
         rawRules.domainSpecific || [],
         rawRules.exceptions || [],
         cssChunkSize
       );
+      // The core still computes a `revert` sheet for the exception list; it is
+      // never applied. The subtraction inside it is what honours an exception.
+      if (bundle && typeof bundle === 'object') bundle.exceptionCss = '';
+      return bundle;
     } catch (err) {
       console.error('[Nullify] WASM page bundle build failed:', err);
     }
@@ -1015,10 +1086,6 @@ function buildPageBundle(rawRules, cssChunkSize = 150) {
         : buildCssFromSelectorList(cssSelectors, 'display: none !important; visibility: hidden !important;'))
     : '';
 
-  const exceptionCss = exceptions.length > 0
-    ? buildCssFromSelectorList(exceptions, 'display: revert !important; visibility: revert !important;')
-    : '';
-
   let cosmeticRulesBinary = null;
   if (wasmReady) {
     try {
@@ -1035,9 +1102,83 @@ function buildPageBundle(rawRules, cssChunkSize = 150) {
   return {
     rules,
     cssText,
-    exceptionCss,
+    exceptionCss: '',
     cosmeticRulesBinary,
   };
+}
+
+const EXCEPTION_RULE_PREFIX = '__exception__';
+
+/**
+ * Every selector that some page excepts: list `#@#` rules and `~domain`
+ * exclusions (both stored as `__exception__`-prefixed entries in the per-domain
+ * rule map) plus the user's own exceptions.
+ */
+function collectExceptionSelectors(domainRuleMap, userCosmeticRules) {
+  const selectors = new Set();
+  const add = (selector) => {
+    if (typeof selector === 'string' && selector.trim()) selectors.add(selector.trim());
+  };
+  for (const rules of Object.values(domainRuleMap || {})) {
+    for (const rule of rules || []) {
+      if (typeof rule === 'string' && rule.startsWith(EXCEPTION_RULE_PREFIX)) {
+        add(rule.slice(EXCEPTION_RULE_PREFIX.length));
+      }
+    }
+  }
+  for (const selector of userCosmeticRules?.genericExceptions || []) add(selector);
+  for (const list of Object.values(userCosmeticRules?.domainExceptions || {})) {
+    for (const selector of list || []) add(selector);
+  }
+  return selectors;
+}
+
+/** The user's exception selectors, in a stable order, for change detection. */
+function userExceptionSelectorList(userCosmeticRules) {
+  return [...collectExceptionSelectors(null, userCosmeticRules)].sort();
+}
+
+/**
+ * Split the generic selectors into the shared sheet and the "exception-prone"
+ * remainder, build the shared sheet, and persist both.
+ *
+ * The shared generic sheet is one stylesheet inserted into every page, so a
+ * selector in it cannot be left out for one site. Any generic selector that
+ * some site excepts is therefore removed from it here and handed to
+ * `getCosmeticBundleForPage`, which adds it to each page's own CSS unless that
+ * page excepts it. With the vendored lists that is a few hundred of ~13,900
+ * generic selectors, so every page bundle carries them.
+ *
+ * The user's exceptions are part of the split, and the list of them the split
+ * was computed with is stored alongside it: `_applyUserFiltersNow` compares
+ * against that to decide whether an edit needs the split redone.
+ */
+async function publishGenericCosmetics(genericSelectors, domainRuleMap) {
+  // Lenient: an unreadable user-rule store only means the user's exceptions
+  // are not part of this split; the next user-filter apply redoes it.
+  const userCosmeticRules = await getStorageOrDefault(StorageKeys.USER_COSMETIC_RULES, {});
+  const excepted = collectExceptionSelectors(domainRuleMap, userCosmeticRules);
+
+  const shared = [];
+  const exceptionProne = [];
+  for (const selector of genericSelectors || []) {
+    if (typeof selector !== 'string') continue;
+    (excepted.has(selector.trim()) ? exceptionProne : shared).push(selector);
+  }
+
+  const genericBundle = buildPageBundle({ generic: shared, domainSpecific: [], exceptions: [] });
+  cachedGenericCss = genericBundle.cssText || null;
+  cachedGenericProceduralRules = genericBundle.rules?.domainSpecific || [];
+  cachedGenericExceptionProne = exceptionProne;
+
+  await Promise.all([
+    setStorage(StorageKeys.GENERIC_CSS, cachedGenericCss || ''),
+    setStorage(StorageKeys.GENERIC_PROCEDURAL_RULES, cachedGenericProceduralRules),
+    setStorage(StorageKeys.GENERIC_EXCEPTION_PRONE, {
+      selectors: exceptionProne,
+      userExceptions: userExceptionSelectorList(userCosmeticRules),
+    }),
+  ]);
 }
 
 function normalizeStoredBundle(bundle) {
@@ -1120,7 +1261,7 @@ function isListWithinExpiresWindow(entry, now) {
 /** clamp(min over the remote lists of (expiresMinutes ?? 1440), 120, 1440). */
 function filterUpdatePeriodMinutes(meta) {
   let shortest = CONFIG.FILTER_UPDATE_INTERVAL_MINUTES;
-  for (const list of REMOTE_FILTER_LISTS) {
+  for (const list of REFRESHABLE_FILTER_LISTS) {
     const declared = meta?.[list.id]?.expiresMinutes;
     if (Number.isFinite(declared) && declared > 0) shortest = Math.min(shortest, declared);
   }
@@ -1144,7 +1285,7 @@ async function fetchAndStoreRemoteFilterSources({ force = false } = {}) {
   const skippedFresh = [];
   const fetchedMeta = {};
 
-  for (const list of REMOTE_FILTER_LISTS) {
+  for (const list of REFRESHABLE_FILTER_LISTS) {
     if (meta && !force && isListWithinExpiresWindow(meta[list.id], Date.now())) {
       skippedFresh.push(list.id);
       continue;
@@ -1307,18 +1448,14 @@ async function rebuildActiveRuleIndexFromStoredSources() {
   }
   await setStorage(StorageKeys.BLOOM_FILTER, bloomData);
 
-  const genericBundle = buildPageBundle({
-    generic: merged.cosmetic.generic || [],
-    domainSpecific: [],
-    exceptions: [],
-  });
-  cachedGenericCss = genericBundle.cssText || null;
-  cachedGenericProceduralRules = genericBundle.rules?.domainSpecific || [];
-  await Promise.all([
-    setStorage(StorageKeys.GENERIC_CSS, cachedGenericCss || ''),
-    setStorage(StorageKeys.GENERIC_PROCEDURAL_RULES, cachedGenericProceduralRules),
-    setStorage(StorageKeys.GENERIC_COSMETIC_EXCLUDED_DOMAINS, cachedGenericCosmeticExcludedDomains),
-  ]);
+  await publishGenericCosmetics(
+    merged.cosmetic.generic || [],
+    merged.cosmetic.domainSpecific || {}
+  );
+  await setStorage(
+    StorageKeys.GENERIC_COSMETIC_EXCLUDED_DOMAINS,
+    cachedGenericCosmeticExcludedDomains
+  );
 
   domainRulesCache.clear();
   _inFlightRules.clear();
@@ -1672,14 +1809,26 @@ function ensureBackgroundSetup() {
     const data = await getStorageBulkOrEmpty([
       StorageKeys.USER_FILTERS,
       StorageKeys.USER_FILTERS_APPLIED,
+      StorageKeys.USER_FILTERS_APPLIED_ENGINE,
     ]);
     const userFilters = data[StorageKeys.USER_FILTERS] || '';
     const appliedUserFilters = data[StorageKeys.USER_FILTERS_APPLIED] || '';
+    // Filters last compiled by the JS fallback are a degraded copy: it drops
+    // `$domain`/`$important` lines and every `##+js()` line. The "applied"
+    // marker alone would keep that copy forever, so redo the apply the first
+    // time the real compiler is available again (REVIEW-2026-12 W5). A failed
+    // read leaves the engine key absent, which reads as "not the fallback":
+    // the lenient skip above is unchanged.
+    const compiledByFallback =
+      data[StorageKeys.USER_FILTERS_APPLIED_ENGINE] === USER_FILTER_ENGINE_FALLBACK;
+    const needsApply =
+      userFilters !== appliedUserFilters ||
+      (compiledByFallback && isUserFilterCompilerAvailable() && userFilters.trim() !== '');
 
     await Promise.all([
-      userFilters === appliedUserFilters
-        ? Promise.resolve({ network: 0, cosmetic: 0 })
-        : applyUserFilters(userFilters),
+      needsApply
+        ? applyUserFilters(userFilters)
+        : Promise.resolve({ network: 0, cosmetic: 0 }),
       applyPrivacySettings(),
       applyRulesets(),
       scheduleFilterUpdateAlarm(),
@@ -1860,6 +2009,7 @@ async function refreshMemoryCache() {
       StorageKeys.ALLOWLIST,
       StorageKeys.GENERIC_CSS,
       StorageKeys.GENERIC_PROCEDURAL_RULES,
+      StorageKeys.GENERIC_EXCEPTION_PRONE,
       StorageKeys.GENERIC_COSMETIC_EXCLUDED_DOMAINS,
       StorageKeys.FEATURE_FLAGS,
     ]);
@@ -1926,6 +2076,8 @@ async function refreshMemoryCache() {
   cachedGenericProceduralRules = Array.isArray(data[StorageKeys.GENERIC_PROCEDURAL_RULES])
     ? data[StorageKeys.GENERIC_PROCEDURAL_RULES]
     : [];
+  const exceptionProne = data[StorageKeys.GENERIC_EXCEPTION_PRONE]?.selectors;
+  cachedGenericExceptionProne = Array.isArray(exceptionProne) ? exceptionProne : [];
   cachedGenericCosmeticExcludedDomains = Array.isArray(data[StorageKeys.GENERIC_COSMETIC_EXCLUDED_DOMAINS])
     ? data[StorageKeys.GENERIC_COSMETIC_EXCLUDED_DOMAINS]
     : [];
@@ -2111,19 +2263,12 @@ async function ingestLegacyRules() {
       await setStorage(StorageKeys.BLOOM_FILTER, bloom.serialize());
     }
 
-    const genericBundle = buildPageBundle({
-      generic: cosData.generic || [],
-      domainSpecific: [],
-      exceptions: [],
-    });
-    cachedGenericCss = genericBundle.cssText || null;
-    cachedGenericProceduralRules = genericBundle.rules?.domainSpecific || [];
+    await publishGenericCosmetics(cosData.generic || [], domainSpecificRules);
     cachedGenericCosmeticExcludedDomains = dedupeGeneratedDomains(cosData.genericExcludedDomains);
-    await Promise.all([
-      setStorage(StorageKeys.GENERIC_CSS, cachedGenericCss || ''),
-      setStorage(StorageKeys.GENERIC_PROCEDURAL_RULES, cachedGenericProceduralRules),
-      setStorage(StorageKeys.GENERIC_COSMETIC_EXCLUDED_DOMAINS, cachedGenericCosmeticExcludedDomains),
-    ]);
+    await setStorage(
+      StorageKeys.GENERIC_COSMETIC_EXCLUDED_DOMAINS,
+      cachedGenericCosmeticExcludedDomains
+    );
 
     await setStorage(StorageKeys.COSMETIC_RULES_VERSION, Date.now());
     log('[AdBlock] Rule indexing and Bloom Filter build complete');
@@ -2215,7 +2360,21 @@ function applyPrivacySettings() {
 }
 
 async function _applyPrivacySettingsNow() {
-  const settings = await getStorageOrDefault(StorageKeys.SETTINGS, {});
+  // Strict read (REVIEW-2026-12): everything below treats an absent key as
+  // "on" (`!== false`), so a FAILED read used to look like factory defaults —
+  // one transient storage fault re-added every header/upgrade/referrer rule
+  // the user had switched off, dropped their persona rule and re-set the
+  // browser privacy controls, while the stored settings (and so the options
+  // page) still said off. A failed read now changes nothing; the rules already
+  // in place stay as they are and the next start or settings change retries.
+  let settings;
+  try {
+    settings = (await getStorage(StorageKeys.SETTINGS)) || {};
+  } catch (err) {
+    if (!(err instanceof StorageReadError)) throw err;
+    reportError('applyPrivacySettings:storageRead', err);
+    return;
+  }
 
   // Block WebRTC IP leaks
   if (chrome.privacy?.network?.webRTCIPHandlingPolicy) {
@@ -2238,12 +2397,26 @@ async function _applyPrivacySettingsNow() {
   }
 
   // Block third-party cookies (thirdPartyCookiesAllowed removed in Chrome 112)
-  if (chrome.privacy?.websites?.thirdPartyCookiesAllowed) {
+  //
+  // Off means "leave the browser's own setting alone", exactly like the two
+  // controls above — so it releases control with `clear()`. It used to call
+  // `set({ value: true })` on every worker start, which FORCED third-party
+  // cookies on and overrode a user who blocks them in Chrome's settings
+  // (REVIEW-2026-12 P1).
+  const thirdPartyCookies = chrome.privacy?.websites?.thirdPartyCookiesAllowed;
+  if (thirdPartyCookies) {
     await new Promise((resolve) => {
-      chrome.privacy.websites.thirdPartyCookiesAllowed.set(
-        { value: !settings.blockThirdPartyCookies },
-        () => resolve()
-      );
+      try {
+        if (settings.blockThirdPartyCookies === true) {
+          thirdPartyCookies.set({ value: false }, () => { void chrome.runtime.lastError; resolve(); });
+        } else if (typeof thirdPartyCookies.clear === 'function') {
+          thirdPartyCookies.clear({}, () => { void chrome.runtime.lastError; resolve(); });
+        } else {
+          resolve();
+        }
+      } catch {
+        resolve();
+      }
     });
   }
 
@@ -2652,7 +2825,7 @@ async function checkFilterListUpdates({ force = false } = {}) {
     const { updated, updatedLists, skippedFresh, meta } =
       await fetchAndStoreRemoteFilterSources({ force });
     if (!updated) {
-      if (skippedFresh.length > 0 && skippedFresh.length === REMOTE_FILTER_LISTS.length) {
+      if (skippedFresh.length > 0 && skippedFresh.length === REFRESHABLE_FILTER_LISTS.length) {
         // Alarm path only (force never skips): nothing was due, nothing failed.
         log('[AdBlock] Every filter list is inside its Expires window; nothing to refresh');
         return { ok: true, updatedLists: [], skippedFresh };
@@ -3124,6 +3297,43 @@ let _compileUserFiltersOverride = null;
  * outcome (e.g. the critical-path guard deliberately dropped every line) and
  * must not be resurrected by the less careful JS parser.
  */
+// Which compiler produced the stored user-filter state (REVIEW-2026-12 W5).
+const USER_FILTER_ENGINE_WASM = 'wasm';
+const USER_FILTER_ENGINE_FALLBACK = 'js';
+
+/** True when the real (WASM) user-filter compiler can be called. */
+function isUserFilterCompilerAvailable() {
+  return !!(_compileUserFiltersOverride || wasmReady);
+}
+
+// How long a user-filter apply waits for a WASM init that is still in flight.
+// The binary is a local extension file, so this is normally a few
+// milliseconds; the bound only stops a wedged init from wedging every save.
+const WASM_INIT_WAIT_MS = 5000;
+
+/**
+ * Let an in-flight WASM init finish before compiling user filters.
+ *
+ * A message that WAKES the worker (the picker's save, Apply on the options
+ * page) is dispatched while the async init is still fetching the binary. The
+ * compile then found `wasmReady === false`, took the JS fallback — which drops
+ * every `$domain=`/`$third-party`/`$important` line and every `##+js()` line
+ * — and certified the result as applied. Never rejects: a failed init simply
+ * leaves the fallback as the only compiler, as before.
+ */
+async function waitForWasmInitSettled() {
+  if (wasmReady || !wasmReadyPromise) return;
+  let timer;
+  await Promise.race([
+    wasmReadyPromise.then(() => {}, () => {}),
+    new Promise((resolve) => { timer = setTimeout(resolve, WASM_INIT_WAIT_MS); }),
+  ]);
+  clearTimeout(timer);
+  // `wasmReady` is set by the continuation of the same promise in
+  // startInitialization; yield once so that continuation has run.
+  await Promise.resolve();
+}
+
 function compileUserFiltersViaWasm(filtersText) {
   const compileFn = _compileUserFiltersOverride || (wasmReady ? compile_user_filters : null);
   if (!compileFn) return null;
@@ -3188,6 +3398,7 @@ async function _applyUserFiltersNow(filtersText, { appendedLine } = {}) {
   // line was dropped instead of "Applied 0 network rules".
   let droppedLines = [];
 
+  await waitForWasmInitSettled();
   const compiled = compileUserFiltersViaWasm(filtersText);
   const wasmSucceeded = compiled !== null;
   if (wasmSucceeded) {
@@ -3382,6 +3593,22 @@ async function _applyUserFiltersNow(filtersText, { appendedLine } = {}) {
   _inFlightRules.clear();
   await db.clearPageBundles();
 
+  // A user exception for a generic list selector can only be honoured by
+  // taking that selector out of the shared generic sheet, which is decided
+  // when the index is built (publishGenericCosmetics). Compare against the
+  // exception list the current split was built with — not against the
+  // previous user filters — so an apply interrupted before this point is
+  // repaired by the next one. Edits that leave the exception set alone (the
+  // common case, and every picker save) skip the rebuild entirely.
+  const builtSplit = await getStorageOrDefault(StorageKeys.GENERIC_EXCEPTION_PRONE, null);
+  const builtWith = Array.isArray(builtSplit?.userExceptions) ? builtSplit.userExceptions : [];
+  const wanted = userExceptionSelectorList(cosmeticRules);
+  const splitIsStale =
+    builtWith.length !== wanted.length || builtWith.some((selector, i) => selector !== wanted[i]);
+  if (splitIsStale && (await db.hasFilterSources().catch(() => false))) {
+    await queueActiveIndexRebuild();
+  }
+
   // §4.15 — the marker is written LAST, after every piece of state it
   // certifies. It is the sole guard that lets startup skip the re-apply, so a
   // worker kill or a StorageQuotaError between the scriptlet store and here
@@ -3389,6 +3616,12 @@ async function _applyUserFiltersNow(filtersText, { appendedLine } = {}) {
   // be dead forever, and persisted page bundles would keep serving the
   // previous user cosmetic rules (their version key does not change on a
   // user-filter edit).
+  // The engine is recorded before the marker it qualifies: "applied" must
+  // never be readable without knowing which compiler it refers to (W5).
+  await setStorage(
+    StorageKeys.USER_FILTERS_APPLIED_ENGINE,
+    wasmSucceeded ? USER_FILTER_ENGINE_WASM : USER_FILTER_ENGINE_FALLBACK
+  );
   await setStorage(StorageKeys.USER_FILTERS_APPLIED, filtersText || '');
 
   const totalDomainSpecificRules = Object.values(cosmeticRules.domainSpecific || {})
@@ -4441,7 +4674,8 @@ const SCRIPTLET_REGISTRY_KEY = (() => {
 const TRUSTED_ONLY_SCRIPTLETS = new Set([
   'trusted-set-constant', 'tsc', 'trusted-set',
   'trusted-click-element', 'tce',
-  'trusted-replace-fetch-response', 'trfr',
+  'trusted-edit-inbound-object', 'trusted-prevent-dom-bypass',
+  'trusted-replace-fetch-response', 'trfr', 'trusted-rpfr',
   'trusted-replace-xhr-response', 'trxr',
   'trusted-set-cookie', 'trusted-set-cookie-reload',
   'trusted-set-local-storage-item', 'trusted-set-session-storage-item',
@@ -4558,6 +4792,7 @@ async function injectScriptlets(tabId, frameId, scriptletRules) {
     const [{ result: diagnostics = null } = {}] = await chrome.scripting.executeScript({
       target: { tabId, frameIds: [frameId] },
       world: 'MAIN',
+      injectImmediately: true,
       func: executeScriptlets,
       args: [SCRIPTLET_REGISTRY_KEY, scriptletRules],
     });
@@ -4665,6 +4900,7 @@ async function ensureScriptletRegistry(tabId, frameId) {
     const [{ result: ready = false } = {}] = await chrome.scripting.executeScript({
       target: { tabId, frameIds: [frameId] },
       world: 'MAIN',
+      injectImmediately: true,
       func: verifyScriptletRegistry,
       args: [SCRIPTLET_REGISTRY_KEY],
     });
@@ -4674,6 +4910,7 @@ async function ensureScriptletRegistry(tabId, frameId) {
     const [{ result: seeded = false } = {}] = await chrome.scripting.executeScript({
       target: { tabId, frameIds: [frameId] },
       world: 'MAIN',
+      injectImmediately: true,
       func: seedBootKey,
       args: [SCRIPTLET_REGISTRY_KEY],
     });
@@ -4686,6 +4923,7 @@ async function ensureScriptletRegistry(tabId, frameId) {
     await chrome.scripting.executeScript({
       target: { tabId, frameIds: [frameId] },
       world: 'MAIN',
+      injectImmediately: true,
       files: [runtimeAssetPath('scriptlets-world.js')],
     });
 
@@ -4696,6 +4934,7 @@ async function ensureScriptletRegistry(tabId, frameId) {
     const [{ result: verified = false } = {}] = await chrome.scripting.executeScript({
       target: { tabId, frameIds: [frameId] },
       world: 'MAIN',
+      injectImmediately: true,
       func: verifyScriptletRegistry,
       args: [SCRIPTLET_REGISTRY_KEY],
     });
@@ -4905,17 +5144,35 @@ function isExtensionPageSender(sender) {
  * to the payload. That fallback grants nothing: such a frame's `sender.url`
  * is unforgeable-but-useless, and the claim is all that exists.
  */
+/**
+ * The hostname a page's rules are looked up under: the page's real hostname,
+ * `www.` label included (REVIEW-2026-12 Y2).
+ *
+ * `normalizeHostname` strips a leading `www.` by default. That is right for
+ * the allowlist, where "example.com" is meant to cover the site however it is
+ * reached, and it is what `isHostnameAllowedCached` applies to whatever it is
+ * given. It is wrong for rule lookup. Filter lists scope rules to the exact
+ * host — `www.youtube.com##+js(…)` — and every lookup walks from the page's
+ * hostname up through its parents. Starting that walk at `youtube.com` skips
+ * the `www.youtube.com` key entirely: on www.youtube.com 34 list scriptlet
+ * rules applied on paper and 1 was ever delivered. Starting at the real
+ * hostname visits both keys.
+ */
+function ruleLookupHostname(input) {
+  return normalizeHostname(input, { stripWww: false });
+}
+
 function hostnameFromSenderUrl(url) {
   if (typeof url !== 'string' || !url) return '';
   try {
-    return normalizeHostname(new URL(url).hostname);
+    return ruleLookupHostname(new URL(url).hostname);
   } catch {
     return '';
   }
 }
 
 function resolveRequestHostname(sender, claimed) {
-  const claimedHostname = normalizeHostname(claimed);
+  const claimedHostname = ruleLookupHostname(claimed);
   if (!sender?.tab) return claimedHostname;
   return hostnameFromSenderUrl(sender.url) || claimedHostname;
 }
@@ -5029,7 +5286,6 @@ async function handleMessage(message, sender) {
         settings,
         cosmeticRules: cosmeticBundle.rules,
         cssText: cosmeticBundle.cssText || '',
-        exceptionCss: cosmeticBundle.exceptionCss || '',
         genericProceduralRules: shouldSkipGenericCosmeticForHostname(hostname, cachedGenericCosmeticExcludedDomains)
           ? []
           : cachedGenericProceduralRules,
@@ -5403,6 +5659,17 @@ async function getCosmeticBundleForPage(hostname) {
       if (dotIdx === -1) break;
       d = d.slice(dotIdx + 1);
     }
+    // Entity scopes (`google.*##.ad` on www.google.co.uk) and the literal `*`
+    // key are stored under exactly those strings and were never looked up
+    // (REVIEW-2026-12 S1). `*` means "every site", so a host with generic
+    // hiding switched off does not get it — like the shared generic sheet.
+    const entities = entityKeys(hostname);
+    const scopedKeys = shouldSkipGenericCosmeticForHostname(hostname, cachedGenericCosmeticExcludedDomains)
+      ? entities
+      : [...entities, '*'];
+    for (const key of scopedKeys) {
+      if (bloom.has(key)) bloomHits.push(db.getCosmeticRules(key));
+    }
 
     const allDomainRules = await Promise.all(bloomHits);
     for (const rules of allDomainRules) {
@@ -5434,6 +5701,13 @@ async function getCosmeticBundleForPage(hostname) {
       if (dotIdx === -1) break;
       userDom = userDom.slice(dotIdx + 1);
     }
+    // The user's own entity-scoped lines (`google.*##.promo`).
+    for (const key of entities) {
+      if (userRules.domainSpecific?.[key]) userDomainSelectors.push(...userRules.domainSpecific[key]);
+      if (userRules.domainExceptions?.[key]) {
+        for (const sel of userRules.domainExceptions[key]) userExceptions.add(sel);
+      }
+    }
 
     // PICKER-2026-09 SW3 — the user's CSS selectors are never joined with the
     // lists'. `build_page_bundle` puts up to 150 selectors in one rule, and a
@@ -5446,8 +5720,15 @@ async function getCosmeticBundleForPage(hostname) {
     const exceptions = [...userExceptions];
     const format = PAGE_BUNDLE_FORMAT;
     const userSelectors = [...userGeneric, ...userDomainSelectors].filter((sel) => typeof sel === 'string');
+    // Generic selectors that some site excepts are not in the shared generic
+    // sheet (publishGenericCosmetics); they are applied here, per page, so
+    // that this page's exceptions can simply leave them out. A host with
+    // generic hiding switched off gets none of them, like the shared sheet.
+    const pageGeneric = shouldSkipGenericCosmeticForHostname(hostname, cachedGenericCosmeticExcludedDomains)
+      ? []
+      : cachedGenericExceptionProne;
     const bundle = buildPageBundle({
-      generic: [],
+      generic: pageGeneric,
       domainSpecific: domainSpecific.concat(userSelectors.filter((sel) => isProceduralSelector(sel))),
       exceptions,
     });
@@ -5491,7 +5772,9 @@ async function getCosmeticBundleForPage(hostname) {
  * therefore the containment an exclusion has to cancel.
  */
 function domainCoversHostname(domain, hostname) {
-  return hostname === domain || hostname.endsWith('.' + domain);
+  // Literal hostnames, plus uBO's entity form (`google.*`), which an
+  // exclusion (`~google.*`) or a user rule can carry too.
+  return scopeCoversHostname(domain, hostname);
 }
 
 /**
@@ -5522,7 +5805,9 @@ async function getScriptletRulesForPage(hostname) {
 
   if (!bloom) return activeUserScriptlets;
 
-  const mightHaveRules = wasmReady
+  // Entity keys (`google.*`) are stored under exactly those strings; neither
+  // bloom walk below visits them (S1).
+  const mightHaveRules = entityKeys(hostname).some((key) => bloom.has(key)) || (wasmReady
     ? bloom.check_hostname(hostname)
     : (bloom.has('') || (() => {
         let d = hostname;
@@ -5533,7 +5818,7 @@ async function getScriptletRulesForPage(hostname) {
           d = d.slice(dotIdx + 1);
         }
         return false;
-      })());
+      })()));
 
   if (!mightHaveRules) return activeUserScriptlets;
   const dbRules = filterTrustedScriptlets(
@@ -5640,7 +5925,7 @@ async function performEarlyInjection(tabId, frameId, urlStr) {
   } catch {
     return;
   }
-  const hostname = normalizeHostname(url.hostname);
+  const hostname = ruleLookupHostname(url.hostname);
 
   // Wait for critical caches before consulting the allowlist (§5.1). On a
   // cold start the navigation that wakes the SW would otherwise see an empty
@@ -5665,7 +5950,6 @@ async function performEarlyInjection(tabId, frameId, urlStr) {
   const cssText = [
     shouldSkipGenericCosmeticForHostname(hostname, cachedGenericCosmeticExcludedDomains) ? null : cachedGenericCss,
     bundle.cssText,
-    bundle.exceptionCss,
   ].filter(Boolean).join('\n');
 
   if (cssText) {
@@ -5697,7 +5981,7 @@ async function handleBeforeNavigate(details) {
   } catch {
     return;
   }
-  const hostname = normalizeHostname(url.hostname);
+  const hostname = ruleLookupHostname(url.hostname);
 
   if (details.frameId === 0) {
     resetTabStats(details.tabId, details.url);
@@ -5741,6 +6025,10 @@ chrome.webNavigation.onCommitted.addListener((details) => {
 export const __testHooks = {
   whenCriticalReady: () => _criticalPromise || Promise.resolve(),
   whenBackgroundSetupDone: () => _backgroundSetupPromise || Promise.resolve(),
+  isWasmReady: () => wasmReady,
+  REMOTE_FILTER_LISTS,
+  REFRESHABLE_FILTER_LISTS,
+  applyPrivacySettings,
   // Rule data / alarms / rulesets
   ensureRuleDataReady,
   scheduleFilterUpdateAlarm,

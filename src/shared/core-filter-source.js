@@ -73,7 +73,9 @@ export const CORE_FILTER_SOURCE = {
         'ytd-display-ad-renderer',
         'ytd-video-masthead-ad-v3-renderer',
         '#masthead-ad',
-        '.ytp-ad-module',
+        // `.ytp-ad-module` is deliberately absent. It is the player's permanent
+        // ad container — YouTube shows and hides it itself — and it holds the
+        // skip button the shield's ad skipper has to be able to click.
       ],
       'reddit.com': [
         '.promotedlink', '[data-promoted="true"]', '.ad-result',

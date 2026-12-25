@@ -6,6 +6,7 @@
  */
 
 import { lookupDomains } from './psl.js';
+import { entityKeys } from './hostname.js';
 import { StorageQuotaError } from './storage.js';
 
 const DB_NAME = 'NullifyRules';
@@ -179,7 +180,14 @@ export class RulesDB {
       // a curated suffix that is itself a browsable site — `github.io##+js(…)`
       // on `github.io` (§5.11; see `lookupDomains`). Empty string key is the
       // "generic" bucket (rules with no domain).
-      const domainsToCheck = ['', ...lookupDomains(hostname)];
+      // Plus the entity keys (`google.*` for www.google.co.uk): stored under
+      // exactly those strings and never queried (REVIEW-2026-12 S1).
+      //
+      // The literal `*` key is deliberately NOT consulted here. The one list
+      // rule that uses it names a scriptlet this build does not implement
+      // (`prevent-clipboard-write`), and a rule for every site means loading
+      // the scriptlet bundle into every frame of every page to run nothing.
+      const domainsToCheck = ['', ...lookupDomains(hostname), ...entityKeys(hostname)];
 
       const allRules = [];
       let completed = 0;

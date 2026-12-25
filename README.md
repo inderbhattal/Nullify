@@ -97,7 +97,7 @@ The content script loads cosmetic rules from `rules/cosmetic-rules.json` and inj
 ### Scriptlet Injection (MAIN world)
 The `scriptlets-world.js` bundle is injected into the page's MAIN JavaScript context via a `<script>` tag, exposing `window.__adblockScriptlets`. The service worker then calls `chrome.scripting.executeScript({ world: 'MAIN' })` to invoke specific scriptlets for the current page.
 
-The registry in `src/scriptlets/index.js` dispatches 88 registry names (uBO aliases included) over 45 implementations — uBO ships more, and rules naming one we do not have resolve to nothing rather than failing the page.
+The registry in `src/scriptlets/index.js` dispatches 92 registry names (uBO aliases included) over 48 implementations — uBO ships more, and rules naming one we do not have resolve to nothing rather than failing the page.
 
 ### MV3 Rule Limits
 | Type | Limit | Our Usage |
@@ -110,7 +110,7 @@ The registry in `src/scriptlets/index.js` dispatches 88 registry names (uBO alia
 ## Development
 
 ### Prerequisites
-- Node.js 18+
+- Node.js 24+
 - Chrome 120+ (for full scriptlet MAIN world support)
 
 ### Quick Start
@@ -339,7 +339,7 @@ example.com##+js(prevent-fetch, /analytics/)
 |---|---|---|---|
 | Network blocking | ✅ Full webRequest | ✅ DNR | ~95% parity |
 | Cosmetic filtering | ✅ Full + procedural | ✅ CSS + JS procedural | Minor gaps |
-| Scriptlets | ✅ | ✅ 88 names / 45 implementations | A rule naming one we do not have resolves to nothing |
+| Scriptlets | ✅ | ✅ 92 names / 48 implementations | A rule naming one we do not have resolves to nothing |
 | Dynamic filtering matrix | ✅ | ❌ | Core MV2 feature |
 | CNAME uncloaking | ✅ | ❌ | DNS-level, MV3 impossible |
 | Response inspection | ✅ | ❌ | No body access in MV3 |

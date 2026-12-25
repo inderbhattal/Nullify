@@ -425,7 +425,14 @@ export function makeChromeStub({ extensionId = 'nullify-test-id' } = {}) {
       return [{ result: undefined, frameId: 0 }];
     },
     async insertCSS(injection) {
-      calls.push({ api: 'scripting.insertCSS', target: injection.target });
+      // `css` is recorded so a test can assert on what a page was actually
+      // given, not merely that something was inserted.
+      calls.push({
+        api: 'scripting.insertCSS',
+        target: injection.target,
+        css: injection.css,
+        origin: injection.origin,
+      });
     },
     async removeCSS(injection) {
       calls.push({ api: 'scripting.removeCSS', target: injection.target });
@@ -606,6 +613,7 @@ export function makeChromeStub({ extensionId = 'nullify-test-id' } = {}) {
       },
       thirdPartyCookiesAllowed: {
         set(opts, cb) { calls.push({ api: 'privacy.thirdPartyCookies.set', opts }); cb?.(); },
+        clear(opts, cb) { calls.push({ api: 'privacy.thirdPartyCookies.clear', opts }); cb?.(); },
       },
     },
   };

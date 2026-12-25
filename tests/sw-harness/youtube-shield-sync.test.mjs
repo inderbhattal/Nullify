@@ -619,3 +619,22 @@ test('contract: registration always uses runAt=document_start, world=MAIN, allFr
   assert.equal(reg.world, 'MAIN');
   assert.equal(reg.allFrames, true);
 });
+
+test('late shield injections into open tabs are not held until document_idle (REVIEW-2026-12 Y3)', async () => {
+  // injectIntoOpenTabs exists for tabs that are already open — including ones
+  // still loading. Without `injectImmediately` Chrome runs the shield only
+  // once the document is idle, i.e. after YouTube's own scripts.
+  const { stub, sync } = setupHarness({
+    tabs: [{ id: 1, url: 'https://www.youtube.com/watch?v=x' }],
+  });
+
+  await sync.syncRegistration();
+
+  const injections = stub.scripting._execLog;
+  assert.ok(injections.length > 0, 'the open tab must be injected');
+  for (const injection of injections) {
+    assert.equal(injection.injectImmediately, true);
+    assert.equal(injection.world, 'MAIN');
+    assert.deepEqual(injection.files, ['dist/youtube-shield.js']);
+  }
+});

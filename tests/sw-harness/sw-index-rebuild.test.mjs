@@ -473,9 +473,11 @@ for (const [mode, seed] of [['flag off', {}], ['flag on', DELTA_ON]]) {
 }
 
 test('5.1 (flag off): behaviour is unchanged', async () => {
-  const { chrome, hooks } = await loadServiceWorker({ awaitReady: true });
+  const { chrome, hooks } = await loadServiceWorker({
+    seed: { featureFlags: { rulesetDeltaApply: false } }, awaitReady: true,
+  });
   const dnr = chrome.declarativeNetRequest;
-  assert.equal(hooks.FEATURE_DEFAULTS.rulesetDeltaApply, false, 'default OFF in the release that introduces it');
+  assert.equal(hooks.FEATURE_DEFAULTS.rulesetDeltaApply, true, 'default ON since the release after the one that introduced it');
   assert.equal(hooks.isFeatureEnabled('rulesetDeltaApply'), false);
 
   // Every wake re-sends the whole set, with no snapshot read before it —
@@ -963,10 +965,11 @@ test('5.11: closing a tab drops its records and the map stays bounded', async ()
 
 test('5.11 (flag off): the reply is unchanged and the content script still injects', async () => {
   const { chrome, hooks } = await loadServiceWorker({
+    seed: { featureFlags: { singleCssInjection: false } },
     awaitReady: true, packagedSources: samplePackagedSources(),
   });
-  assert.equal(hooks.FEATURE_DEFAULTS.singleCssInjection, false,
-    'default OFF in the release that introduces it');
+  assert.equal(hooks.FEATURE_DEFAULTS.singleCssInjection, true,
+    'default ON since the release after the one that introduced it');
 
   await hooks.handleCommitted({ tabId: 1, frameId: 0, url: PAGE_URL });
   assert.equal(chrome.calls.filter((c) => c.api === 'scripting.insertCSS').length, 1,
@@ -1031,7 +1034,7 @@ const shieldInjections = (chrome, from = 0) => chrome.calls.entries
 
 for (const [mode, seed, expectReinjection] of [
   ['flag on', SHIELD_FLAG_ON, false],
-  ['flag off', {}, true],
+  ['flag off', { featureFlags: { shieldNoReinject: false } }, true],
 ]) {
   test(`5.18 (A2g): the worker's own isFeatureEnabled reaches the shield sync (${mode})`, async () => {
     const stub = makeChromeStub();
@@ -1049,7 +1052,7 @@ for (const [mode, seed, expectReinjection] of [
     second.hooks.cancelPendingStatsPersistForTest();
 
     const reinjected = shieldInjections(stub, before);
-    assert.equal(second.hooks.isFeatureEnabled('shieldNoReinject'), Boolean(seed.featureFlags),
+    assert.equal(second.hooks.isFeatureEnabled('shieldNoReinject'), seed.featureFlags.shieldNoReinject,
       'precondition: the flag reads as seeded');
     if (expectReinjection) {
       assert.ok(reinjected.length >= 1,
@@ -1059,8 +1062,8 @@ for (const [mode, seed, expectReinjection] of [
         'an unchanged registration must not re-evaluate the bundle in a live page');
     }
 
-    assert.equal(second.hooks.FEATURE_DEFAULTS.shieldNoReinject, false,
-      'default OFF in the release that introduces it');
+    assert.equal(second.hooks.FEATURE_DEFAULTS.shieldNoReinject, true,
+      'default ON since the release after the one that introduced it');
   });
 }
 

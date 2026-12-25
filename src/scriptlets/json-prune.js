@@ -1,6 +1,6 @@
 import {
-  collateFetchArguments, getExtraArgs, matchObjectProperties, parsePropsToMatch,
-  proxyApply, wrapInstanceGetter,
+  collateFetchArguments, getExtraArgs, matchObjectProperties, memoizePerInstance,
+  parsePropsToMatch, proxyApply, wrapInstanceGetter,
 } from './shared-utils.js';
 
 /**
@@ -100,8 +100,9 @@ export function jsonPruneXhrResponse(paths, requiredPaths, ...args) {
     return context.reflect();
   });
 
-  const transform = (value, xhr) => {
-    if (targets.get(xhr) !== true) return value;
+  // Memoized per XHR: the page reads these getters repeatedly, and an
+  // unmemoized read re-parsed, re-pruned and re-serialized the whole body.
+  const prune = memoizePerInstance((value) => {
     let obj = value;
     if (typeof value === 'string') {
       try { obj = JSON.parse(value); } catch { return value; }
@@ -109,7 +110,11 @@ export function jsonPruneXhrResponse(paths, requiredPaths, ...args) {
     if (!obj || typeof obj !== 'object') return value;
     if (pruner(obj) === false) return value;
     return typeof value === 'string' ? JSON.stringify(obj) : obj;
-  };
+  });
+  // The target check stays outside the memo: an XHR object can be re-opened
+  // against another URL, and a cached verdict must not outlive the request it
+  // was made for.
+  const transform = (value, xhr) => (targets.get(xhr) === true ? prune(value, xhr) : value);
   wrapInstanceGetter(XHR.prototype, 'response', transform);
   wrapInstanceGetter(XHR.prototype, 'responseText', transform);
 }

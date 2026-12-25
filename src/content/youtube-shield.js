@@ -1,14 +1,20 @@
 /**
  * youtube-shield.js — YouTube fast path
- * Optimized for sub-frame latency: eager WASM bootstrap, single-owner
- * transport/parsing interception, and short backoff polling for player attach.
+ *
+ * Registered as a MAIN-world content script at document_start, so it is in
+ * place before any YouTube script runs. It is the early implementation of what
+ * uBO's YouTube rules do once the scriptlet bundle arrives: remove the ad keys
+ * from player responses (`adPlacements`, `adSlots`, `playerAds`) and splice ad
+ * entries out of the Shorts feed.
+ *
+ * No WASM and no extension URL. The previous generation fetched the WASM core
+ * from the page (REVIEW-2026-12 W3, W4): the URL arrived through a DOM
+ * attribute written only after the content script's first round-trip, a single
+ * failed attempt was permanent, the binary had to be web-accessible, and the
+ * Rust scrubber was ~4x slower than the regex below once the string copy
+ * across the boundary was counted.
  */
 
-import init, {
-  process_youtube_player,
-  sanitize_youtube_experiments,
-} from '../shared/wasm/nullify_core.js';
-import { initWasmFromUrl } from '../shared/wasm-loader.js';
 import { proxyApply, wrapInstanceGetter } from '../scriptlets/shared-utils.js';
 
 (function() {
@@ -35,52 +41,18 @@ import { proxyApply, wrapInstanceGetter } from '../scriptlets/shared-utils.js';
   const isShieldInstalled = () => {
     try {
       // The randomized payload stops a page from special-casing one fixed
-      // probe string: to pass, JSON.parse has to actually neutralize ad
-      // payload keys the way the hook below does.
+      // probe string: to pass, JSON.parse has to actually remove ad payload
+      // keys the way the hook below does. A previous shield generation wrote
+      // `false` instead of deleting, so it fails this probe and the current
+      // one installs over it (an extension update with a YouTube tab open).
       const probe = JSON.parse(`{"adPlacements":[${Math.random()}]}`);
-      return Boolean(probe) && probe.adPlacements === false;
+      return Boolean(probe) && !Object.prototype.hasOwnProperty.call(probe, 'adPlacements');
     } catch {
       return false;
     }
   };
   if (isShieldInstalled()) return;
 
-  let wasmReady = false;
-  let wasmInitStarted = false;
-  let wasmInitError = null;
-  let wasmSource = null;
-  const WASM_ATTR = 'data-nullify-wasm';
-  const getRuntimeWasmCandidates = () => {
-    try {
-      const runtime = globalThis.chrome?.runtime;
-      const getURL = runtime?.getURL?.bind(runtime);
-      if (typeof getURL !== 'function') return [];
-
-      const paths = [];
-      const serviceWorkerPath = runtime.getManifest?.()?.background?.service_worker || '';
-      if (serviceWorkerPath) {
-        paths.push(serviceWorkerPath.startsWith('dist/') ? 'dist/nullify_core_bg.wasm' : 'nullify_core_bg.wasm');
-      }
-
-      // Fallbacks cover both unpacked layouts if getManifest is unavailable in MAIN world.
-      paths.push('nullify_core_bg.wasm', 'dist/nullify_core_bg.wasm');
-
-      return [...new Set(paths)].map((path) => ({
-        url: getURL(path),
-        source: path,
-      }));
-    } catch {
-      return [];
-    }
-  };
-  const getDomWasmCandidates = () => {
-    try {
-      const url = document.documentElement?.getAttribute(WASM_ATTR);
-      return url ? [{ url, source: 'dom' }] : [];
-    } catch {
-      return [];
-    }
-  };
   // Endpoints whose bodies get the deep/scrubbed treatment.
   //
   // `/reel_watch_sequence` is the Shorts feed endpoint. uBO gates its Shorts
@@ -101,44 +73,38 @@ import { proxyApply, wrapInstanceGetter } from '../scriptlets/shared-utils.js';
   const PRUNE_NODE_LIMIT = 10000;
 
   // ---- Ad key constants ----
-  const AD_KEYS = ['adPlacements', 'adSlots', 'playerAds', 'adBreakHeartbeatParams', 'adClientParams'];
-  // JS-only fallback rewrites used before WASM is ready on the very first
-  // player response. This avoids stalling the request behind WASM startup.
-  const adRegex = new RegExp(`"(${AD_KEYS.join('|')})":\\s*(\\[|\\{)`, 'g');
-  const YT_FLAG_REPLACEMENTS = [
-    ['"web_player_api_v2_server_side_ad_injection":true', '"web_player_api_v2_server_side_ad_injection":false'],
-    ['"web_enable_ab_wv_edu":true', '"web_enable_ab_wv_edu":false'],
-    ['"web_enable_ad_signals":true', '"web_enable_ad_signals":false'],
-    ['"web_player_api_v2_ad_break_heartbeat_params":true', '"web_player_api_v2_ad_break_heartbeat_params":false'],
-    ['"web_disable_midroll_ads":false', '"web_disable_midroll_ads":true'],
-    ['"web_enable_ab_wv_edu_v2":true', '"web_enable_ab_wv_edu_v2":false'],
-    ['"web_enable_ab_wv_edu_v3":true', '"web_enable_ab_wv_edu_v3":false'],
-    ['"web_player_api_v2_ads_metadata":true', '"web_player_api_v2_ads_metadata":false'],
-    ['"web_enable_ad_break_heartbeat":true', '"web_enable_ad_break_heartbeat":false'],
-  ];
-  // WASM bootstrap diagnostics. This used to be published on
-  // `globalThis.__nullifyYoutubeWasm`, which announced the extension —
-  // status, readiness, error text and asset path — to every page on every
-  // load (§4.12). Nothing outside this file ever read it, so the state now
-  // stays in the closure.
-  const wasmState = { status: 'waiting', ready: false, error: null, source: null };
-  const updateWasmState = (status) => {
-    wasmState.status = status;
-    wasmState.ready = status === 'ready';
-    wasmState.error = wasmInitError;
-    wasmState.source = wasmSource;
-  };
+  //
+  // The keys uBO removes from YouTube player responses, and nothing else.
+  //
+  // `adBreakHeartbeatParams` is deliberately NOT here: uBO's own rule stops
+  // right before it (`/"adPlacements.*?("adSlots"|"adBreakHeartbeatParams")/`
+  // keeps the capture) because the player sends it back to the server with
+  // its media requests. `adClientParams` is not here either — it is the marker
+  // the Shorts path prune below reads to decide which feed entries are ads;
+  // neutralizing the key first left the ad reel in the feed with its marker
+  // stripped (REVIEW-2026-12 Y5).
+  const AD_KEYS = ['adPlacements', 'adSlots', 'playerAds'];
+  // Text form of the same keys, for bodies that are read as a string and
+  // parsed by something we cannot hook. Renaming a key keeps the payload valid
+  // JSON without having to find where its value ends — the same move as uBO's
+  // `trusted-replace-fetch-response, "adPlacements", "no_ads"`.
+  const AD_KEY_TEXT = /"(?:adPlacements|adSlots|playerAds)"(\s*):/g;
+  const RENAMED_AD_KEY = '"no_ads"$1:';
+  // Captured at install: the page can replace `Reflect` later.
+  const deleteProperty = Reflect.deleteProperty;
   const shouldBlockRequestUrl = (url) =>
     url.includes('/ad_break') ||
     url.includes('/get_attestation') ||
     url.includes('/ad_slot_logging');
 
-  updateWasmState('waiting');
-
-  // 1. Primary prevention — set ad keys to false in any parsed object.
+  // 1. Primary prevention — delete ad keys from any parsed object.
   //
-  // Setting to false is safer than deletion or renaming. It keeps the exact
-  // keys YouTube's player logic expects, but disables the ads.
+  // Deletion, not a placeholder value. This used to write `false`, on the
+  // theory that keeping the key was safer; the live player disagrees
+  // (REVIEW-2026-12 Y4). It reads these as `b.adSlots?.some(…)`: `?.` only
+  // steps around null/undefined, so `false` reaches `.some` and throws. An
+  // absent key is what an ad-free response looks like, and what uBO's
+  // json-prune produces.
   function pruneAdKeys(obj, deep = false, state = null) {
     if (!obj || typeof obj !== 'object') return;
     const pruneState = state || { seen: new WeakSet(), nodes: 0 };
@@ -149,7 +115,10 @@ import { proxyApply, wrapInstanceGetter } from '../scriptlets/shared-utils.js';
     for (let i = 0; i < AD_KEYS.length; i++) {
       const key = AD_KEYS[i];
       if (Object.prototype.hasOwnProperty.call(obj, key)) {
-        obj[key] = false;
+        // Reflect, not the `delete` operator: this also runs from the
+        // assignment traps below on whatever object the page hands us, and in
+        // strict code `delete` throws on a frozen one.
+        deleteProperty(obj, key);
       }
     }
 
@@ -292,13 +261,12 @@ import { proxyApply, wrapInstanceGetter } from '../scriptlets/shared-utils.js';
 
     if (part === '[-]') {
       if (!Array.isArray(target)) return false;
-      // uBO's `[-]` semantics are element *removal*, not key neutralization,
-      // and we match uBO here rather than following our usual "set to false"
-      // convention: a Shorts entry whose reelWatchEndpoint is flagged `isAd`,
-      // or a rich-grid item whose content is an adSlotRenderer, is an ad and
-      // nothing else — neutering one key would leave an empty husk occupying a
-      // slot in the sequence/feed, which is exactly the artifact uBO avoids by
-      // splicing. Iterate backwards so splicing does not skip elements.
+      // uBO's `[-]` semantics are element *removal*: a Shorts entry whose
+      // reelWatchEndpoint is flagged `isAd`, or a rich-grid item whose content
+      // is an adSlotRenderer, is an ad and nothing else — removing one key
+      // would leave an empty husk occupying a slot in the sequence/feed, which
+      // is exactly the artifact uBO avoids by splicing. Iterate backwards so
+      // splicing does not skip elements.
       let removed = false;
       for (let i = target.length - 1; i >= 0; i--) {
         if (isLast || pathResolves(target[i], parts, index + 1, state)) {
@@ -311,23 +279,27 @@ import { proxyApply, wrapInstanceGetter } from '../scriptlets/shared-utils.js';
 
     if (part === '[]') {
       if (!Array.isArray(target)) return false;
+      // A path that *ends* on `[]` names every element; none of the shipped
+      // paths do, but if one ever does the elements go, they are not replaced
+      // with a placeholder (see pruneAdKeys).
+      if (isLast) {
+        const hadElements = target.length > 0;
+        target.length = 0;
+        return hadElements;
+      }
       let pruned = false;
       for (let i = 0; i < target.length; i++) {
-        if (isLast) {
-          target[i] = false;
-          pruned = true;
-        } else if (pruneAdPath(target[i], parts, index + 1, state)) {
-          pruned = true;
-        }
+        if (pruneAdPath(target[i], parts, index + 1, state)) pruned = true;
       }
       return pruned;
     }
 
     if (isLast) {
       if (!Object.prototype.hasOwnProperty.call(target, part)) return false;
-      // Ordinary leaves keep our convention: neutralize in place so YouTube's
-      // player still finds the schema it expects.
-      target[part] = false;
+      // Ordinary leaves are deleted, the way uBO's json-prune does it and for
+      // the reason given at pruneAdKeys(): a `false` left behind is a value
+      // the page's own code then tries to iterate.
+      deleteProperty(target, part);
       return true;
     }
     return pruneAdPath(target[part], parts, index + 1, state);
@@ -396,127 +368,27 @@ import { proxyApply, wrapInstanceGetter } from '../scriptlets/shared-utils.js';
     });
   }
 
-  // 2. WASM Initialization
-  const bootstrapWasm = (candidates) => {
-    if (wasmReady || wasmInitStarted || candidates.length === 0) return;
-    wasmInitStarted = true;
-    wasmInitError = null;
-    updateWasmState('loading');
-
-    const initPromise = (async () => {
-      let lastError = null;
-      for (const candidate of candidates) {
-        wasmSource = candidate.source;
-        updateWasmState('loading');
-        try {
-          await initWasmFromUrl(init, candidate.url);
-          return candidate.source;
-        } catch (err) {
-          lastError = err;
-        }
-      }
-      throw lastError || new Error('No usable WASM URL');
-    })();
-
-    initPromise.then((source) => {
-      wasmReady = true;
-      wasmInitError = null;
-      wasmSource = source;
-      updateWasmState('ready');
-      console.info(`[Nullify] YouTube WASM ready (${wasmSource || 'unknown'})`);
-      try {
-        // Same store resolution as the synchronous belt layer (REVIEW-2026-08
-        // §4.25) — the old `window.ytcfg?.config_` check never matched a real
-        // page, so the extra flags WASM covers were never applied to the live
-        // config.
-        poisonCfgStores(window.ytcfg);
-      } catch {
-        // Ignore late config poisoning failures.
-      }
-    }).catch((err) => {
-      wasmInitStarted = false;
-      wasmInitError = err?.message || String(err);
-      updateWasmState('error');
-      console.error('[Nullify] WASM init failed:', err);
-    });
-  };
-  const startWasmBootstrap = () => {
-    const candidates = getRuntimeWasmCandidates().concat(getDomWasmCandidates());
-    if (candidates.length === 0) return false;
-    bootstrapWasm(candidates);
-    return true;
-  };
-  if (!startWasmBootstrap()) {
-    const root = document.documentElement;
-    if (root) {
-      const attrObs = new MutationObserver(() => {
-        if (!startWasmBootstrap()) return;
-        attrObs.disconnect();
-      });
-      attrObs.observe(root, { attributes: true, attributeFilter: [WASM_ATTR] });
-    }
-  }
-
-  // 3. Response Scrubber
-  // String scrubbers run on every player-like body we can materialize — the
-  // XHR responseText path and (see 3b) the fetch path.
+  // 3. Response scrubber
   //
-  // The previous note here argued that fetch bodies must be left alone because
-  // YouTube retries when "the transport payload is modified". That rationale is
-  // about *replaying a request* — re-issuing it so the response can be read
-  // twice — not about rewriting a response body we are already holding. With
-  // fetch left out entirely, `scrub()` had exactly one call site (the XHR text
-  // path) while modern YouTube fetches `/youtubei/v1/player`, so on a real page
-  // the WASM string neutralizer effectively never ran.
+  // Bodies that reach the page as a string — XHR `responseText`, and (see 3b)
+  // fetch bodies read through `.text()` / `.arrayBuffer()` — are parsed by
+  // whatever the page likes, including a `JSON.parse` taken from a fresh
+  // iframe that carries none of the hooks above. So the ad keys are renamed in
+  // the text itself: one linear pass, and a body with nothing to rename comes
+  // back as the very same string, which is how callers tell "unchanged".
   //
-  // JS string pre-check is still useful for XHR/responseText paths, where the
-  // browser has already materialized a string.
-  const _ytMutations = [
-    '"adPlacements"', '"playerAds"', '"adSlots"',
-    '"adBreakHeartbeatParams"', '"adClientParams"',
-    '"web_player_api_v2_server_side_ad_injection":true',
-    '"web_enable_ab_wv_edu":true',
-    '"web_enable_ad_signals":true',
-    '"web_player_api_v2_ad_break_heartbeat_params":true',
-    '"web_disable_midroll_ads":false',
-    '"web_enable_ab_wv_edu_v2":true',
-    '"web_enable_ab_wv_edu_v3":true',
-    '"web_player_api_v2_ads_metadata":true',
-    '"web_enable_ad_break_heartbeat":true',
-  ];
-  const _hasYoutubeMutations = (text) => {
-    for (let i = 0; i < _ytMutations.length; i++) {
-      if (text.includes(_ytMutations[i])) return true;
-    }
-    return false;
-  };
-
-  const fallbackScrub = (text) => {
-    let mutated = text.replace(adRegex, '"$1":false,"disabled_$1":$2');
-    for (let i = 0; i < YT_FLAG_REPLACEMENTS.length; i++) {
-      const [from, to] = YT_FLAG_REPLACEMENTS[i];
-      if (mutated.includes(from)) mutated = mutated.replaceAll(from, to);
-    }
-    return mutated;
-  };
-
+  // The experiment-flag rewrites that used to live here are gone: none of the
+  // nine flag names occurs anywhere in today's watch HTML or player bundle.
   const scrub = (data) => {
-    if (!data) return data;
+    if (typeof data !== 'string' || data.length < 20) return data;
     try {
-      if (typeof data === 'string') {
-        if (data.length < 20) return data;
-        if (wasmReady) {
-          // Fast JS pre-check: skip WASM boundary copy entirely for clean responses.
-          // process_youtube_player() still handles the replacement pass when needed.
-          if (!_hasYoutubeMutations(data)) return data;
-          const cleaned = process_youtube_player(data);
-          return cleaned || data;
-        }
-        if (!_hasYoutubeMutations(data)) return data;
-        return fallbackScrub(data);
-      }
+      // Reset: a /g regex carries lastIndex between calls only for exec/test,
+      // but keep the scrubber safe if it is ever reused that way.
+      AD_KEY_TEXT.lastIndex = 0;
+      return data.replace(AD_KEY_TEXT, RENAMED_AD_KEY);
+    } catch {
       return data;
-    } catch { return data; }
+    }
   };
 
   // 3b. Fetch body scrubber
@@ -628,8 +500,6 @@ import { proxyApply, wrapInstanceGetter } from '../scriptlets/shared-utils.js';
     const url = typeof input === 'string' ? input : input?.url || '';
 
     // Pre-flight block: return empty response without hitting network.
-    // These are exact fixed endpoints, so crossing the JS->WASM boundary here
-    // adds overhead without buying more coverage.
     if (shouldBlockRequestUrl(url)) {
       return new Response('{}', {
         status: 200,
@@ -760,8 +630,8 @@ import { proxyApply, wrapInstanceGetter } from '../scriptlets/shared-utils.js';
   // ytInitialPlayerResponse. When the assignment fires, the setter pruneAdKeys
   // the object in-place before storing it — the player never sees ad data.
   //
-  // Keeping the keys present but forcing them to false matches the network/WASM
-  // scrubbers and avoids YouTube fallback paths that key off schema changes.
+  // The keys are deleted, matching uBO's
+  // `set-constant ytInitialPlayerResponse.adPlacements undefined` rules.
   const shield = (prop) => {
     let _val = window[prop];
     if (_val) pruneAdKeys(_val);
@@ -775,10 +645,8 @@ import { proxyApply, wrapInstanceGetter } from '../scriptlets/shared-utils.js';
 
   // 7. ytcfg Experiment Poisoning
   //
-  // Always apply the core flag overrides synchronously — no WASM dependency.
-  // WASM adds coverage for additional flags when it's ready, but the five
-  // critical SSAI/ad-break flags are flipped immediately so they're in place
-  // before the player initializes, regardless of WASM load timing.
+  // Synchronous and self-contained: the flags are flipped the moment the
+  // config object is seen, before the player initializes.
   const POISON_FLAGS = {
     web_player_api_v2_server_side_ad_injection: false,
     web_enable_ab_wv_edu: false,
@@ -790,30 +658,16 @@ import { proxyApply, wrapInstanceGetter } from '../scriptlets/shared-utils.js';
     web_player_api_v2_ads_metadata: false,
     web_enable_ad_break_heartbeat: false,
   };
-  const sanitizedExperimentFlagSets = new WeakSet();
   const poison = (cfg) => {
     const flags = cfg?.EXPERIMENT_FLAGS;
     if (!flags || typeof flags !== 'object') return;
-    // Synchronous baseline — always runs, no WASM dependency.
     Object.assign(flags, POISON_FLAGS);
-    // WASM extends coverage to any additional flags we may have missed.
-    if (!wasmReady || sanitizedExperimentFlagSets.has(flags)) return;
-    try {
-      const sanitized = JSON.parse(
-        sanitize_youtube_experiments(JSON.stringify({ EXPERIMENT_FLAGS: flags }))
-      );
-      if (sanitized?.EXPERIMENT_FLAGS) {
-        Object.assign(flags, sanitized.EXPERIMENT_FLAGS);
-      }
-      sanitizedExperimentFlagSets.add(flags);
-    } catch {}
   };
 
   // Where the flags actually live (REVIEW-2026-08 §4.25). Real YouTube never
   // keeps the store on `ytcfg.config_`: `ytcfg.d()` returns `window.yt.config_`
   // and older/alternate builds back it with `ytcfg.data_`. Poisoning only
-  // `cfg.config_` made the whole belt layer — and the WASM-ready re-poison —
-  // a no-op against the real page. Collect every store shape we can see and
+  // `cfg.config_` made the whole belt layer a no-op against the real page. Collect every store shape we can see and
   // poison all of them; they are usually the same object anyway.
   const collectCfgStores = (cfg) => {
     const stores = [];
@@ -930,17 +784,21 @@ import { proxyApply, wrapInstanceGetter } from '../scriptlets/shared-utils.js';
     });
   }
 
-  // 8. Zero-Latency Ad Skipper — MutationObserver reacts immediately when
-  //    YouTube toggles ad classes on #movie_player. A short backoff poll is
-  //    only used to discover or rediscover the player element.
+  // 8. Ad Skipper — last resort for an ad that got past the layers above.
+  //    A MutationObserver reacts when YouTube toggles its ad classes on
+  //    #movie_player. A short backoff poll is only used to discover or
+  //    rediscover the player element.
   //
   //    Skip priority:
   //      1. Click the skip button (YouTube's own UI — cleanest, no side effects)
-  //      2. Call skipVideoAd() internal API
-  //      3. Mute + high playback rate (stays in buffered range)
-  //      4. Seek to end ONLY if that position is already buffered
+  //      2. Mute + high playback rate (stays in buffered range)
+  //      3. Seek to end ONLY if that position is already buffered
   //         — avoids "Experiencing interruptions?" which is caused by seeking
   //           to an unbuffered position.
+  //
+  //    Steps 2 and 3 act on the page's one <video> element, which also plays
+  //    the content — so they must run only while an ad really is playing. See
+  //    isAdShowing().
 
   let _playbackSnapshot = null;
 
@@ -1002,18 +860,15 @@ import { proxyApply, wrapInstanceGetter } from '../scriptlets/shared-utils.js';
       closeOverlay.click();
     }
 
-    // 2. YouTube internal API
-    if (typeof player.skipVideoAd === 'function') {
-      player.skipVideoAd();
-      return;
-    }
+    // (There is no player-API step: `player.skipVideoAd` does not exist in
+    // YouTube's player, so the call this used to make could never run.)
 
-    // 3. Speed-through (stays within whatever is buffered)
+    // 2. Speed-through (stays within whatever is buffered)
     capturePlaybackSnapshot(video);
     if (!video.muted) video.muted = true;
     if (video.playbackRate < 16) video.playbackRate = 16;
 
-    // 4. Seek only if the target position is already in the browser's buffer.
+    // 3. Seek only if the target position is already in the browser's buffer.
     //    Seeking to an unbuffered range triggers Chrome's stall detector and
     //    shows "Experiencing interruptions?" — so we guard on buffered.end.
     if (video.duration > 0 && isFinite(video.duration) && video.buffered.length > 0) {
@@ -1023,21 +878,18 @@ import { proxyApply, wrapInstanceGetter } from '../scriptlets/shared-utils.js';
     }
   };
 
-  const isAdShowing = (player) => {
-    if (player.classList.contains('ad-showing') || player.classList.contains('ad-interrupting')) {
-      return true;
-    }
-    return !!queryVisible(player,
-      '.ad-showing, ' +
-      '.ytp-ad-player-overlay, ' +
-      '.ytp-ad-preview-container, ' +
-      '.ytp-ad-text, ' +
-      '.ytp-ad-module, ' +
-      '.video-ads .ytp-ad-image-overlay, ' +
-      '.ytp-ad-skip-button, ' +
-      '.ytp-ad-skip-button-modern'
-    );
-  };
+  // The player's own state classes are the only signal used.
+  //
+  // This used to fall back to "is any ad container visible?" — `.ytp-ad-module`
+  // among them. That container is a permanent part of the player: YouTube
+  // creates it once and hides it with its own stylesheet whenever no ad is
+  // playing. Anything that makes it visible (a cosmetic exception rule did,
+  // REVIEW-2026-12 Y1) then read as "ad showing" for the rest of the session,
+  // and doSkip() muted the real video and ran it at 16x until it stalled on
+  // the buffer. An element being visible is not evidence that an ad is
+  // playing; the class YouTube sets for the duration of one is.
+  const isAdShowing = (player) =>
+    player.classList.contains('ad-showing') || player.classList.contains('ad-interrupting');
 
   const restorePlayback = (player) => {
     if (!_playbackSnapshot) return;
@@ -1121,11 +973,16 @@ import { proxyApply, wrapInstanceGetter } from '../scriptlets/shared-utils.js';
     _observedPlayer = player;
 
     _adObs = new MutationObserver(() => schedulePlayerAdState(player));
+    // The player element's own `class` attribute, and nothing else: that is
+    // the whole of isAdShowing(). The previous `subtree` + `childList` +
+    // `style` observation fired for every progress-bar and caption update of
+    // normal playback, each one scheduling a frame that ran selector queries,
+    // getComputedStyle and getBoundingClientRect across the player. While an
+    // ad is showing, runAdLoop's own 150 ms timer is what looks for the skip
+    // button.
     _adObs.observe(player, {
       attributes: true,
-      attributeFilter: ['class', 'style'],
-      childList: true,
-      subtree: true,
+      attributeFilter: ['class'],
     });
 
     // Fire immediately in case the page loaded mid-ad

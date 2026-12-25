@@ -241,3 +241,26 @@ test('no-set-timeout-if: suppression and clearTimeout routing survive the Set re
     globalThis.clearTimeout = origClearTimeout;
   }
 });
+
+// docs/REVIEW-2026-12.md S8 — the toDataURL wrapper serialized its scratch
+// canvas with `offscreen.toDataURL(…)`, which is the wrapper itself.
+test('fingerprint-noise: one toDataURL() makes one scratch canvas, not a stack overflow', () => {
+  // Runs after the kill-switch test above, so the prototypes are patched.
+  // The scratch-canvas path needs a context that can draw; without these the
+  // wrapper falls straight through to the native call and proves nothing.
+  FakeCanvasContext.prototype.drawImage = () => {};
+  FakeCanvasContext.prototype.putImageData = () => {};
+  let created = 0;
+  const realCreate = globalThis.document.createElement;
+  globalThis.document.createElement = (...args) => { created += 1; return realCreate(...args); };
+  try {
+    const canvas = new FakeCanvas();
+    canvas.width = 4;
+    canvas.height = 4;
+    canvas.toDataURL('image/png');
+    // Prior code: 6,000+ canvases per call before the RangeError was swallowed.
+    assert.equal(created, 1);
+  } finally {
+    globalThis.document.createElement = realCreate;
+  }
+});

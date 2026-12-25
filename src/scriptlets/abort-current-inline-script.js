@@ -8,10 +8,11 @@ import { ABORT_MESSAGE, patternToRegex } from './shared-utils.js';
  *
  * uBlock Origin equivalent: acis / abort-current-inline-script
  *
- * @param {string} prop   - Property to intercept (e.g. "Math.random")
- * @param {string} search - Optional text to match in the calling script source
+ * @param {string} prop    - Property to intercept (e.g. "Math.random")
+ * @param {string} search  - Optional text to match in the calling script source
+ * @param {string} context - Optional pattern the calling script's `src` must match
  */
-export function abortCurrentInlineScript(prop, search) {
+export function abortCurrentInlineScript(prop, search, context) {
   if (!prop) return;
 
   // §4.9: this used to be `new RegExp(search)`. uBO escapes a plain-string
@@ -21,6 +22,7 @@ export function abortCurrentInlineScript(prop, search) {
   // — and silently widened 115 more, where `.` in a literal needle became
   // "any character" and aborted page scripts the filter never targeted.
   const re = search ? patternToRegex(search) : null;
+  const reContext = context ? patternToRegex(context) : null;
 
   const parts = prop.split('.');
   const lastProp = parts[parts.length - 1];
@@ -35,42 +37,82 @@ export function abortCurrentInlineScript(prop, search) {
       // aimed at a late-loading library was a no-op. Defer exactly as
       // abort-on-property-read.js and set-constant.js do: trap the parent and
       // re-arm once the page assigns it.
-      deferUntilParentExists(obj, p, () => abortCurrentInlineScript(prop, search));
+      deferUntilParentExists(obj, p, () => abortCurrentInlineScript(prop, search, context));
       return;
     }
     obj = parent;
   }
 
-  // Bind once, outside the descriptor. Binding inside the getter returned a
-  // fresh function on every read, so `Math.random !== Math.random` — a
-  // detection tell that also breaks identity caching in page code.
-  const original = obj[lastProp];
-  const originalValue = typeof original === 'function' ? original.bind(obj) : original;
+  // The value is handed back exactly as the page stored it (REVIEW-2026-12
+  // S4). This used to return `original.bind(obj)`:
+  //   - a bound function has none of the original's own properties and no
+  //     `prototype`, so `acs, $, …` on a page that had already loaded jQuery
+  //     left `$.ajax`, `$.fn` and `$.extend` undefined — the whole site broke;
+  //   - for `X.prototype.method` targets the method was bound to the
+  //     *prototype*, so every `el.addEventListener(…)` ran with the wrong
+  //     `this` ("Illegal invocation", page-wide).
+  // The caller supplies `this` at the call site, as it always did.
+  //
+  // An existing accessor keeps being consulted, as uBO does, rather than
+  // being frozen at whatever it returned at install time.
+  let accessor = null;
+  try {
+    const desc = Object.getOwnPropertyDescriptor(obj, lastProp);
+    if (desc && typeof desc.get === 'function') {
+      if (desc.configurable === false) return;
+      accessor = desc;
+    } else if (desc && desc.configurable === false) {
+      return; // cannot be trapped; leave the page's property alone
+    }
+  } catch {
+    return;
+  }
+  let value = accessor ? undefined : obj[lastProp];
 
-  Object.defineProperty(obj, lastProp, {
-    configurable: true,
-    enumerable: true,
-    get() {
-      // Check if the current script source matches the search pattern
-      const stack = new Error().stack || '';
-      const isInline = stack.includes('<anonymous>') || stack.includes('eval');
-      const currentScript = document.currentScript;
+  // uBO's `validate()`: the decision is made from the script element that is
+  // executing right now, and nothing else. The previous test also aborted
+  // whenever the *stack text* contained `<anonymous>` or `eval` — which a
+  // frame like `at Array.forEach (<anonymous>)` does — so a needle-less rule
+  // threw inside ordinary callbacks of scripts it never targeted, and a
+  // needle was matched against function names in the stack.
+  const validate = () => {
+    const current = document.currentScript;
+    if (!current) return;
+    const ScriptElement = globalThis.HTMLScriptElement;
+    if (typeof ScriptElement === 'function' && !(current instanceof ScriptElement)) return;
+    if (reContext) {
+      reContext.lastIndex = 0;
+      if (!reContext.test(current.src || '')) return;
+    }
+    if (re) {
+      re.lastIndex = 0;
+      if (!re.test(current.textContent || '')) return;
+    }
+    throw new ReferenceError(ABORT_MESSAGE);
+  };
 
-      if (isInline || (currentScript && currentScript.textContent)) {
-        const scriptText = currentScript?.textContent || stack;
-        if (!re || re.test(scriptText)) {
-          throw new ReferenceError(ABORT_MESSAGE);
+  try {
+    Object.defineProperty(obj, lastProp, {
+      configurable: true,
+      enumerable: true,
+      get() {
+        validate();
+        return accessor ? accessor.get.call(obj) : value;
+      },
+      set(v) {
+        // The trap stays armed across writes: `acs, $, …` injected before
+        // jQuery loads has to survive jQuery assigning `$`. (This used to
+        // redefine the property as plain data on the first write.) Stored in
+        // the closure, so there is no re-entry into this setter.
+        validate();
+        if (accessor) {
+          if (typeof accessor.set === 'function') accessor.set.call(obj, v);
+        } else {
+          value = v;
         }
-      }
-
-      return originalValue;
-    },
-    set(v) {
-      // A plain `obj[lastProp] = v` re-enters this very setter and blows the
-      // stack. Redefining as a data property replaces the accessor instead.
-      Object.defineProperty(obj, lastProp, { configurable: true, writable: true, value: v });
-    },
-  });
+      },
+    });
+  } catch { /* sealed object — nothing to trap */ }
 }
 
 /**

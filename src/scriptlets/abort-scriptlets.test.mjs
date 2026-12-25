@@ -137,3 +137,90 @@ test('aopr: re-applying the same rule is a no-op, and the abort still works', ()
   );
   assert.throws(() => globalThis.__aoprTwice, ReferenceError);
 });
+
+// ---------------------------------------------------------------------------
+// docs/REVIEW-2026-12.md S4 — acs/acis handed back `original.bind(obj)`,
+// dropped its trap on the first write, and sniffed the stack text.
+// ---------------------------------------------------------------------------
+
+test('S4: a trapped function keeps its own properties and prototype (jQuery-shaped)', () => {
+  function jq() { return 'called'; }
+  jq.ajax = () => 'ajax';
+  jq.fn = jq.prototype = { jquery: '3' };
+  globalThis.__acsJq = jq;
+  abortCurrentInlineScript('__acsJq', 'zzz_never_matches');
+
+  // Prior code: a bound copy — `$.ajax`, `$.fn` and `$.prototype` undefined.
+  assert.equal(globalThis.__acsJq, jq, 'the page gets its own function back');
+  assert.equal(globalThis.__acsJq.ajax(), 'ajax');
+  assert.equal(globalThis.__acsJq.fn.jquery, '3');
+  assert.equal(globalThis.__acsJq.prototype, jq.prototype);
+});
+
+test('S4: a trapped prototype method still runs with the caller\'s `this`', () => {
+  class Target { constructor() { this.tag = 'instance'; } who() { return this.tag; } }
+  globalThis.__AcsTarget = Target;
+  abortCurrentInlineScript('__AcsTarget.prototype.who', 'zzz_never_matches');
+
+  // Prior code bound the method to `Target.prototype`: `this.tag` undefined
+  // (on a DOM prototype: "Illegal invocation" for every call on the page).
+  assert.equal(new Target().who(), 'instance');
+});
+
+test('S4: the trap survives the page assigning the property', () => {
+  globalThis.__acsLate = undefined;
+  abortCurrentInlineScript('__acsLate', 'showAds');
+  globalThis.__acsLate = { loaded: true }; // the library arrives after the rule
+  assert.deepEqual(globalThis.__acsLate, { loaded: true });
+
+  document.currentScript = { textContent: 'showAds(__acsLate)' };
+  try {
+    // Prior code: the first write replaced the accessor with plain data, so
+    // a rule injected before its target loaded never fired.
+    assert.throws(() => globalThis.__acsLate, ReferenceError);
+  } finally {
+    document.currentScript = null;
+  }
+});
+
+test('S4: with no script element executing, nothing aborts — whatever the stack says', () => {
+  globalThis.__acsCallback = 5;
+  abortCurrentInlineScript('__acsCallback'); // needle-less, like 345 list rules
+  document.currentScript = null;
+
+  // `[].forEach` puts `at Array.forEach (<anonymous>)` on the stack. Prior
+  // code read that as "inline script" and threw inside ordinary callbacks.
+  let seen;
+  assert.doesNotThrow(() => { [1].forEach(() => { seen = globalThis.__acsCallback; }); });
+  assert.equal(seen, 5);
+
+  // A needle is matched against the script's text, never against the stack.
+  globalThis.__acsStack = 6;
+  abortCurrentInlineScript('__acsStack', 'namedLikeTheNeedle');
+  const namedLikeTheNeedle = () => globalThis.__acsStack;
+  assert.equal(namedLikeTheNeedle(), 6);
+});
+
+test('S4 (didn\'t re-break): a needle-less rule aborts a read made by a running script element', () => {
+  globalThis.__acsBare = 1;
+  abortCurrentInlineScript('__acsBare');
+  document.currentScript = { textContent: 'anything at all' };
+  try {
+    assert.throws(() => globalThis.__acsBare, ReferenceError);
+  } finally {
+    document.currentScript = null;
+  }
+});
+
+test('S4: the third argument limits the rule to scripts whose src matches', () => {
+  globalThis.__acsCtx = 1;
+  abortCurrentInlineScript('__acsCtx', '', 'ads.example');
+  try {
+    document.currentScript = { textContent: '', src: 'https://cdn.example/app.js' };
+    assert.equal(globalThis.__acsCtx, 1, 'a script from elsewhere is left alone');
+    document.currentScript = { textContent: '', src: 'https://ads.example/x.js' };
+    assert.throws(() => globalThis.__acsCtx, ReferenceError);
+  } finally {
+    document.currentScript = null;
+  }
+});

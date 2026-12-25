@@ -1,7 +1,7 @@
 /**
  * Hostname normalization helpers used by the allowlist and site-scoped lookups.
  */
-import { isPublicSuffix } from './psl.js';
+import { ancestorDomains, isPublicSuffix } from './psl.js';
 
 /**
  * Convert a user-entered hostname or URL-ish string into a canonical hostname.
@@ -101,4 +101,51 @@ export function normalizeAllowlist(domains) {
   }
 
   return normalized;
+}
+
+/**
+ * The entity keys a rule lookup should consult for `hostname`, most specific
+ * first: the hostname and each of its non-public ancestors with the public
+ * suffix replaced by `*`.
+ *
+ *   www.google.co.uk  ->  ['www.google.*', 'google.*']
+ *
+ * This is uBO's "entity" scope (`google.*##+js(…)`): one rule for a site that
+ * lives under many TLDs. Lists key such rules on the literal `name.*`, and the
+ * lookups walked literal hostname ancestors only, so none of them could ever
+ * match (REVIEW-2026-12 S1: 1,522 scriptlet rules and ~2,000 cosmetic
+ * selectors).
+ *
+ * Empty for anything without a registrable name under a suffix: a bare public
+ * suffix, a single-label host (`localhost`), an IP literal.
+ *
+ * @param {string} hostname
+ * @returns {string[]}
+ */
+export function entityKeys(hostname) {
+  const host = String(hostname || '').trim().toLowerCase().replace(/^\.+|\.+$/g, '');
+  if (!host || host.includes(':') || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) return [];
+  const chain = [...ancestorDomains(host)];
+  // A TLD the list does not name is still a public suffix (the list's implicit
+  // `*` rule); the walk above yields it as a last, dot-less entry.
+  if (chain.length !== 0 && !chain[chain.length - 1].includes('.')) chain.pop();
+  if (chain.length === 0) return [];
+  const registrable = chain[chain.length - 1];
+  const dotIdx = registrable.indexOf('.');
+  const suffixLength = registrable.length - dotIdx - 1;
+  return chain.map((domain) => `${domain.slice(0, domain.length - suffixLength)}*`);
+}
+
+/**
+ * Does a rule scoped to `domain` apply on `hostname`? `domain` is a literal
+ * hostname (exact, or any subdomain of it) or an entity (`name.*`).
+ *
+ * @param {string} domain
+ * @param {string} hostname
+ * @returns {boolean}
+ */
+export function scopeCoversHostname(domain, hostname) {
+  if (typeof domain !== 'string' || typeof hostname !== 'string' || !domain) return false;
+  if (domain.endsWith('.*')) return entityKeys(hostname).includes(domain);
+  return hostname === domain || hostname.endsWith(`.${domain}`);
 }

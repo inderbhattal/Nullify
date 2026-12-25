@@ -987,7 +987,10 @@ test('SW3 (didn\'t re-break): user and list hides, user procedural rules and exc
       const bundle = await hooks.getCosmeticBundleForPage('example.com');
       const sels = ruleSelectors(bundle.cssText).flat();
       assert.ok(!sels.includes('.site-ad') && !sels.includes('.user-ad'), `${tag}: excepted hides must go: ${bundle.cssText}`);
-      assert.match(bundle.exceptionCss, /\.site-ad/);
+      // REVIEW-2026-12 C1 — an exception is the selector's absence above, never
+      // a `revert` counter-rule (which also overrode the site's own CSS).
+      assert.equal(bundle.exceptionCss, '', `${tag}: no exception stylesheet is built`);
+      assert.ok(bundle.rules.exceptions.includes('.site-ad'), `${tag}: the procedural engine still learns the exception`);
     }, { realBundler, userCosmeticRules: {
       generic: ['.user-ad'], domainSpecific: {}, genericExceptions: ['.site-ad', '.user-ad'], domainExceptions: {} } });
   }
@@ -1094,12 +1097,14 @@ test('R2: a selector holding a CSS comment start never reaches the page CSS', as
     const tag = realBundler ? 'WASM' : 'JS fallback';
     await withIndexedWorker(async ({ hooks }) => {
       const bundle = await hooks.getCosmeticBundleForPage('example.com');
-      for (const [name, css] of [['cssText', bundle.cssText], ['exceptionCss', bundle.exceptionCss]]) {
-        assert.ok(!css.includes('/*'), `${tag}: ${name} must hold no comment start: ${css}`);
-      }
+      assert.ok(!bundle.cssText.includes('/*'), `${tag}: cssText must hold no comment start: ${bundle.cssText}`);
+      // REVIEW-2026-12 C1 — exceptions subtract; there is no exception sheet.
+      assert.equal(bundle.exceptionCss, '', `${tag}: no exception stylesheet is built`);
       const sels = ruleSelectors(bundle.cssText).flat();
       assert.ok(sels.includes('.next') && sels.includes('.site-ad'), `${tag}: the rules after it still apply: ${bundle.cssText}`);
-      assert.match(bundle.exceptionCss, /\.keep/, `${tag}: the exceptions after it still apply`);
+      assert.ok(!sels.includes('.keep'), `${tag}: the exceptions after it still apply: ${bundle.cssText}`);
+      assert.ok(bundle.rules.exceptions.includes('.keep') && !bundle.rules.exceptions.some((sel) => sel.includes('/*')),
+        `${tag}: the exception list is gated the same way: ${bundle.rules.exceptions}`);
     }, { realBundler, userCosmeticRules: {
       generic: ['/*.stale', '.ad /* old', '.next', '.keep'], domainSpecific: {},
       genericExceptions: ['/* x */.gone', '.keep'], domainExceptions: {} } });

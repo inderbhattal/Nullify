@@ -18,6 +18,8 @@ import { loadServiceWorker } from './sw-loader.mjs';
 
 const ALARM_FILTER_UPDATE = 'filter-list-update';
 const FLAG_ON = { featureFlags: { refreshCadenceV2: true } };
+// The flag defaults ON now; "flag off" is an explicit stored `false`.
+const FLAG_OFF = { featureFlags: { refreshCadenceV2: false } };
 const MINUTE = 60 * 1000;
 const HOUR = 60 * MINUTE;
 const DAY_MINUTES = 1440;
@@ -88,7 +90,7 @@ function metaFor(hooks, { fetchedAt, expiresMinutes = null, schemaVersion = hook
  */
 async function bootThenUpdate({ flagOn, meta }) {
   const stub = makeChromeStub();
-  const seed = flagOn ? FLAG_ON : {};
+  const seed = flagOn ? FLAG_ON : FLAG_OFF;
   const first = await loadServiceWorker({
     stub, seed, awaitReady: true, packagedSources: packagedSources(),
   });
@@ -301,7 +303,7 @@ test('4.5: an alarm run with every list inside its window is a clean no-op', asy
   const { chrome, hooks } = await loadServiceWorker({
     seed: FLAG_ON, awaitReady: true, packagedSources: packagedSources(),
   });
-  const remoteIds = hooks.ALL_KNOWN_LIST_IDS.filter((id) => id !== 'system-unbreak');
+  const remoteIds = hooks.REFRESHABLE_FILTER_LISTS.map((list) => list.id);
   const now = Date.now();
   const meta = Object.fromEntries(remoteIds.map((id) => [
     id, metaFor(hooks, { fetchedAt: now - HOUR, expiresMinutes: 8 * 60 }),
@@ -413,12 +415,13 @@ test('4.5 (flag off): behaviour is unchanged', async () => {
   // Fresh profile: the first refresh is a full interval away.
   {
     const { chrome, hooks } = await loadServiceWorker({
-      awaitReady: true, packagedSources: packagedSources(),
+      seed: FLAG_OFF, awaitReady: true, packagedSources: packagedSources(),
     });
     const creates = filterAlarmCreates(chrome);
     assert.equal(creates.length, 1);
     assert.deepEqual(creates[0].opts, { delayInMinutes: DAY_MINUTES, periodInMinutes: DAY_MINUTES });
-    assert.equal(hooks.isFeatureEnabled('refreshCadenceV2'), false, 'default OFF in this release');
+    assert.equal(hooks.FEATURE_DEFAULTS.refreshCadenceV2, true, 'default ON since the release after the one that introduced it');
+    assert.equal(hooks.isFeatureEnabled('refreshCadenceV2'), false, 'a stored false still switches it off');
 
     // The alarm refetches a list inside its window and records no meta.
     const seeded = metaFor(hooks, { fetchedAt: Date.now() - HOUR, expiresMinutes: 8 * 60 });
@@ -448,4 +451,27 @@ test('4.5 (flag off): behaviour is unchanged', async () => {
     assert.deepEqual(unexpectedCriticals(hooks), []);
     hooks.cancelPendingStatsPersistForTest();
   }
+});
+
+// URLhaus is ~33 MB of network rules and nothing else. The runtime refresh
+// keeps only cosmetic/scriptlet rules, so downloading it bought nothing and
+// failed the 16 MB budget on every pass ("Failed to fetch malware").
+test('the network-only malware list is never downloaded by a refresh', async () => {
+  const { chrome, hooks } = await loadServiceWorker({
+    seed: FLAG_ON, awaitReady: true, packagedSources: packagedSources(),
+  });
+  const malware = hooks.REMOTE_FILTER_LISTS.find((list) => list.id === 'malware');
+  assert.ok(malware, 'the list stays a known ruleset');
+  assert.equal(hooks.REFRESHABLE_FILTER_LISTS.some((list) => list.id === 'malware'), false);
+
+  const stub = listFetchStub({ [EASYLIST_URL]: 'example.com##.refreshed-rule\n' });
+  globalThis.fetch = stub.fetch;
+  const res = await chrome.runtime.sendMessage({ type: 'CHECK_FILTER_UPDATES' });
+
+  assert.equal(res.ok, true, JSON.stringify(res));
+  assert.equal(stub.fetched.includes(malware.url), false, 'forced "Update All" must skip it too');
+  assert.ok(stub.fetched.includes(EASYLIST_URL));
+  assert.equal(chrome.storage.local._data().filterListsMeta?.malware, undefined);
+
+  hooks.cancelPendingStatsPersistForTest();
 });

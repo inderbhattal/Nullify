@@ -213,9 +213,11 @@ for (const [mode, seed] of [['flag off', {}], ['flag on', FLAG_ON]]) {
 }
 
 test('5.2 (flag off): behaviour is unchanged', async () => {
-  const { chrome, hooks } = await loadServiceWorker({ awaitReady: true });
-  assert.equal(hooks.FEATURE_DEFAULTS.privacyRulesDiff, false,
-    'default OFF in the release that introduces it');
+  const { chrome, hooks } = await loadServiceWorker({
+    seed: { featureFlags: { privacyRulesDiff: false } }, awaitReady: true,
+  });
+  assert.equal(hooks.FEATURE_DEFAULTS.privacyRulesDiff, true,
+    'default ON since the release after the one that introduced it');
   assert.equal(hooks.isFeatureEnabled('privacyRulesDiff'), false);
 
   const probe = probeDynamicRules(chrome);
@@ -513,5 +515,72 @@ test('5.9 (didn\'t re-break): default and unknown personas still remove the rule
   } finally {
     restore();
   }
+  hooks.cancelPendingStatsPersistForTest();
+});
+
+// ---------------------------------------------------------------------------
+// docs/REVIEW-2026-12.md P1 — "Block third-party cookies" OFF called
+// `thirdPartyCookiesAllowed.set({ value: true })` on every worker start: it
+// forced third-party cookies ON and overrode the user's own Chrome setting.
+// ---------------------------------------------------------------------------
+
+const cookieCalls = (chrome, from = 0) => chrome.calls.entries
+  .slice(from)
+  .filter((c) => c.api.startsWith('privacy.thirdPartyCookies.'))
+  .map((c) => [c.api.split('.').pop(), c.opts]);
+
+test('P1: with the toggle off the browser\'s third-party cookie setting is released, never forced on', async () => {
+  const { chrome, hooks } = await loadServiceWorker({ awaitReady: true });
+  await hooks.whenBackgroundSetupDone();
+
+  const calls = cookieCalls(chrome);
+  assert.ok(calls.length >= 1, 'precondition: the boot applied the privacy settings');
+  for (const [method, opts] of calls) {
+    assert.equal(method, 'clear', `must not take control of the setting: ${method} ${JSON.stringify(opts)}`);
+  }
+  hooks.cancelPendingStatsPersistForTest();
+});
+
+test('P1 (didn\'t re-break): turning the toggle on still blocks third-party cookies', async () => {
+  const { chrome, hooks } = await loadServiceWorker({ awaitReady: true });
+  await hooks.whenBackgroundSetupDone();
+  const before = chrome.calls.entries.length;
+
+  await chrome.runtime.sendMessage({ type: 'UPDATE_SETTINGS', payload: { blockThirdPartyCookies: true } });
+  assert.deepEqual(cookieCalls(chrome, before).at(-1), ['set', { value: false }]);
+
+  await chrome.runtime.sendMessage({ type: 'UPDATE_SETTINGS', payload: { blockThirdPartyCookies: false } });
+  assert.deepEqual(cookieCalls(chrome, before).at(-1), ['clear', {}]);
+  hooks.cancelPendingStatsPersistForTest();
+});
+
+test('a failed settings read leaves the privacy rules exactly as they were', async () => {
+  // Every rule group is "on unless stored false", so a read that FAILED used
+  // to look like factory defaults: one storage fault re-added everything the
+  // user had switched off, while the options page still showed it off.
+  const OFF = {
+    stripTrackingHeaders: false, upgradeInsecureRequests: false, cacheProtection: false,
+    referrerControl: false, blockWebRTC: false, blockHyperlinkAuditing: false,
+  };
+  const { chrome, hooks } = await loadServiceWorker({ awaitReady: true });
+  await hooks.whenBackgroundSetupDone();
+  await chrome.runtime.sendMessage({ type: 'UPDATE_SETTINGS', payload: OFF });
+  const liveBefore = privacyRuleIds(chrome);
+  assert.deepEqual(liveBefore, [], 'precondition: the user switched every rule group off');
+  const callsBefore = chrome.calls.entries.length;
+
+  chrome.storage.local._failNextRead((keys) => keys.includes('settings'));
+  // A settings change with an empty payload re-applies without changing what
+  // is stored: the read below is the one the apply makes.
+  await hooks.applyPrivacySettings();
+
+  assert.deepEqual(privacyRuleIds(chrome), liveBefore, 'no rule may come back');
+  assert.deepEqual(
+    chrome.calls.entries.slice(callsBefore).filter((c) => c.api.startsWith('privacy.')), [],
+    'and no browser privacy control is touched');
+  assert.ok(
+    [...hooks.errorReport.warnings, ...hooks.errorReport.critical]
+      .some((entry) => entry.context === 'applyPrivacySettings:storageRead'),
+    'the fault is reported');
   hooks.cancelPendingStatsPersistForTest();
 });

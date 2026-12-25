@@ -1,4 +1,6 @@
-import { proxyApply, toMatcher, toRegex, wrapInstanceGetter } from './shared-utils.js';
+import {
+  memoizePerInstance, proxyApply, toMatcher, toRegex, wrapInstanceGetter,
+} from './shared-utils.js';
 
 /**
  * trusted-replace-fetch-response.js
@@ -15,6 +17,15 @@ import { proxyApply, toMatcher, toRegex, wrapInstanceGetter } from './shared-uti
  *   2. replacement  - Replacement text (empty string = remove)
  *   3. propsToMatch - URL pattern (string or /regex/); empty = match all
  */
+/** The URL of a `fetch()` first argument: a string, a `Request`, or a `URL`. */
+function requestUrl(input) {
+  if (typeof input === 'string') return input;
+  if (input == null) return '';
+  if (typeof input.url === 'string') return input.url;
+  // `fetch(new URL(…))` — the object has no `.url`; its string form is the href.
+  try { return String(input); } catch { return ''; }
+}
+
 export function trustedReplaceFetchResponse(pattern, replacement = '', propsToMatch = '') {
   if (!pattern) return;
 
@@ -22,8 +33,19 @@ export function trustedReplaceFetchResponse(pattern, replacement = '', propsToMa
   const matchUrl = propsToMatch ? toMatcher(propsToMatch) : () => true;
 
   const replace = async (context) => {
+    // Exactly one request, whatever happens to it. `context.reflect()` *is*
+    // the fetch: calling it again in a catch block — which this did — sent a
+    // failed request a second time, POST bodies included. uBO hands back the
+    // original promise instead, so the page sees the one real outcome.
+    const pending = context.reflect();
+    let response;
     try {
-      const response = await context.reflect();
+      response = await pending;
+    } catch {
+      return pending;
+    }
+
+    try {
       if (!response.ok) return response;
 
       // §5.38: there used to be a content-type allowlist here. uBO has no such
@@ -56,14 +78,14 @@ export function trustedReplaceFetchResponse(pattern, replacement = '', propsToMa
         headers
       });
     } catch {
-      return context.reflect();
+      // Reading or rebuilding the body failed. Only a clone was read, so the
+      // response the network produced is still intact — return that.
+      return response;
     }
   };
 
   proxyApply(window, 'fetch', (context) => {
-    const input = context.callArgs[0];
-    const url = typeof input === 'string' ? input : input?.url || '';
-    if (!matchUrl(url)) return context.reflect();
+    if (!matchUrl(requestUrl(context.callArgs[0]))) return context.reflect();
     return replace(context);
   });
 }
@@ -91,11 +113,16 @@ export function trustedReplaceXhrResponse(pattern, replacement = '', propsToMatc
     return context.reflect();
   });
 
-  const transform = (value, xhr) => {
-    if (intercepted.get(xhr) !== true) return value;
+  // Memoized per XHR — see memoizePerInstance(). Every read used to re-run the
+  // replacement over the whole body.
+  const replaceBody = memoizePerInstance((value) => {
     if (typeof value !== 'string') return value;
     return value.replace(findRe, replacement);
-  };
+  });
+  // The target check stays outside the memo: an XHR object can be re-opened
+  // against another URL, and a cached verdict must not outlive the request it
+  // was made for.
+  const transform = (value, xhr) => (intercepted.get(xhr) === true ? replaceBody(value, xhr) : value);
   wrapInstanceGetter(XHR.prototype, 'responseText', transform);
   wrapInstanceGetter(XHR.prototype, 'response', transform);
 }

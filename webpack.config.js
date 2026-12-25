@@ -5,7 +5,19 @@ import CopyWebpackPlugin from 'copy-webpack-plugin';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-export default {
+/**
+ * A function, so the devtool can depend on `--mode`.
+ *
+ * webpack's default devtool in development is `eval`: every module is wrapped
+ * in an `eval()` call. An MV3 extension cannot run that — the extension CSP
+ * forbids `eval` in the service worker, the pages and the content scripts —
+ * so `npm run dev` produced bundles in which the service worker registered no
+ * listeners and nothing loaded at all (REVIEW-2026-12 W2). Development builds
+ * get real source maps instead; production builds get none.
+ */
+export default (_env = {}, argv = {}) => ({
+  devtool: argv.mode === 'development' ? 'cheap-module-source-map' : false,
+
   entry: {
     'service-worker': './src/background/service-worker.js',
     'content': './src/content/content-main.js',
@@ -74,4 +86,4 @@ export default {
     // until the generated public-suffix table landed (§9.15).
     splitChunks: false,
   },
-};
+});

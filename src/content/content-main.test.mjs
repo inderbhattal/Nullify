@@ -27,6 +27,7 @@ import { readFile } from 'node:fs/promises';
 import vm from 'node:vm';
 
 import { PROC_OP_REGEX } from '../shared/proc-ops.js';
+import { normalizeHostname } from '../shared/hostname.js';
 
 const SOURCE_URL = new URL('./content-main.js', import.meta.url);
 
@@ -132,7 +133,8 @@ function makeEnv({
     CosmeticEngine: FakeEngine,
     activatePicker: (options) => state.pickerCalls.push(['activate', options]),
     deactivatePicker: () => state.pickerCalls.push(['deactivate']),
-    normalizeHostname: (h) => h,
+    // The real helper: which hostname this module reports is the point of Y2.
+    normalizeHostname,
     resolvePageRules: (res) => res?.rules ?? { generic: [], domainSpecific: [], exceptions: [] },
     // The real shared list: the point of §3.2 is that this module reads it.
     PROC_OP_REGEX,
@@ -216,21 +218,32 @@ test('the WASM URL is not published on an allowlisted YouTube page (§4.13)', as
   assert.equal(env.state.attrs.has('data-nullify-wasm'), false);
 });
 
-test('the WASM URL is published then withdrawn on a filtered YouTube page (§4.13)', async () => {
+test('W3: nothing is written to <html> on a filtered YouTube page', async () => {
+  // The shield no longer loads WASM from the page (REVIEW-2026-12 W3/W4), so
+  // the hand-off attribute — which published the extension ID to page script,
+  // arrived only after this round-trip, and was never written at all when the
+  // reply was an error — is gone rather than published-then-withdrawn.
   const env = makeEnv({ hostname: 'www.youtube.com', initRes: { isAllowed: false } });
   await run(env);
 
-  assert.equal(
-    env.state.attrs.get('data-nullify-wasm'),
-    'chrome-extension://abcdefghijklmnop/dist/nullify_core_bg.wasm',
-    'the MAIN-world shield can still read it'
-  );
+  assert.equal(env.state.attrs.size, 0, 'no attribute of any name is set on the root element');
+  assert.equal(env.state.timeouts.length, 0, 'and nothing is scheduled to withdraw one');
+});
 
-  // Prior code left it on <html> for the life of the document.
-  const pending = env.state.timeouts.filter((t) => t.ms === 0);
-  assert.ok(pending.length > 0, 'withdrawal scheduled');
-  for (const timer of pending) timer.fn();
-  assert.equal(env.state.attrs.has('data-nullify-wasm'), false);
+test('Y2: the page hostname is reported with its `www.` label', async () => {
+  // Lists key rules on the exact host (`www.youtube.com##+js(…)`) and the
+  // worker's lookup walks up from the reported name, so stripping `www.` here
+  // started the walk one level too high and skipped the key entirely.
+  for (const [host, expected] of [
+    ['www.youtube.com', 'www.youtube.com'],
+    ['WWW.Example.COM', 'www.example.com'],
+    ['example.com', 'example.com'],
+  ]) {
+    const env = makeEnv({ hostname: host, initRes: { isAllowed: false } });
+    await run(env);
+    const init = env.state.sent.find((m) => m.type === 'GET_INIT_DATA');
+    assert.equal(init.payload.hostname, expected);
+  }
 });
 
 test('the WASM URL is never published off YouTube (§4.13 didn\'t re-break)', async () => {
@@ -345,6 +358,12 @@ test('3.2: a string-form :others() rule constructs the engine', async () => {
 // ---------------------------------------------------------------------------
 // docs/REVIEW-2026-09.md §5.10 — the two injected sheets carried the fixed ids
 // `__nullify_frame_css__` / `__nullify_exception_css__` on every page.
+//
+// docs/REVIEW-2026-12.md Y1/C1 — there is one sheet now. The second one was
+// `selector { display: revert !important }`, which rolled the property back to
+// the browser default and so overrode the SITE's own CSS too. `exceptionCss`
+// stays in this fixture as what an older worker would still send: the content
+// script must ignore it.
 // ---------------------------------------------------------------------------
 
 const STYLED_INIT = {
@@ -362,14 +381,8 @@ test('5.10: injected style ids are not fixed strings', async () => {
 
   const idsA = a.state.styles.map((node) => node.id);
   const idsB = b.state.styles.map((node) => node.id);
-  assert.equal(idsA.length, 2);
-  assert.equal(idsB.length, 2);
-
-  // The pair must be distinct by construction, not by luck: injectStyle
-  // replaces by getElementById, so two equal ids would make the exception
-  // sheet remove the hide sheet and leave the frame with no cosmetic CSS.
-  assert.notEqual(idsA[0], idsA[1], 'the hide and exception sheets must not share an id');
-  assert.notEqual(idsB[0], idsB[1], 'the hide and exception sheets must not share an id');
+  assert.equal(idsA.length, 1);
+  assert.equal(idsB.length, 1);
 
   // Prior code: every document carried the same two names, so
   // `document.getElementById('__nullify_frame_css__')` both detected the
@@ -388,20 +401,23 @@ test('5.10 (didn\'t re-break): re-injection in the same document still replaces 
   const env = makeEnv({ hostname: 'example.test', initRes: STYLED_INIT });
   await run(env);
   const first = [...env.state.styles];
-  assert.equal(first.length, 2);
+  assert.equal(first.length, 1);
 
   // The tokens are rolled once per document and held in module scope, so a
-  // second pass finds the first pass's sheets by id and replaces them instead
-  // of stacking a duplicate pair.
+  // second pass finds the first pass's sheet by id and replaces it instead
+  // of stacking a duplicate.
   await env.context.main();
-  assert.equal(env.state.styles.length, 2);
+  assert.equal(env.state.styles.length, 1);
   assert.deepEqual(env.state.styles.map((node) => node.id), first.map((node) => node.id));
   for (const node of first) assert.equal(env.state.styles.includes(node), false, 'replaced, not kept');
-  // The hide sheet stays first and the exception sheet last, so it still wins.
-  assert.deepEqual(
-    env.state.styles.map((node) => node.textContent),
-    [STYLED_INIT.cssText, STYLED_INIT.exceptionCss]
-  );
+  // Y1/C1: the hide sheet only — a `revert` sheet is never injected.
+  assert.deepEqual(env.state.styles.map((node) => node.textContent), [STYLED_INIT.cssText]);
+});
+
+test('Y1/C1: no stylesheet the content script adds ever says `revert`', async () => {
+  const env = makeEnv({ hostname: 'example.test', initRes: STYLED_INIT });
+  await run(env);
+  for (const node of env.state.styles) assert.doesNotMatch(node.textContent, /revert/);
 });
 
 // ---------------------------------------------------------------------------
@@ -435,7 +451,7 @@ test('5.11 (didn\'t re-break): the <style> is added when the field is absent or 
     await run(env);
     assert.deepEqual(
       env.state.styles.map((node) => node.textContent),
-      [STYLED_INIT.cssText, STYLED_INIT.exceptionCss],
+      [STYLED_INIT.cssText],
       `earlyCssApplied=${String(earlyCssApplied)}`
     );
   }

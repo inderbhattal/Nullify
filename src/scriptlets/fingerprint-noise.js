@@ -71,10 +71,15 @@ export function fingerprintNoise() {
       const octx = offscreen.getContext('2d');
       if (octx) {
         octx.drawImage(this, 0, 0);
-        const imageData = octx.getImageData(0, 0, offscreen.width, offscreen.height);
+        // The NATIVE methods, on the scratch canvas (REVIEW-2026-12 S8).
+        // `offscreen.toDataURL` is this very wrapper: calling it recursed —
+        // one page call allocated thousands of full-size canvases before the
+        // stack overflowed into the catch below — and `octx.getImageData` is
+        // the wrapper above, which perturbed the pixels a second time.
+        const imageData = origGetImageData.call(octx, 0, 0, offscreen.width, offscreen.height);
         perturbPixels(imageData.data, getCanvasSalt(this));
         octx.putImageData(imageData, 0, 0);
-        return offscreen.toDataURL.apply(offscreen, arguments);
+        return origToDataURL.apply(offscreen, arguments);
       }
     } catch { }
     return origToDataURL.apply(this, arguments);

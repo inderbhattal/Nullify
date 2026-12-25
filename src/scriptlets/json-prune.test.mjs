@@ -119,3 +119,43 @@ test('plain dotted paths keep working', () => {
   assert.equal('url' in result.playerAds, false);
   assert.equal(result.playerAds.id, 1);
 });
+
+// ---------------------------------------------------------------------------
+// REVIEW-2026-12 S9 — json-prune-xhr-response re-parsed the body on every read
+// ---------------------------------------------------------------------------
+
+test('json-prune-xhr-response: the body is parsed and pruned once per response', async () => {
+  const { jsonPruneXhrResponse } = await import('./json-prune.js');
+
+  globalThis.XMLHttpRequest = class FakeXHR {
+    open(method, url) { this._url = url; }
+    get responseText() { return this._body ?? ''; }
+    get response() { return this._body ?? ''; }
+  };
+  // corpus: www.youtube.com##+js(json-prune-xhr-response, adPlacements adSlots …, , propsToMatch, /\/player(?:\?.+)?$/)
+  jsonPruneXhrResponse('adPlacements adSlots', '', 'propsToMatch', '/\\/player(?:\\?.+)?$/');
+
+  let parses = 0;
+  const nativeParse = JSON.parse;
+  JSON.parse = function (...args) { parses += 1; return nativeParse.apply(this, args); };
+  try {
+    const xhr = new globalThis.XMLHttpRequest();
+    xhr.open('POST', 'https://www.youtube.com/youtubei/v1/player');
+    xhr._body = '{"adPlacements":[1],"adSlots":[2],"videoDetails":{"videoId":"v"}}';
+
+    for (let i = 0; i < 20; i++) {
+      assert.equal(xhr.responseText, '{"videoDetails":{"videoId":"v"}}');
+    }
+    assert.equal(xhr.response, '{"videoDetails":{"videoId":"v"}}');
+    assert.equal(parses, 1, '21 reads of one body must cost one parse');
+
+    // A request the rule does not target is never parsed at all.
+    const other = new globalThis.XMLHttpRequest();
+    other.open('GET', 'https://www.youtube.com/api/stats/qoe');
+    other._body = '{"adPlacements":[1]}';
+    assert.equal(other.responseText, '{"adPlacements":[1]}');
+    assert.equal(parses, 1);
+  } finally {
+    JSON.parse = nativeParse;
+  }
+});

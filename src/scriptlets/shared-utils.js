@@ -486,6 +486,33 @@ export function proxyApply(owner, prop, handler) {
 }
 
 /**
+ * `proxyApply` addressed by a property chain from the global object —
+ * `JSON.stringify`, `Node.prototype.appendChild` — the way list rules name a
+ * method. Nothing is installed when any link of the chain is missing or the
+ * leaf is not a function: a rule aimed at an API this page does not have is a
+ * no-op, never a deferred trap.
+ *
+ * @returns {Function|null} the original function, or null when not installable.
+ */
+export function proxyApplyPath(path, handler) {
+  if (typeof path !== 'string' || path === '') return null;
+  const parts = path.split('.');
+  const prop = parts.pop();
+  let owner = globalThis;
+  for (const part of parts) {
+    if (part === '__proto__' || part === 'constructor') return null;
+    try {
+      owner = owner[part];
+    } catch {
+      return null;
+    }
+    if (owner === null || (typeof owner !== 'object' && typeof owner !== 'function')) return null;
+  }
+  if (prop === '' || prop === '__proto__' || prop === 'constructor') return null;
+  return proxyApply(owner, prop, handler);
+}
+
+/**
  * Wrap a prototype accessor so `transform(value, instance)` post-processes
  * every read, leaving no own property on any instance.
  *
@@ -589,6 +616,32 @@ export function defineNativeGetter(target, prop, read) {
 export function defineNavigatorValue(key, value) {
   if (defineNativeGetter(Navigator.prototype, key, () => value)) return true;
   return defineNativeGetter(navigator, key, () => value);
+}
+
+/**
+ * Memoize a `wrapInstanceGetter` transform per instance.
+ *
+ * `xhr.responseText` and `xhr.response` are read as often as the page likes —
+ * once per `readystatechange`, and again by every layer that wraps the same
+ * getter. Without this each read re-ran the transform over the whole body:
+ * 20 reads of a 2 MB response were 20 `JSON.parse` + prune + `JSON.stringify`
+ * passes. uBO keys its cache on the response length; comparing the value
+ * itself is as cheap (the browser hands back the same string once loading has
+ * finished) and cannot confuse two different bodies of equal length.
+ */
+export function memoizePerInstance(transform) {
+  const cache = new WeakMap();
+  return (value, instance) => {
+    const hit = cache.get(instance);
+    if (hit !== undefined && hit.input === value) return hit.output;
+    const output = transform(value, instance);
+    try {
+      cache.set(instance, { input: value, output });
+    } catch {
+      // Not an object (a getter invoked on a primitive receiver): no cache.
+    }
+    return output;
+  };
 }
 
 // ---------------------------------------------------------------------------

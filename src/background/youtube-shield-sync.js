@@ -174,6 +174,7 @@ export function createYouTubeShieldSync({
         .executeScript({
           target,
           world: 'MAIN',
+          injectImmediately: true,
           files: [runtimeAssetPath('youtube-shield.js')],
         })
         .catch(() => { clean = false; });

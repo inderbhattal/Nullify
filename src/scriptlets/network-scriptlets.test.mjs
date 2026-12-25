@@ -205,3 +205,85 @@ test('prevent-fetch: url: prefix, conjunction, and bare patterns still work', as
   // request through and then discarded its body would pass them.
   assert.equal(realCalls, 1, 'exactly one request should have hit the real fetch');
 });
+
+// ---------------------------------------------------------------------------
+// REVIEW-2026-12 S9 — trusted-replace-* must be safe to run on a live player
+//
+// uBO ships five `trusted-replace-fetch-response` and two
+// `trusted-replace-xhr-response` rules for www.youtube.com. Once those reach
+// the page (Y2) these two behaviours stop being theoretical.
+// ---------------------------------------------------------------------------
+
+test('trfr: a rejected fetch is reported once, not sent a second time', async () => {
+  let requests = 0;
+  globalThis.fetch = async () => { requests += 1; throw new TypeError('Failed to fetch'); };
+  trustedReplaceFetchResponse('adPlacements', 'no_ads', 'player?');
+
+  await assert.rejects(
+    () => window.fetch('https://www.youtube.com/youtubei/v1/player?key=x', { method: 'POST', body: '{}' }),
+    /Failed to fetch/,
+    'the page must see the original rejection',
+  );
+  assert.equal(requests, 1, 'a failed request must not be re-issued — POST bodies included');
+});
+
+test('trfr: a body that cannot be read comes back as the original response, with no second request', async () => {
+  let requests = 0;
+  let original = null;
+  globalThis.fetch = async () => {
+    requests += 1;
+    original = jsonResponse('{"adPlacements":[1]}');
+    // The clone's stream breaks mid-body.
+    original.clone = () => ({ text: async () => { throw new TypeError('network error'); } });
+    return original;
+  };
+  trustedReplaceFetchResponse('adPlacements', 'no_ads', 'player?');
+
+  const res = await window.fetch('https://www.youtube.com/youtubei/v1/player?key=x');
+
+  assert.equal(requests, 1);
+  assert.equal(res, original, 'the untouched network response');
+  assert.equal(res.bodyUsed, false);
+});
+
+test('trfr: fetch(new URL(…)) is matched like a string or a Request', async () => {
+  globalThis.fetch = async () => jsonResponse('{"adPlacements":[1]}');
+  trustedReplaceFetchResponse('adPlacements', 'no_ads', 'player?');
+
+  const viaUrlObject = await window.fetch(new URL('https://www.youtube.com/youtubei/v1/player?key=x'));
+  assert.equal((await viaUrlObject.text()).includes('no_ads'), true);
+
+  const viaRequest = await window.fetch(new Request('https://www.youtube.com/youtubei/v1/player?key=x'));
+  assert.equal((await viaRequest.text()).includes('no_ads'), true);
+
+  const unrelated = await window.fetch(new URL('https://www.youtube.com/api/stats/qoe'));
+  assert.equal((await unrelated.text()).includes('adPlacements'), true, 'a non-matching URL object is left alone');
+});
+
+test('trxr: the replacement runs once per response, however often the page reads it', () => {
+  const FakeXHR = makeFakeXHRClass();
+  globalThis.XMLHttpRequest = FakeXHR;
+
+  // Count the work through the pattern itself: `replace` consults
+  // `Symbol.replace` on a RegExp, and a /regex/ argument compiles to one.
+  let runs = 0;
+  const nativeReplace = RegExp.prototype[Symbol.replace];
+  RegExp.prototype[Symbol.replace] = function (...args) { runs += 1; return nativeReplace.apply(this, args); };
+  try {
+    trustedReplaceXhrResponse('/"adPlacements"/', '"no_ads"', 'player?');
+    const xhr = new window.XMLHttpRequest();
+    xhr.open('POST', 'https://www.youtube.com/youtubei/v1/player?key=x');
+    xhr._responseText = '{"adPlacements":[1]}';
+
+    for (let i = 0; i < 20; i++) assert.equal(xhr.responseText, '{"no_ads":[1]}');
+    assert.equal(xhr.response, '{"no_ads":[1]}', '`response` shares the result with `responseText`');
+    assert.equal(runs, 1);
+
+    // A longer body (the next progress chunk) is a different value: recomputed.
+    xhr._responseText = '{"adPlacements":[1],"more":true}';
+    assert.equal(xhr.responseText, '{"no_ads":[1],"more":true}');
+    assert.equal(runs, 2);
+  } finally {
+    RegExp.prototype[Symbol.replace] = nativeReplace;
+  }
+});

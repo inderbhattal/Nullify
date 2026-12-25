@@ -15,7 +15,11 @@ import { normalizeHostname } from '../shared/hostname.js';
 import { resolvePageRules } from '../shared/rule-transport.js';
 import { PROC_OP_REGEX } from '../shared/proc-ops.js';
 
-const hostname = normalizeHostname(location.hostname);
+// The page's real hostname, `www.` label included: the service worker looks
+// rules up under it, and lists key rules on the exact host (REVIEW-2026-12 Y2).
+// The worker re-derives it from `sender.url` for real frames; this value only
+// decides for `about:blank`-style frames and for error reports.
+const hostname = normalizeHostname(location.hostname, { stripWww: false });
 // Per-document random tokens, not fixed names (§5.10, 2026-09): the ids were
 // `__nullify_frame_css__` / `__nullify_exception_css__` on every page, which
 // made `document.getElementById(…)` a one-line blocker probe and a handle for
@@ -28,41 +32,11 @@ const hostname = normalizeHostname(location.hostname);
 // that page load. A page that can find one id can enumerate the other anyway.
 const randomStyleId = () => 'n' + Math.random().toString(36).slice(2, 10);
 const FRAME_STYLE_ID = randomStyleId();
-const FRAME_EXCEPTION_STYLE_ID = `${FRAME_STYLE_ID}x`;
-const WASM_ATTR = 'data-nullify-wasm';
-const YOUTUBE_HOSTNAMES = new Set(['youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com']);
 
 // Retained so the observer and its 5-minute interval can be torn down when the
 // document goes away — `stopObserver()` previously had no production caller
 // because the engine was a local of `main()` (§5.19).
 let engine = null;
-
-/**
- * Hand the MAIN-world YouTube shield a URL for the WASM binary, which it
- * cannot build itself (`chrome.runtime.getURL` is not reliably available
- * there).
- *
- * The attribute publishes the extension ID to page script, so it is written
- * only once the page is known *not* to be allowlisted, and only for as long as
- * the shield needs to read it (§4.13). The shield reads it synchronously at
- * document_start and otherwise picks it up through a MutationObserver on
- * `documentElement`; observer callbacks are delivered as microtasks, so by the
- * next macrotask the URL has been captured and the attribute can go.
- */
-function exposeYouTubeWasmUrl() {
-  if (!YOUTUBE_HOSTNAMES.has(hostname)) return;
-  try {
-    const root = document.documentElement;
-    const getURL = chrome.runtime?.getURL?.bind(chrome.runtime);
-    if (!root || typeof getURL !== 'function') return;
-    root.setAttribute(WASM_ATTR, getURL('dist/nullify_core_bg.wasm'));
-    setTimeout(() => {
-      try { root.removeAttribute(WASM_ATTR); } catch { /* document torn down */ }
-    }, 0);
-  } catch {
-    // MAIN-world youtube-shield falls back to its own chrome.runtime path.
-  }
-}
 
 function injectStyle(id, cssText, append = false) {
   if (!cssText) return;
@@ -97,12 +71,9 @@ async function main() {
     throw new Error(`GET_INIT_DATA failed: ${initRes.error}`);
   }
 
-  const { isAllowed, cssText, exceptionCss, earlyCssApplied } = initRes || {};
+  const { isAllowed, cssText, earlyCssApplied } = initRes || {};
 
   if (isAllowed === true) return;
-
-  // Only now is the page known not to be allowlisted (§4.13).
-  exposeYouTubeWasmUrl();
 
   // §5.11 (2026-09): `performEarlyInjection` has usually already inserted this
   // same CSS as a user-origin sheet, so these two were a second copy of it in
@@ -113,9 +84,13 @@ async function main() {
   // `singleCssInjection` flag is on, and a reply that wins the race against
   // the insertCSS reports false, which costs a duplicate in that window
   // rather than a frame with no CSS at all.
+  //
+  // Hide rules only. There is no "exception" stylesheet any more: an excepted
+  // selector is left out of `cssText` by the service worker. The sheet this
+  // used to add (`selector { display: revert !important }`) overrode the
+  // site's own CSS, not just ours (REVIEW-2026-12 Y1/C1).
   if (earlyCssApplied !== true) {
     injectStyle(FRAME_STYLE_ID, cssText);
-    injectStyle(FRAME_EXCEPTION_STYLE_ID, exceptionCss, true);
   }
 
   // Prefers the base64 binary bundle, falls back to the JSON rules if it is

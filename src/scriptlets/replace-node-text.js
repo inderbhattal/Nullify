@@ -14,6 +14,44 @@ import { getExtraArgs, patternToRegex } from './shared-utils.js';
  *
  * Varargs: `includes`/`condition`, `excludes`, `sedCount`, `stay`, `quitAfter`.
  */
+
+/**
+ * How to hand new text to a <script> node.
+ *
+ * A page that sends `require-trusted-types-for 'script'` — YouTube does — only
+ * accepts a `TrustedScript` there; assigning a plain string throws. uBO's
+ * `replaceNodeTextFn` creates a pass-through Trusted Types policy for exactly
+ * this, and without the same thing `rmnt, script, window,"fetch"` and the
+ * `trusted-rpnt … serverContract` rule cannot work on YouTube at all
+ * (REVIEW-2026-12 Y10).
+ *
+ * The policy is created on first use, not at install: most pages never have a
+ * matching <script>, and a policy is something the page can see being made.
+ * A page may also restrict policy names (`trusted-types a b`); `createPolicy`
+ * then throws, the plain string is returned, and the write below fails closed.
+ */
+function makeScriptTextFactory() {
+  let policy;
+  return (text) => {
+    if (policy === undefined) {
+      policy = null;
+      try {
+        const tt = globalThis.trustedTypes;
+        if (
+          tt && typeof tt.getPropertyType === 'function' && typeof tt.createPolicy === 'function' &&
+          tt.getPropertyType('script', 'textContent') === 'TrustedScript'
+        ) {
+          const name = `p${Math.random().toString(36).slice(2)}`;
+          policy = tt.createPolicy(name, { createScript: (value) => value });
+        }
+      } catch {
+        policy = null;
+      }
+    }
+    return policy ? policy.createScript(text) : text;
+  };
+}
+
 function replaceNodeTextCore(nodeName, pattern, replacement, extraArgs) {
   const reNodeName = patternToRegex(nodeName, 'i', true);
   const rePattern = patternToRegex(pattern, 'gms');
@@ -24,6 +62,7 @@ function replaceNodeTextCore(nodeName, pattern, replacement, extraArgs) {
 
   let sedCount = extraArgs.sedCount || 0;
   let observer = null;
+  const scriptText = makeScriptTextFactory();
 
   /** @returns {boolean} whether to keep going. */
   const handleNode = (node) => {
@@ -41,7 +80,16 @@ function replaceNodeTextCore(nodeName, pattern, replacement, extraArgs) {
     rePattern.lastIndex = 0;
     // An empty pattern means "replace the whole text", which is how
     // remove-node-text blanks a matching <script>.
-    node.textContent = pattern !== '' ? before.replace(rePattern, replacement) : replacement;
+    const after = pattern !== '' ? before.replace(rePattern, replacement) : replacement;
+    try {
+      node.textContent = node.nodeName === 'SCRIPT' ? scriptText(after) : after;
+    } catch {
+      // The page refuses the write — Trusted Types with a policy allowlist we
+      // are not on. Nothing this scriptlet does can work in this document, so
+      // stop: the alternative is throwing out of the observer callback for
+      // every matching node the page ever adds.
+      return false;
+    }
     return sedCount === 0 || (sedCount -= 1) !== 0;
   };
 

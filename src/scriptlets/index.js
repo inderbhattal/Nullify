@@ -44,6 +44,8 @@ import { trustedSetConstant } from './trusted-set-constant.js';
 import { spoofCss } from './spoof-css.js';
 import { trustedReplaceFetchResponse, trustedReplaceXhrResponse } from './trusted-replace-fetch-response.js';
 import { trustedClickElement } from './trusted-click-element.js';
+import { editInboundObject, trustedEditInboundObject } from './edit-inbound-object.js';
+import { trustedPreventDomBypass } from './trusted-prevent-dom-bypass.js';
 import { m3uPrune } from './m3u-prune.js';
 import { hideWindowError } from './hide-window-error.js';
 import { fingerprintNoise } from './fingerprint-noise.js';
@@ -155,10 +157,18 @@ const REGISTRY = new Map([
   ['trusted-click-element', trustedClickElement],
   ['tce', trustedClickElement],
 
+  // Argument editing and fresh-realm defence (uBO's current YouTube rules)
+  ['edit-inbound-object', editInboundObject],
+  ['trusted-edit-inbound-object', trustedEditInboundObject],
+  ['trusted-prevent-dom-bypass', trustedPreventDomBypass],
+
   // Anti-adblock / CSS spoofing
   ['spoof-css', spoofCss],
   ['trusted-replace-fetch-response', trustedReplaceFetchResponse],
   ['trfr', trustedReplaceFetchResponse],
+  // uBO's own short name. The lists switched to it; without the alias the
+  // YouTube rules that use it were counted as unknown and skipped.
+  ['trusted-rpfr', trustedReplaceFetchResponse],
   ['trusted-replace-xhr-response', trustedReplaceXhrResponse],
   ['trxr', trustedReplaceXhrResponse],
   ['hide-window-error', hideWindowError],
@@ -191,7 +201,8 @@ const REGISTRY = new Map([
 const TRUSTED_SCRIPTLETS = new Set([
   'trusted-set-constant', 'tsc', 'trusted-set',
   'trusted-click-element', 'tce',
-  'trusted-replace-fetch-response', 'trfr',
+  'trusted-edit-inbound-object', 'trusted-prevent-dom-bypass',
+  'trusted-replace-fetch-response', 'trfr', 'trusted-rpfr',
   'trusted-replace-xhr-response', 'trxr',
   'trusted-set-cookie', 'trusted-set-cookie-reload',
   'trusted-set-local-storage-item', 'trusted-set-session-storage-item',

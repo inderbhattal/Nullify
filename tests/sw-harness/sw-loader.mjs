@@ -31,10 +31,22 @@
  *     cosmetic/scriptlet index can actually be built in-harness; without it
  *     every list fetch fails and the index is empty, which makes "the index
  *     went silently dead" unobservable.
+ *   - `wasm` answers the worker's request for `nullify_core_bg.wasm`
+ *     (REVIEW-2026-12 W1/T1). `'real'` serves the built artifact, so the
+ *     worker takes its primary, WASM-up path; a `Uint8Array` serves those
+ *     bytes (a binary that does not match the glue reproduces the
+ *     rebuilt-without-reload failure); a function is called per request and
+ *     may throw. NOTE: the wasm-bindgen glue is one module instance per Node
+ *     process, so once a worker in a test file has initialized the real core,
+ *     every later worker in that file has it too — order tests accordingly.
  */
+
+import { readFileSync } from 'node:fs';
 
 import { makeChromeStub } from './chrome-stub.mjs';
 import { makeIndexedDBStub } from './idb-stub.mjs';
+
+const REAL_WASM_URL = new URL('../../src/shared/wasm/nullify_core_bg.wasm', import.meta.url);
 
 let instanceCounter = 0;
 
@@ -68,6 +80,7 @@ export async function loadServiceWorker({
   awaitReady = false,
   cold = false,
   packagedSources = null,
+  wasm = null,
 } = {}) {
   const chromeStub = stub ?? makeChromeStub();
 
@@ -94,6 +107,17 @@ export async function loadServiceWorker({
     if (coldGate) await coldGate;
     if (packagedSources && String(url).includes('filter-sources.json')) {
       return { ok: true, json: async () => packagedSources };
+    }
+    if (wasm && String(url).endsWith('nullify_core_bg.wasm')) {
+      const source = typeof wasm === 'function' ? await wasm(String(url)) : wasm;
+      const bytes = source === 'real' ? readFileSync(REAL_WASM_URL) : source;
+      return {
+        ok: true,
+        status: 200,
+        statusText: 'OK',
+        arrayBuffer: async () =>
+          bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
+      };
     }
     throw new Error(NETWORK_DISABLED);
   };

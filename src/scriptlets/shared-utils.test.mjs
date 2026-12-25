@@ -98,3 +98,39 @@ test('toRegex: keeps the global flag — it feeds String.replace, not test()', (
   assert.equal(toRegex('ad').global, true);
   assert.equal('ad ad ad'.replace(toRegex('ad'), 'x'), 'x x x');
 });
+
+// ---------------------------------------------------------------------------
+// REVIEW-2026-12 S9 — memoizePerInstance
+// ---------------------------------------------------------------------------
+
+test('memoizePerInstance caches per instance and per input value', async () => {
+  const { memoizePerInstance } = await import('./shared-utils.js');
+  const calls = [];
+  const transform = memoizePerInstance((value, instance) => {
+    calls.push([value, instance.id]);
+    return `${value}!`;
+  });
+  const a = { id: 'a' };
+  const b = { id: 'b' };
+
+  assert.equal(transform('x', a), 'x!');
+  assert.equal(transform('x', a), 'x!');
+  assert.equal(calls.length, 1, 'same instance, same input: cached');
+
+  assert.equal(transform('x', b), 'x!');
+  assert.equal(calls.length, 2, 'another instance does not share the entry');
+
+  assert.equal(transform('xy', a), 'xy!');
+  assert.equal(calls.length, 3, 'a new input for the same instance is recomputed');
+
+  assert.equal(transform('x', a), 'x!');
+  assert.equal(calls.length, 4, 'only the latest input is kept per instance');
+});
+
+test('memoizePerInstance tolerates a receiver it cannot key on', async () => {
+  const { memoizePerInstance } = await import('./shared-utils.js');
+  const transform = memoizePerInstance((value) => value.toUpperCase());
+
+  assert.equal(transform('x', undefined), 'X');
+  assert.equal(transform('x', 'primitive'), 'X');
+});

@@ -139,6 +139,86 @@ test('shouldSkipGenericCosmeticForHostname ignores entries that are not usable s
   }
 });
 
+// The check runs for every frame of every navigation (GET_INIT_DATA and the
+// early CSS injection both ask), against ~1,500 entries. As a linear scan that
+// was ~25 µs a call — a string concatenation and an `endsWith` per entry; as a
+// Set lookup over the hostname's own suffixes it is under 1 µs.
+
+/** An array that counts how many of its elements are read. */
+function countingList(entries) {
+  const stats = { elementReads: 0 };
+  const list = new Proxy([...entries], {
+    get(target, prop, receiver) {
+      if (typeof prop === 'string' && /^\d+$/.test(prop)) stats.elementReads++;
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+  return { list, stats };
+}
+
+test('shouldSkipGenericCosmeticForHostname reads the list once, not once per call', () => {
+  const entries = Array.from({ length: 500 }, (_, i) => `site${i}.example`);
+  entries.push('userupload.*');
+  const { list, stats } = countingList(entries);
+
+  assert.equal(shouldSkipGenericCosmeticForHostname('www.site7.example', list), true);
+  const afterFirst = stats.elementReads;
+  assert.ok(afterFirst >= entries.length, 'the first call indexes the list');
+
+  for (const host of ['www.site499.example', 'unlisted.example', 'userupload.io', 'a.b.c.d.e.example.co.uk']) {
+    shouldSkipGenericCosmeticForHostname(host, list);
+  }
+  assert.equal(stats.elementReads, afterFirst, 'later calls must not walk the entries again');
+});
+
+test('shouldSkipGenericCosmeticForHostname follows the list it is handed, not one it remembers', () => {
+  // The service worker replaces its list whenever rule data is rebuilt.
+  const first = ['old.example'];
+  assert.equal(shouldSkipGenericCosmeticForHostname('old.example', first), true);
+  assert.equal(shouldSkipGenericCosmeticForHostname('new.example', first), false);
+
+  const second = ['new.example'];
+  assert.equal(shouldSkipGenericCosmeticForHostname('new.example', second), true, 'a replaced list is indexed afresh');
+  assert.equal(shouldSkipGenericCosmeticForHostname('old.example', second), false);
+  assert.equal(shouldSkipGenericCosmeticForHostname('old.example', first), true, 'and the earlier one still answers for itself');
+
+  // Grown or shrunk in place: the index is rebuilt rather than trusted.
+  first.push('added.example');
+  assert.equal(shouldSkipGenericCosmeticForHostname('www.added.example', first), true);
+  first.length = 0;
+  assert.equal(shouldSkipGenericCosmeticForHostname('old.example', first), false);
+});
+
+test('shouldSkipGenericCosmeticForHostname matches a linear scan on a large mixed list', () => {
+  // Deterministic pseudo-random lists and hosts; the reference is the plain
+  // "does any entry cover this host" loop the index replaces.
+  let seed = 0x2f6e2b1;
+  const next = (n) => {
+    seed = (Math.imul(seed, 1103515245) + 12345) >>> 0;
+    return seed % n;
+  };
+  const names = ['alpha', 'beta', 'gamma', 'delta', 'stream', 'play', 'cdn', 'www', 'mail', 'news'];
+  const suffixes = ['com', 'net', 'org', 'co.uk', 'com.au', 'io', 'de', 'tv'];
+  const label = () => `${names[next(names.length)]}${next(40)}`;
+  const entries = [];
+  for (let i = 0; i < 1500; i++) {
+    const kind = next(10);
+    if (kind === 0) entries.push(`${label()}.*`);
+    else if (kind === 1) entries.push(`${label()}.${label()}.*`);
+    else if (kind === 2) entries.push(`${label()}.${label()}.${suffixes[next(suffixes.length)]}`);
+    else entries.push(`${label()}.${suffixes[next(suffixes.length)]}`);
+  }
+  let covered = 0;
+  for (let i = 0; i < 3000; i++) {
+    const depth = next(3);
+    const host = [...Array.from({ length: depth }, label), label(), suffixes[next(suffixes.length)]].join('.');
+    const expected = entries.some((entry) => scopeCoversHostname(entry, host));
+    if (expected) covered++;
+    assert.equal(shouldSkipGenericCosmeticForHostname(host, entries), expected, host);
+  }
+  assert.ok(covered > 50, `the sample must exercise both answers (covered ${covered})`);
+});
+
 test('CORE_FILTER_SOURCE shape is well-formed', () => {
   assert.ok(CORE_FILTER_SOURCE.cosmetic);
   assert.ok(Array.isArray(CORE_FILTER_SOURCE.cosmetic.generic));

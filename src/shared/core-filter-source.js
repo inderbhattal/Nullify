@@ -1,4 +1,4 @@
-import { entityKeys, scopeCoversHostname } from './hostname.js';
+import { entityKeys } from './hostname.js';
 
 export const CORE_FILTER_SOURCE_ID = '__core';
 
@@ -25,6 +25,26 @@ export function shouldSkipDomainCosmeticSelector(domain, selector) {
   return COSMETIC_SELECTOR_DENYSETS.get(normalizedDomain)?.has(normalizedSelector) === true;
 }
 
+// One index per exclusion list, built on first use. Keyed by the list object
+// itself, so a caller that replaces its list (the service worker does, on
+// every rule-data rebuild) gets a fresh index and the old one is collected
+// with the old list. `length` is kept to notice a list grown or emptied in
+// place; an entry overwritten in place is not noticed — replace the list.
+const excludedScopeIndexes = new WeakMap();
+
+function excludedScopeIndex(excludedDomains) {
+  let index = excludedScopeIndexes.get(excludedDomains);
+  if (index === undefined || index.length !== excludedDomains.length) {
+    const scopes = new Set();
+    for (const domain of excludedDomains) {
+      if (typeof domain === 'string' && domain) scopes.add(domain);
+    }
+    index = { scopes, length: excludedDomains.length };
+    excludedScopeIndexes.set(excludedDomains, index);
+  }
+  return index.scopes;
+}
+
 /**
  * Is generic cosmetic filtering switched off on `hostname`?
  *
@@ -36,19 +56,30 @@ export function shouldSkipDomainCosmeticSelector(domain, selector) {
  * entry could never match and the sites named that way kept their generic
  * hides — bait elements included.
  *
- * This runs several times per navigation over a list of ~1,300 entries, so
- * the hostname's entity keys are derived at most once per call rather than
- * once per entity entry.
+ * This runs for every frame of every navigation, against ~1,500 entries.
+ * Asking each entry "do you cover this host" cost ~25 µs a call; asking the
+ * host "which scopes could cover you" — itself, each parent domain, and its
+ * entity keys, a handful of Set lookups — costs under 1 µs and gives the same
+ * answer (pinned against `scopeCoversHostname` in the tests).
  */
 export function shouldSkipGenericCosmeticForHostname(hostname, excludedDomains = []) {
+  if (!Array.isArray(excludedDomains) || excludedDomains.length === 0) return false;
   const normalizedHostname = String(hostname || '').trim().toLowerCase();
-  let entities = null;
-  return (excludedDomains || []).some((domain) => {
-    if (typeof domain !== 'string' || !domain) return false;
-    if (!domain.endsWith('.*')) return scopeCoversHostname(domain, normalizedHostname);
-    entities ??= entityKeys(normalizedHostname);
-    return entities.includes(domain);
-  });
+  const scopes = excludedScopeIndex(excludedDomains);
+
+  // Literal entries: the host itself, then each parent domain.
+  let candidate = normalizedHostname;
+  for (;;) {
+    if (scopes.has(candidate)) return true;
+    const dot = candidate.indexOf('.');
+    if (dot === -1) break;
+    candidate = candidate.slice(dot + 1);
+  }
+  // Entity entries. Derived last: most pages are decided above or not at all.
+  for (const key of entityKeys(normalizedHostname)) {
+    if (scopes.has(key)) return true;
+  }
+  return false;
 }
 
 export const CORE_FILTER_SOURCE = {

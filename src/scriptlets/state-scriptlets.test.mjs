@@ -56,6 +56,43 @@ globalThis.localStorage = {
 let reloads = 0;
 globalThis.location = { protocol: 'https:', reload: () => { reloads++; } };
 
+// How "this document" was reached, as the page's Performance API reports it.
+// `navigationType` is `PerformanceNavigationTiming.type`; `null` models an
+// engine with no navigation entry, in which case `legacyNavigationType` (the
+// deprecated `performance.navigation.type`: 0 navigate, 1 reload) is all there
+// is — and `undefined` there means the page can tell us nothing at all.
+let navigationType = 'navigate';
+let legacyNavigationType;
+const realPerformance = globalThis.performance;
+// Node's `performance` global is an accessor; replace it wholesale.
+Object.defineProperty(globalThis, 'performance', {
+  configurable: true,
+  value: {
+    now: () => realPerformance.now(),
+    getEntriesByType: (type) => (
+      type === 'navigation' && navigationType !== null ? [{ type: navigationType }] : []
+    ),
+    get navigation() {
+      return legacyNavigationType === undefined ? undefined : { type: legacyNavigationType };
+    },
+  },
+});
+
+/**
+ * A fresh document for the set-cookie-reload tests. By default it is a fresh
+ * TAB as well — sessionStorage is per tab — so `keepSession` is what models
+ * "the next document in the same tab".
+ */
+function resetReloadWorld({
+  type = 'navigate', legacy, keepCookies = false, keepSession = false,
+} = {}) {
+  if (!keepCookies) cookieJar = [];
+  if (!keepSession) sessionStore.clear();
+  cookieWritable = true;
+  navigationType = type;
+  legacyNavigationType = legacy;
+}
+
 const { fingerprintNoise } = await import('./fingerprint-noise.js');
 const { botStealth } = await import('./bot-stealth.js');
 const { personaSpoof } = await import('./persona-spoof.js');
@@ -108,32 +145,219 @@ test('persona-spoof: page-set kill-switch flag is ignored', () => {
 // §5.35 — one global reload-guard key, checked before the write: the first
 // set-cookie-reload rule on an origin starved every other one in the tab, and
 // a failed cookie write still armed the guard permanently.
+//
+// The guard that replaced it was scoped per cookie but was stored under
+// `__nullify_reload_guard__<name>=<value>`: a key that names the blocker and
+// the cookie to any script on the origin. Two bounds hold now, and a reload
+// needs both:
+//   - the document's own navigation type — a reload is only ever issued from
+//     a document that was not itself reached by one, so two can never follow
+//     each other even when the page wipes its storage on every load;
+//   - a per-tab marker in sessionStorage under a key derived from the cookie
+//     but naming neither it nor us — one reload per tab per cookie, which is
+//     what stops a cookie that never survives from reloading every page, or
+//     a site that redirects when the cookie is missing from ping-ponging.
 
-test('set-cookie-reload: guard is scoped per cookie, so a second rule still works', () => {
-  cookieJar = [];
+test('set-cookie-reload: a second rule on the same page still works', () => {
+  resetReloadWorld();
   reloads = 0;
 
   setCookiePath('cookieA', '1');
   assert.match(document.cookie, /cookieA=1/);
   assert.equal(reloads, 1);
 
-  setCookiePath('cookieB', '2'); // prior code: global guard already set -> silently dropped
+  setCookiePath('cookieB', '2'); // §5.35: one global guard starved this one
   assert.match(document.cookie, /cookieB=2/, 'second rule must not be starved by the first');
   assert.equal(reloads, 2);
 });
 
-test('set-cookie-reload: a rejected write neither arms the guard nor reloads', () => {
-  cookieJar = [];
+test('set-cookie-reload: a rejected write does not reload, and a later one still can', () => {
+  resetReloadWorld();
   reloads = 0;
   cookieWritable = false;
 
   setCookiePath('cookieC', '3');
   assert.equal(reloads, 0, 'must not reload without a persisted cookie');
-  assert.equal(sessionStorage.getItem('__nullify_reload_guard__cookieC=3'), null);
 
   cookieWritable = true;
   setCookiePath('cookieC', '3'); // retry once writes work again
-  assert.equal(reloads, 1, 'the guard must not have been armed by the failure');
+  assert.equal(reloads, 1, 'the failure must not have disarmed the scriptlet');
+});
+
+test('set-cookie-reload: a cookie that is already there is left alone, with no reload', () => {
+  resetReloadWorld();
+  reloads = 0;
+  cookieJar = ['consent=no'];
+
+  setCookiePath('consent', 'yes');
+  assert.equal(document.cookie, 'consent=no', 'an existing cookie is never overwritten');
+  assert.equal(reloads, 0);
+});
+
+test('set-cookie-reload: the guard key names neither the blocker nor the cookie', () => {
+  resetReloadWorld();
+  reloads = 0;
+  localStore.clear();
+
+  setCookiePath('consentCookieD', 'accepted');
+  assert.equal(reloads, 1, 'the reload must still happen');
+
+  const keys = [...sessionStore.keys()];
+  assert.equal(keys.length, 1, 'exactly one marker, for this cookie');
+  const visible = `${keys[0]}=${sessionStore.get(keys[0])}`;
+  assert.doesNotMatch(visible, /nullify|adblock|guard|reload/i, 'no brand and no purpose in the key');
+  assert.doesNotMatch(visible, /consentCookieD|accepted/i, 'nor the cookie it stands for');
+  assert.deepEqual([...localStore.keys()], [], 'and nothing in localStorage');
+
+  // Stable across documents: a key that changed per load could never be found
+  // again, which is the reload loop this marker exists to prevent.
+  resetReloadWorld({ keepSession: true });
+  setCookiePath('consentCookieD', 'accepted');
+  assert.deepEqual([...sessionStore.keys()], keys, 'the same key on the next load');
+  assert.equal(reloads, 1);
+});
+
+test('set-cookie-reload: a cookie that never survives costs one reload per tab, not one per page', () => {
+  // The case a cookie-readback guard alone cannot stop: the write reads back,
+  // the page reloads, and the cookie is gone again (a server that resets it,
+  // a browser that partitions it away).
+  resetReloadWorld();
+  reloads = 0;
+
+  setCookiePath('cookieE', '1');
+  assert.equal(reloads, 1, 'first load: write, then reload');
+
+  resetReloadWorld({ type: 'reload', keepSession: true }); // the document our reload produced
+  setCookiePath('cookieE', '1');
+  assert.match(document.cookie, /cookieE=1/, 'the cookie is still written for the next page');
+  assert.equal(reloads, 1, 'a reloaded document must never reload again');
+
+  // Every later page in this tab: written, never reloaded. Without the per-tab
+  // marker each of these loaded twice, for as long as the user stayed.
+  for (let i = 0; i < 5; i++) {
+    resetReloadWorld({ type: 'navigate', keepSession: true });
+    setCookiePath('cookieE', '1');
+    assert.match(document.cookie, /cookieE=1/);
+    assert.equal(reloads, 1, `ordinary navigation ${i + 1} must not reload again`);
+  }
+
+  // A new tab starts over, as it did with the guard this replaced.
+  resetReloadWorld();
+  setCookiePath('cookieE', '1');
+  assert.equal(reloads, 2);
+});
+
+test('set-cookie-reload: a site that redirects when the cookie is missing cannot ping-pong', () => {
+  // /article deletes the cookie and location.replace()s to /consent, which
+  // sends the user back: every hop is a fresh "navigate" document, so the
+  // navigation type alone would write and reload on each one, without end.
+  resetReloadWorld();
+  reloads = 0;
+
+  for (let hop = 0; hop < 20; hop++) {
+    resetReloadWorld({ type: 'navigate', keepSession: hop > 0 });
+    setCookiePath('cookieK', '1');
+  }
+  assert.equal(reloads, 1, 'one reload for the whole chain');
+});
+
+test('set-cookie-reload: a page that wipes its storage still cannot make two reloads follow each other', () => {
+  // The marker is the page's to delete. The navigation type is not.
+  resetReloadWorld();
+  reloads = 0;
+
+  setCookiePath('cookieL', '1');
+  assert.equal(reloads, 1);
+
+  resetReloadWorld({ type: 'reload' }); // cookie gone AND sessionStorage wiped
+  setCookiePath('cookieL', '1');
+  assert.equal(reloads, 1, 'the reloaded document does not reload');
+});
+
+test('set-cookie-reload: with storage blocked the cookie is written and nothing reloads', () => {
+  // No marker can be armed, so nothing bounds reloads across navigations:
+  // fail closed, as the guard this replaced did.
+  const realSession = globalThis.sessionStorage;
+  const blocked = () => {
+    throw Object.assign(new Error('The operation is insecure.'), { name: 'SecurityError' });
+  };
+  globalThis.sessionStorage = { getItem: blocked, setItem: blocked, removeItem: blocked };
+  try {
+    resetReloadWorld();
+    reloads = 0;
+
+    assert.doesNotThrow(() => setCookiePath('cookieF', '1'));
+    assert.match(document.cookie, /cookieF=1/, 'the cookie is there for the next page');
+    assert.equal(reloads, 0);
+  } finally {
+    globalThis.sessionStorage = realSession;
+  }
+});
+
+test('set-cookie-reload: a marker that does not stick does not count as armed', () => {
+  // Quota exhausted, or a storage shim that drops writes: setItem returns
+  // normally and the value is not there afterwards.
+  const realSession = globalThis.sessionStorage;
+  globalThis.sessionStorage = { getItem: () => null, setItem: () => {} };
+  try {
+    resetReloadWorld();
+    reloads = 0;
+
+    setCookiePath('cookieM', '1');
+    assert.equal(reloads, 0, 'an unarmed guard must not be trusted to stop the next reload');
+  } finally {
+    globalThis.sessionStorage = realSession;
+  }
+});
+
+test('set-cookie-reload: blocked cookies never reload', () => {
+  const cookieDesc = Object.getOwnPropertyDescriptor(globalThis.document, 'cookie');
+  const blocked = () => {
+    throw Object.assign(new Error('The operation is insecure.'), { name: 'SecurityError' });
+  };
+  Object.defineProperty(globalThis.document, 'cookie', {
+    configurable: true, get: blocked, set: blocked,
+  });
+  try {
+    resetReloadWorld();
+    reloads = 0;
+
+    assert.doesNotThrow(() => setCookiePath('cookieG', '1'));
+    assert.equal(reloads, 0, 'nothing was written, so there is nothing to reload for');
+  } finally {
+    Object.defineProperty(globalThis.document, 'cookie', cookieDesc);
+  }
+});
+
+test('set-cookie-reload: an unknown navigation type is treated as "do not reload"', () => {
+  // Fail safe: with no way to tell whether this document is already the
+  // product of a reload, reloading is the one thing that could loop.
+  resetReloadWorld({ type: null });
+  reloads = 0;
+
+  setCookiePath('cookieH', '1');
+  assert.match(document.cookie, /cookieH=1/, 'the cookie is still written');
+  assert.equal(reloads, 0);
+});
+
+test('set-cookie-reload: falls back to the legacy navigation type', () => {
+  resetReloadWorld({ type: null, legacy: 0 }); // TYPE_NAVIGATE
+  reloads = 0;
+  setCookiePath('cookieI', '1');
+  assert.equal(reloads, 1);
+
+  resetReloadWorld({ type: null, legacy: 1 }); // TYPE_RELOAD
+  setCookiePath('cookieI', '1');
+  assert.equal(reloads, 1, 'a legacy "reload" must hold the guard too');
+});
+
+test('set-cookie-reload (didn\'t re-break): an unsafe value is refused before any write', () => {
+  resetReloadWorld();
+  reloads = 0;
+
+  setCookiePath('cookieJ', '{"consent":true}'); // §5.23: outside the safe vocabulary
+  assert.equal(document.cookie, '', 'nothing may be written');
+  assert.equal(reloads, 0);
 });
 
 // §5.37 — uBO's `$remove$` sentinel deletes the item; 51 shipped rules were

@@ -1,8 +1,29 @@
-import { RangeParser, functionToString, patternToRegex } from './shared-utils.js';
+import {
+  RangeParser, functionToString, patternToRegex, proxyApply,
+} from './shared-utils.js';
+
+// What a suppressed timer is asked to run instead of the page's callback.
+// Never handed to the page: it goes into the native and nowhere else.
+const noop = () => {};
 
 /**
  * no-set-timeout-if.js — Suppress setTimeout calls whose handler matches a
  * pattern. uBO: `prevent-setTimeout` / `nostif`.
+ *
+ * Installed as an `apply`-trapping Proxy over the native (`proxyApply`), and a
+ * suppressed call still goes through to it with a no-op in place of the
+ * page's callback. Both halves are about what a page can observe:
+ *
+ *  - the previous replacement was a plain function expression, so
+ *    `setTimeout.toString()` printed this file where a browser prints
+ *    `[native code]`, with an empty `name` and an own `prototype`;
+ *  - it returned a string token (`__n_stif_1`) for a suppressed call, where
+ *    `typeof setTimeout(fn)` is always `'number'`, and needed a `clearTimeout`
+ *    override — a second detectable wrapper — to swallow that token again.
+ *
+ * Passing the call through keeps the real id, so `clearTimeout` is left
+ * untouched and a page that clears the timer it thinks it set clears the
+ * no-op. This is how uBO does it.
  *
  * @param {string} pattern - Needle for the stringified callback. A leading `!`
  *                           inverts the match.
@@ -16,24 +37,16 @@ export function noSetTimeout(pattern = '', delay = '') {
   const re = patternToRegex(needleNot ? String(pattern).slice(1) : pattern);
   if (re === null) return;
   const range = new RangeParser(delay);
-  const logOnly = pattern === '' && range.unbound();
-  const origSetTimeout = window.setTimeout;
-  const origClearTimeout = window.clearTimeout;
-  let tokenCounter = 0;
+  // uBO's log-only form — no needle and no delay — suppresses nothing. There
+  // is no logger behind it here, so there is nothing to intercept either, and
+  // a wrapper that does nothing is still a wrapper a page could look for.
+  if (pattern === '' && range.unbound()) return;
 
-  window.setTimeout = function (fn, ms, ...rest) {
-    const src = functionToString(fn);
-    if (!logOnly && re.test(src) !== needleNot && range.test(ms)) {
-      // A unique string token: never a real timer id, so clearTimeout can
-      // recognize and swallow it. No bookkeeping — a Set of every suppressed
-      // token grew forever on pages that poll.
-      return `__n_stif_${++tokenCounter}`;
+  proxyApply(window, 'setTimeout', (context) => {
+    const { callArgs } = context;
+    if (re.test(functionToString(callArgs[0])) !== needleNot && range.test(callArgs[1])) {
+      callArgs[0] = noop;
     }
-    return origSetTimeout.call(this, fn, ms, ...rest);
-  };
-
-  window.clearTimeout = function (id) {
-    if (typeof id === 'string' && id.startsWith('__n_stif_')) return;
-    return origClearTimeout.call(this, id);
-  };
+    return context.reflect();
+  });
 }

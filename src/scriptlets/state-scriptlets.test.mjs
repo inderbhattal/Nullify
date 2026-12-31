@@ -63,6 +63,7 @@ const { setCookiePath } = await import('./set-cookie-reload.js');
 const { setLocalStorageItem } = await import('./set-local-storage-item.js');
 const { trustedSetConstant } = await import('./trusted-set-constant.js');
 const { noSetTimeout } = await import('./no-set-timeout-if.js');
+const { noSetInterval } = await import('./no-set-interval-if.js');
 
 // §4.28 — the "already applied" guards were fixed-name globals: one inline
 // page script setting all three flags disabled every anti-fingerprinting
@@ -211,36 +212,120 @@ test('trusted-set-constant: uBO scalar spellings resolve', () => {
 });
 
 // §5.36 — the noopTokens Set was written on every suppressed call and never
-// read: unbounded growth on polling pages. This pins the observable contract
-// the Set was (not) serving: suppression and clearTimeout passthrough.
+// read: unbounded growth on polling pages. Its replacement returned a string
+// token (`__n_stif_1`) and swallowed it in a `clearTimeout` override — no
+// bookkeeping, but two page-visible tells: `typeof setTimeout(fn)` is always
+// 'number' in a browser, and both timer functions printed this file's source
+// through `toString()`. uBO's shape leaves neither: the native is still called,
+// with a no-op in place of the page's callback, so the id is the real one and
+// `clearTimeout` needs no help at all.
 
-test('no-set-timeout-if: suppression and clearTimeout routing survive the Set removal', () => {
-  const origSetTimeout = globalThis.setTimeout;
-  const origClearTimeout = globalThis.clearTimeout;
-  const scheduled = [];
-  const cleared = [];
+/**
+ * Swap a recording stand-in for one timer global while `run` executes. Method
+ * syntax, like the platform's own: no own `prototype`.
+ */
+function withTimerStub(name, run) {
+  const original = globalThis[name];
+  const calls = [];
+  const stub = ({
+    [name](handler, timeout, ...args) {
+      calls.push({ handler, timeout, args });
+      return 100 + calls.length;
+    },
+  })[name];
+  globalThis[name] = stub;
   try {
-    globalThis.setTimeout = (fn, ms) => { scheduled.push(ms); return 111; };
-    globalThis.clearTimeout = (id) => { cleared.push(id); };
-
-    noSetTimeout('showAds');
-
-    const token = window.setTimeout('showAds();', 50);
-    assert.equal(typeof token, 'string', 'suppressed call returns a fake token');
-    assert.deepEqual(scheduled, [], 'nothing must be scheduled');
-
-    window.clearTimeout(token);
-    assert.deepEqual(cleared, [], 'fake tokens are swallowed');
-
-    window.setTimeout(() => {}, 60);
-    assert.deepEqual(scheduled, [60], 'non-matching calls pass through');
-    window.clearTimeout(111);
-    assert.deepEqual(cleared, [111], 'real ids pass through');
+    return run(calls, stub);
   } finally {
-    globalThis.setTimeout = origSetTimeout;
-    globalThis.clearTimeout = origClearTimeout;
+    globalThis[name] = original;
   }
-});
+}
+
+const TIMER_SCRIPTLETS = [
+  ['no-set-timeout-if', 'setTimeout', 'clearTimeout', (...args) => noSetTimeout(...args)],
+  ['no-set-interval-if', 'setInterval', 'clearInterval', (...args) => noSetInterval(...args)],
+];
+
+for (const [label, timer, clearer, install] of TIMER_SCRIPTLETS) {
+  test(`${label}: a suppressed call still reaches the native, with a no-op and a real id`, () => {
+    const nativeClear = globalThis[clearer];
+    withTimerStub(timer, (calls) => {
+      install('showAds');
+
+      let ran = false;
+      const pageCallback = function showAds() { ran = true; };
+      const id = window[timer](pageCallback, 50, 'extra');
+
+      assert.equal(typeof id, 'number', 'a browser timer id is always a number');
+      assert.equal(id, 101, 'the id must be the one the native handed back');
+      assert.equal(calls.length, 1, 'the native must still be called');
+      assert.equal(calls[0].timeout, 50, 'the delay must reach the native untouched');
+      assert.deepEqual(calls[0].args, ['extra'], 'extra arguments must reach the native untouched');
+      assert.equal(typeof calls[0].handler, 'function');
+      assert.notEqual(calls[0].handler, pageCallback, 'the page callback must not be scheduled');
+      assert.equal(calls[0].handler(), undefined, 'the substitute must do nothing');
+      assert.equal(ran, false, 'the page callback must never run');
+
+      // String handlers (`setTimeout("showAds()", 50)`) are matched on their text.
+      assert.equal(typeof window[timer]('showAds();', 60), 'number');
+      assert.equal(typeof calls[1].handler, 'function', 'a matching code string is replaced too');
+    });
+    assert.equal(globalThis[clearer], nativeClear,
+      `${clearer} must be left alone: a real id needs no swallowing`);
+  });
+
+  test(`${label} (didn't re-break): non-matching calls pass through untouched`, () => {
+    withTimerStub(timer, (calls) => {
+      install('showAds');
+
+      const pageCallback = () => 'harmless';
+      assert.equal(window[timer](pageCallback, 60, 1, 2), 101);
+      assert.equal(calls[0].handler, pageCallback, 'the page callback must be scheduled as given');
+      assert.equal(calls[0].timeout, 60);
+      assert.deepEqual(calls[0].args, [1, 2]);
+    });
+  });
+
+  test(`${label} (didn't re-break): \`!needle\`, delay ranges and the log-only form keep their meaning`, () => {
+    // "Suppressed" stated so that it holds for any mechanism: the page's own
+    // handler is not what the native is asked to run.
+    const scheduledAsGiven = (calls, handler) => calls.some((call) => call.handler === handler);
+    const withAds = function showAds() {};
+    const without = function harmless() {};
+
+    withTimerStub(timer, (calls) => {
+      install('!showAds'); // suppress everything EXCEPT handlers naming showAds
+      window[timer](withAds, 10);
+      window[timer](without, 10);
+      assert.equal(scheduledAsGiven(calls, withAds), true, '`!needle`: a matching handler is kept');
+      assert.equal(scheduledAsGiven(calls, without), false, '`!needle`: the rest is suppressed');
+    });
+
+    withTimerStub(timer, (calls) => {
+      install('', '2000-5000');
+      const inside = () => 'inside';
+      const outside = () => 'outside';
+      window[timer](inside, 3000);
+      window[timer](outside, 9000);
+      assert.equal(scheduledAsGiven(calls, inside), false, 'a delay inside the range is suppressed');
+      assert.equal(scheduledAsGiven(calls, outside), true, 'a delay outside the range is kept');
+    });
+
+    withTimerStub(timer, (calls) => {
+      install('showAds', '!100'); // every delay except exactly 100
+      window[timer](withAds, 100);
+      assert.equal(scheduledAsGiven(calls, withAds), true, 'a negated delay keeps the excluded value');
+    });
+
+    withTimerStub(timer, (calls) => {
+      install(); // uBO's log-only form: no needle, no delay
+      window[timer](withAds, 10);
+      window[timer](without, 2000);
+      assert.equal(scheduledAsGiven(calls, withAds), true, 'log-only must suppress nothing');
+      assert.equal(scheduledAsGiven(calls, without), true, 'log-only must suppress nothing');
+    });
+  });
+}
 
 // docs/REVIEW-2026-12.md S8 — the toDataURL wrapper serialized its scratch
 // canvas with `offscreen.toDataURL(…)`, which is the wrapper itself.

@@ -35,6 +35,13 @@
  * the two scriptlets spoof) and directly (the cases the end-to-end sweep cannot
  * reach: a property the platform does not have, and the prototype-chain lookup
  * the locked-prototype fallback depends on).
+ *
+ * The timer and eval defusers (`no-set-timeout-if`, `no-set-interval-if`,
+ * `noeval`) are the last section. They are three of the most used anti-adblock
+ * scriptlets in the corpus — 1,174 rules — and were the only callables in the
+ * bundle still installed as plain function expressions: `setTimeout.toString()`
+ * printed this project's source, and a suppressed timer returned a string
+ * where a browser returns a number.
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -114,6 +121,9 @@ const SHARED_UTILS_SCRIPT = (await readFile(
 const { botStealth } = await import('../src/scriptlets/bot-stealth.js');
 const { spoofCss } = await import('../src/scriptlets/spoof-css.js');
 const { personaSpoof } = await import('../src/scriptlets/persona-spoof.js');
+const { noSetTimeout } = await import('../src/scriptlets/no-set-timeout-if.js');
+const { noSetInterval } = await import('../src/scriptlets/no-set-interval-if.js');
+const { noeval } = await import('../src/scriptlets/noeval.js');
 
 // Both navigator scriptlets carry a module-level "already applied" guard, so
 // they are applied once here rather than inside a test — otherwise every later
@@ -381,6 +391,94 @@ test('7.8: spoof-css\'s wrappers are shaped like the natives they replace', () =
   assert.equal(new HTMLElementStub('.other').offsetHeight, 0,
     'a non-matching element must still read the real height');
   assert.equal(wrappedGCS(match).display, 'block', 'the computed-style pair must still be spoofed');
+});
+
+// --- the timer and eval defusers -------------------------------------------
+//
+// What a page can read off `setTimeout`, `setInterval` and `eval` without
+// calling them, plus the one thing it learns by calling a timer: the type of
+// the id. A detector needs nothing more than
+//
+//   /\[native code\]/.test(setTimeout) && typeof setTimeout(String) === 'number'
+//
+// and both halves used to be false with any `nostif` rule active.
+
+/**
+ * Stand in for a platform timer while `run` executes: method syntax, so
+ * `length` and `name` are its only own properties, like the real thing. Node's
+ * own `setTimeout` is an ordinary function with a `prototype`, which would
+ * make it a baseline no wrapper could honestly be compared against.
+ */
+function withPlatformTimer(name, run) {
+  const nativeDesc = Object.getOwnPropertyDescriptor(globalThis, name);
+  const calls = [];
+  const native = ({
+    [name](handler, timeout) {
+      calls.push({ handler, timeout });
+      return 4000 + calls.length;
+    },
+  })[name];
+  Object.defineProperty(globalThis, name, { ...nativeDesc, value: native });
+  try {
+    return run(native, calls, Object.getOwnPropertyDescriptor(globalThis, name));
+  } finally {
+    Object.defineProperty(globalThis, name, nativeDesc);
+  }
+}
+
+function assertSlotUnchanged(owner, prop, nativeDesc, label) {
+  const desc = Object.getOwnPropertyDescriptor(owner, prop);
+  assert.equal('value' in desc, true, `${label}: must still be a data property`);
+  assert.equal(desc.writable, nativeDesc.writable, `${label}: writability must not change`);
+  assert.equal(desc.enumerable, nativeDesc.enumerable, `${label}: enumerability must not change`);
+  assert.equal(desc.configurable, nativeDesc.configurable,
+    `${label}: configurability must not change`);
+}
+
+for (const [scriptlet, timer, clearer, install] of [
+  ['no-set-timeout-if', 'setTimeout', 'clearTimeout', noSetTimeout],
+  ['no-set-interval-if', 'setInterval', 'clearInterval', noSetInterval],
+]) {
+  test(`${scriptlet}: ${timer} stays shaped like the native, and ids stay numbers`, () => {
+    const nativeClearDesc = Object.getOwnPropertyDescriptor(globalThis, clearer);
+    withPlatformTimer(timer, (native, calls, nativeDesc) => {
+      install('adblock');
+      // A second rule on the same page stacks a second wrapper on the first.
+      install('showAds', '100-');
+
+      const wrapped = window[timer];
+      assert.notEqual(wrapped, native, 'the defuser must actually be installed');
+      assertIndistinguishable(wrapped, native, `window.${timer}`);
+      assertSlotUnchanged(globalThis, timer, nativeDesc, `window.${timer}`);
+
+      const suppressed = wrapped(function adblockCheck() {}, 10);
+      const kept = wrapped(function unrelated() {}, 10);
+      assert.equal(typeof suppressed, 'number', 'a suppressed timer must still return a number');
+      assert.equal(typeof kept, 'number');
+      assert.deepEqual([suppressed, kept], [4001, 4002], 'both ids come from the native');
+      assert.equal(calls.length, 2, 'the native is called either way');
+    });
+    assert.deepEqual(Object.getOwnPropertyDescriptor(globalThis, clearer), nativeClearDesc,
+      `${clearer} must not be replaced: there is no fake id left to swallow`);
+  });
+}
+
+test('noeval: eval stays shaped like the native', () => {
+  const nativeDesc = Object.getOwnPropertyDescriptor(globalThis, 'eval');
+  const native = nativeDesc.value;
+  try {
+    noeval();
+
+    const wrapped = window.eval;
+    assert.notEqual(wrapped, native, 'the defuser must actually be installed');
+    assertIndistinguishable(wrapped, native, 'window.eval');
+    assert.match(String(wrapped), /\[native code\]/, 'the wrapper must print as native code');
+    assertSlotUnchanged(globalThis, 'eval', nativeDesc, 'window.eval');
+
+    assert.throws(() => wrapped('1 + 1'), EvalError, 'and eval must still be refused');
+  } finally {
+    Object.defineProperty(globalThis, 'eval', nativeDesc);
+  }
 });
 
 // --- §9.19: masking that fails must say so ---------------------------------

@@ -143,8 +143,52 @@ grep -hoP '^[a-z0-9.-]+(?=##\+js\(aopr,)' scripts/filter-lists/*.txt | head -5
 
 - [ ] Visit one of those domains. No "disable your ad blocker"
       interstitial; the page's own content renders.
-- [ ] In that page's console, `window.__adblockScriptlets` is defined — so a
-      clean page means the bypass ran, not that the site dropped its wall.
+
+A clean page there only says the site did not notice this time. What a site
+*could* notice is measured by the detector fixture — a local page that runs
+the checks anti-adblock scripts run and reports which of them would fire
+(`tests/fixtures/detectors/README.md` explains each probe):
+
+```bash
+node scripts/serve-detectors.mjs   # loopback only; prints each page load's result
+```
+
+- [ ] Paste `tests/fixtures/detectors/user-filters.txt` into Options → My
+      Filters and save. The lines are scoped to `detectors.localhost` and use
+      no trusted scriptlet; without them half the probes have nothing to test.
+- [ ] Open http://detectors.localhost:8787/ and its strict-CSP variant
+      (`/csp/`, linked from the page). On each, `filters-active` names every
+      trap — six, or five under `/csp/`, where the page's own policy refuses
+      eval. If it names none, the filters did not apply and the rest of the
+      run means nothing.
+- [ ] **Must be `pass`.** Each of these was `detected` before it was
+      fixed, so a regression shows here first:
+      - `native-shape` — no hooked function prints anything but native
+        code, on both variants;
+      - `timer-id` — a suppressed timer still returns a number, on both
+        variants;
+      - `web-accessible-files` — nothing in the package can be fetched by
+        URL, on the no-CSP page (under `/csp/` the page's own policy can
+        refuse the request first, and the probe says so). It takes the
+        extension id from a stack trace when one leaks it; if it reports
+        `skipped` for want of an id, add `?ext=<id>` and reload, because a
+        skipped probe proves nothing.
+- [ ] **Expected to be `detected` for now.** Record the figures in the
+      failure-mode log rather than failing the release on them, and move a
+      probe up to the list above the day it turns `pass`:
+      - `head-script-race` — scriptlets are injected after the page's first
+        inline script (`docs/REVIEW-2026-09.md` §4.6). Note the worst
+        "+N ms".
+      - `new-globals` — the scriptlet bootstrap leaves `__nullifyBootKey`
+        on `window`, and goes away with the same work.
+      - `stack-trace-url` — an error thrown from a hook can name the
+        extension's own script.
+      - `bait-scripts`, `ad-scripts`, `bait-elements` — a blocked ad script
+        fails to load and a bait element is hidden. That is the blocker
+        working; `$redirect=` resources and `$generichide` exceptions exist
+        to soften it on the sites that test for it (same review, §7.4).
+      - `cross-realm-tostring` — inherent to Proxy-based hooks.
+- [ ] Remove the fixture's lines from My Filters.
 
 ## Settings & UI
 

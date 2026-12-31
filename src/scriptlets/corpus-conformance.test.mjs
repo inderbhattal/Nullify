@@ -359,7 +359,7 @@ test('§4.21 corpus [json-prune-fetch-response, ads, "", propsToMatch, /runtime-
     const other = await (await window.fetch('https://site.example/unrelated')).json();
     assert.deepEqual(other, { ads: [1], keep: 2 }, 'other endpoints must be untouched');
 
-    // The fetch flavour must not touch JSON.parse: the alias used to hook
+    // The fetch flavor must not touch JSON.parse: the alias used to hook
     // both surfaces, so a URL-scoped rule pruned every parse on the page.
     assert.deepEqual(
       JSON.parse('{"ads":[1],"keep":2}'), { ads: [1], keep: 2 },
@@ -625,7 +625,7 @@ test('§5.22 corpus [trusted-set-local-storage-item, adBlockerAlert_lastShown, $
     run('trusted-set-local-storage-item', ['adBlockerAlert_lastShown', '$now$']);
     const v = localStorage.getItem('adBlockerAlert_lastShown');
     assert.match(v, /^\d{10,}$/, '$now$ must expand to a timestamp');
-    // The untrusted flavour must refuse the same value.
+    // The untrusted flavor must refuse the same value.
     run('set-local-storage-item', ['__untrusted_probe', '$now$']);
     assert.equal(localStorage.getItem('__untrusted_probe'), null, 'the value gate is the boundary');
   });

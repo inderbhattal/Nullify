@@ -153,13 +153,13 @@ function dedupeDomains(domains) {
  * scripts/build-rules.mjs and must stay identical to it; the parity suite in
  * tests/parser-parity.test.mjs asserts that. uBO accepts a short spelling for
  * each and the lists this project fetches use them heavily — unbreak.txt ships
- * a whole `$ghide` section. Recognising only the long forms made every
+ * a whole `$ghide` section. Recognizing only the long forms made every
  * short-alias line parse to `null` at runtime, so the domains uBO explicitly
  * excepts from generic hiding kept getting generic cosmetics applied. The
  * build script learned this and the runtime did not, which is precisely the
  * build-vs-runtime divergence the parity suite exists to catch.
  *
- * Downstream matching is by canonical name, so aliases normalise rather than
+ * Downstream matching is by canonical name, so aliases normalize rather than
  * pass through.
  */
 export const COSMETIC_SCOPE_OPTIONS = new Map([

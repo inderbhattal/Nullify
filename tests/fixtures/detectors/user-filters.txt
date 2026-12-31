@@ -1,0 +1,11 @@
+! Detector fixture — paste into the blocker's own filters (Nullify: Options → My Filters),
+! save, then reload http://detectors.localhost:8787/ . Scoped to that hostname, so they
+! change nothing anywhere else. Remove them when you are done.
+detectors.localhost##+js(set-constant, __probeSetConstant, true)
+detectors.localhost##+js(abort-on-property-read, __probeAopr)
+detectors.localhost##+js(noeval)
+detectors.localhost##+js(no-set-timeout-if, __probeTimerNeedle)
+detectors.localhost##+js(no-set-interval-if, __probeIntervalNeedle)
+detectors.localhost##+js(no-fetch-if, __probe-fetch-blocked)
+detectors.localhost##.probe-user-hidden
+||detectors.localhost^*/bait/user-blocked.js$script

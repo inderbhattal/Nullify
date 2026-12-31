@@ -359,7 +359,7 @@ test('§4.21 corpus [json-prune-fetch-response, ads, "", propsToMatch, /runtime-
     const other = await (await window.fetch('https://site.example/unrelated')).json();
     assert.deepEqual(other, { ads: [1], keep: 2 }, 'other endpoints must be untouched');
 
-    // The fetch flavour must not touch JSON.parse: the alias used to hook
+    // The fetch flavor must not touch JSON.parse: the alias used to hook
     // both surfaces, so a URL-scoped rule pruned every parse on the page.
     assert.deepEqual(
       JSON.parse('{"ads":[1],"keep":2}'), { ads: [1], keep: 2 },
@@ -625,7 +625,7 @@ test('§5.22 corpus [trusted-set-local-storage-item, adBlockerAlert_lastShown, $
     run('trusted-set-local-storage-item', ['adBlockerAlert_lastShown', '$now$']);
     const v = localStorage.getItem('adBlockerAlert_lastShown');
     assert.match(v, /^\d{10,}$/, '$now$ must expand to a timestamp');
-    // The untrusted flavour must refuse the same value.
+    // The untrusted flavor must refuse the same value.
     run('set-local-storage-item', ['__untrusted_probe', '$now$']);
     assert.equal(localStorage.getItem('__untrusted_probe'), null, 'the value gate is the boundary');
   });
@@ -762,15 +762,24 @@ test('§5.26 corpus [set, document.body.oncopy, null, 3]: the third argument def
 test('§5.26 corpus [nostif, "", 2000-5000]: uBO delay ranges parse', async () => {
   await withEnv(async () => {
     const { run } = await freshRun();
+    // A suppressed call still reaches the native — with a no-op where the
+    // page's handler was, so the timer id stays a real one. "Suppressed"
+    // therefore means the page's own handler is not what got scheduled.
     const scheduled = [];
-    globalThis.setTimeout = (fn, ms) => { scheduled.push(ms); return 1; };
+    globalThis.setTimeout = (fn, ms) => { scheduled.push({ fn, ms }); return 1; };
+    const inside = () => 'inside';
+    const outside = () => 'outside';
 
     run('nostif', ['', '2000-5000']);
-    window.setTimeout(() => {}, 3000); // inside the range -> suppressed
-    window.setTimeout(() => {}, 9000); // outside -> scheduled
+    window.setTimeout(inside, 3000); // inside the range -> suppressed
+    window.setTimeout(outside, 9000); // outside -> scheduled
 
     // `Number('2000-5000')` is NaN, so the range form never matched.
-    assert.deepEqual(scheduled, [9000]);
+    assert.deepEqual(
+      scheduled.filter(({ fn }) => fn === inside || fn === outside).map(({ ms }) => ms),
+      [9000],
+    );
+    assert.deepEqual(scheduled.map(({ ms }) => ms), [3000, 9000], 'both delays reach the native');
   });
 });
 
@@ -778,13 +787,19 @@ test('§5.26 corpus [nosiif, !display]: `!needle` inverts the match', async () =
   await withEnv(async () => {
     const { run } = await freshRun();
     const scheduled = [];
-    globalThis.setInterval = (fn, ms) => { scheduled.push(ms); return 1; };
+    globalThis.setInterval = (fn, ms) => { scheduled.push({ fn, ms }); return 1; };
+    const withDisplay = function withDisplay() { return 'display'; };
+    const without = function without() { return 1; };
 
     run('nosiif', ['!display']);
-    window.setInterval(function withDisplay() { return 'display'; }, 100);
-    window.setInterval(function without() { return 1; }, 200);
+    window.setInterval(withDisplay, 100);
+    window.setInterval(without, 200);
 
-    assert.deepEqual(scheduled, [100], 'only the handler NOT containing "display" is suppressed');
+    assert.deepEqual(
+      scheduled.filter(({ fn }) => fn === withDisplay || fn === without).map(({ ms }) => ms),
+      [100],
+      'only the handler NOT containing "display" is suppressed',
+    );
   });
 });
 

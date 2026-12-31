@@ -411,6 +411,82 @@ test('W3: the WASM blob is not web-accessible, and no page-side bundle asks for 
   }
 });
 
+// ---------------------------------------------------------------------------
+// No webpack bundle is web-accessible
+// ---------------------------------------------------------------------------
+
+/**
+ * A `web_accessible_resources[].resources` entry as a RegExp: a path relative
+ * to the extension root (a leading `/` is allowed) in which `*` matches any
+ * run of characters, `/` included.
+ */
+function webAccessiblePatternToRegExp(pattern) {
+  const source = String(pattern).replace(/^\/+/, '')
+    .split('*')
+    .map((part) => part.replace(/[.+?^${}()|[\]\\]/g, '\\$&'))
+    .join('.*');
+  return new RegExp(`^${source}$`);
+}
+
+test('no bundle under dist/ is web-accessible', async () => {
+  // A web-accessible file answers `fetch('chrome-extension://<id>/<path>')`
+  // from any page the entry matches: a yes/no probe for the extension, and for
+  // `scriptlets-world.js` a copy of every trap it can set. The entry that
+  // exposed that bundle to <all_urls> dated from when it was loaded with a
+  // <script src> tag; `chrome.scripting.executeScript({files})` reads the
+  // package directly and needs no such grant.
+  const bundles = new Set();
+  for (const [, config] of await webpackConfigs()) {
+    for (const name of Object.keys(config.entry)) bundles.add(`dist/${name}.js`);
+  }
+  const distDir = path.join(ROOT, 'dist');
+  if (fs.existsSync(distDir)) {
+    for (const file of fs.readdirSync(distDir)) bundles.add(`dist/${file}`);
+  }
+  assert.ok(bundles.has('dist/scriptlets-world.js'),
+    'precondition: the MAIN-world bundle is still a webpack entry under that name');
+
+  const manifest = readJson('manifest.json');
+  for (const entry of manifest.web_accessible_resources || []) {
+    for (const pattern of entry.resources || []) {
+      const re = webAccessiblePatternToRegExp(pattern);
+      const exposed = [...bundles].filter((file) => re.test(file));
+      assert.deepEqual(exposed, [],
+        `web_accessible_resources "${pattern}" exposes ${exposed.join(', ')} to ${entry.matches}`);
+    }
+  }
+});
+
+test('the MAIN-world bundle is injected from the package, never fetched by URL', () => {
+  // The other half of the claim above: dropping the web-accessible entry is
+  // only safe while nothing asks for the bundle by its chrome-extension:// URL.
+  const sw = fs.readFileSync(path.join(ROOT, 'src/background/service-worker.js'), 'utf8');
+  assert.match(sw, /files:\s*\[runtimeAssetPath\('scriptlets-world\.js'\)\]/,
+    'the service worker must inject the bundle with executeScript({files})');
+
+  const sources = [];
+  const walk = (dir) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (entry.name !== 'wasm') walk(full);
+      } else if (/\.(js|html)$/.test(entry.name) && !entry.name.endsWith('.test.mjs')) {
+        sources.push(full);
+      }
+    }
+  };
+  walk(path.join(ROOT, 'src'));
+  assert.ok(sources.length > 20, 'the walk found the source tree');
+  for (const file of sources) {
+    const text = fs.readFileSync(file, 'utf8');
+    const rel = path.relative(ROOT, file);
+    assert.doesNotMatch(text, /getURL\([^)]*scriptlets-world/,
+      `${rel} resolves the bundle to a URL, which needs it web-accessible again`);
+    assert.doesNotMatch(text, /<script[^>]*scriptlets-world|\.src\s*=[^;\n]*scriptlets-world/,
+      `${rel} loads the bundle with a script element, which needs it web-accessible again`);
+  }
+});
+
 test('all three engines agree on the runtime allowlist band', async () => {
   // Three files have to agree for §4.5 to stay fixed: both allowlist rule
   // builders pick the priority they write on `allowAllRequests`, and the build

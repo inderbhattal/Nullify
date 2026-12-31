@@ -1,0 +1,112 @@
+/*
+ * Styles for the detector fixture. Everything lives here — no inline styles —
+ * so the page renders identically under the strict-CSP variant.
+ */
+:root {
+  color-scheme: light dark;
+  --fg: #1c1e21;
+  --muted: #5f6672;
+  --bg: #ffffff;
+  --line: #d9dce1;
+  --detected: #b3261e;
+  --pass: #1a7f37;
+  --skipped: #9a6700;
+  --info: #57606a;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --fg: #e6e8eb;
+    --muted: #9aa3ad;
+    --bg: #15171a;
+    --line: #2d3238;
+    --detected: #ff7b72;
+    --pass: #56d364;
+    --skipped: #e3b341;
+    --info: #9aa3ad;
+  }
+}
+
+body {
+  margin: 0 auto;
+  max-width: 62rem;
+  padding: 1.5rem;
+  background: var(--bg);
+  color: var(--fg);
+  font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+
+h1 { font-size: 1.5rem; margin: 0 0 0.5rem; }
+h2 { font-size: 1.1rem; margin: 2rem 0 0.5rem; }
+code, pre, textarea { font: 13px/1.45 ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
+
+.lede, .probe-summary { margin: 0.25rem 0; }
+.lede { color: var(--muted); max-width: 46rem; }
+
+.tag {
+  border: 1px solid var(--line);
+  border-radius: 0.25rem;
+  color: var(--muted);
+  font-size: 0.8rem;
+  font-weight: 500;
+  padding: 0.1rem 0.4rem;
+  vertical-align: middle;
+}
+
+.warning {
+  border-left: 4px solid var(--skipped);
+  margin: 0.75rem 0;
+  padding: 0.5rem 0.75rem;
+}
+
+.summary { font-size: 1.25rem; font-weight: 600; margin: 0.75rem 0; }
+.summary-detected { color: var(--detected); }
+.summary-pass { color: var(--pass); }
+
+nav { display: flex; flex-wrap: wrap; gap: 1rem; align-items: center; }
+button { font: inherit; padding: 0.2rem 0.6rem; }
+
+table { border-collapse: collapse; margin-top: 1.25rem; width: 100%; }
+th, td { border-top: 1px solid var(--line); padding: 0.5rem 0.75rem 0.5rem 0; text-align: left; vertical-align: top; }
+thead th { border-top: 0; color: var(--muted); font-size: 0.8rem; font-weight: 500; }
+.probe-title { font-weight: 600; width: 15rem; }
+
+.status {
+  border: 1px solid currentColor;
+  border-radius: 0.25rem;
+  display: inline-block;
+  font-size: 0.75rem;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  min-width: 4.5rem;
+  padding: 0.05rem 0.35rem;
+  text-align: center;
+  text-transform: uppercase;
+}
+.status-detected { color: var(--detected); }
+.status-pass { color: var(--pass); }
+.status-skipped { color: var(--skipped); }
+.status-info { color: var(--info); }
+
+details { color: var(--muted); }
+details pre, #json {
+  border: 1px solid var(--line);
+  border-radius: 0.25rem;
+  max-height: 24rem;
+  overflow: auto;
+  padding: 0.75rem;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+textarea { box-sizing: border-box; padding: 0.5rem; width: 100%; }
+
+/*
+ * Bait elements must be laid out — a detector measures them — so the host is
+ * moved off-screen the way anti-adblock scripts do it, never hidden.
+ */
+.bait-host { left: -10000px; position: absolute; top: -1000px; }
+.bait-size { display: block; height: 250px; width: 300px; }
+
+/* The reference realm needs a window, not a box. */
+.clean-realm { border: 0; height: 0; position: absolute; width: 0; }

@@ -65,7 +65,7 @@ nullify/
 │   │   ├── content-main.js         # Entry point, coordinates cosmetic + scriptlets
 │   │   └── cosmetic-engine.js      # CSS injection, MutationObserver, procedural filters
 │   ├── scriptlets/                 # uBO-compatible scriptlets (run in MAIN world)
-│   │   ├── index.js                # Registry + executor (window.__adblockScriptlets)
+│   │   ├── index.js                # Registry + executor (dispatcher under a per-session key)
 │   │   ├── abort-on-property-read.js
 │   │   ├── abort-on-property-write.js
 │   │   ├── set-constant.js
@@ -95,7 +95,7 @@ The manifest declares 16 static rulesets and marks 8 of them enabled, which is w
 The content script loads cosmetic rules from `rules/cosmetic-rules.json` and injects a `<style>` element at `document_start`, hiding ad elements before they render. A `MutationObserver` handles dynamically injected content.
 
 ### Scriptlet Injection (MAIN world)
-The `scriptlets-world.js` bundle is injected into the page's MAIN JavaScript context via a `<script>` tag, exposing `window.__adblockScriptlets`. The service worker then calls `chrome.scripting.executeScript({ world: 'MAIN' })` to invoke specific scriptlets for the current page.
+The service worker injects the `scriptlets-world.js` bundle into the page's MAIN JavaScript context with `chrome.scripting.executeScript({ world: 'MAIN', files })`. There is no `<script>` tag and the bundle is not a web-accessible resource, so a page cannot fetch it by URL. The bundle registers its dispatcher on `window` under a random per-session key (non-enumerable; there is no fixed `window.__adblockScriptlets` global), and a second `executeScript` call hands that dispatcher the scriptlets for the current page.
 
 The registry in `src/scriptlets/index.js` dispatches 92 registry names (uBO aliases included) over 48 implementations — uBO ships more, and rules naming one we do not have resolve to nothing rather than failing the page.
 

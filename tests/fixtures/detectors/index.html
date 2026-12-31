@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="en" data-variant="__VARIANT__">
+<head>
+<meta charset="utf-8">
+<script nonce="__NONCE__">
+/*
+ * The page's first script. An anti-adblock script that wants to win runs
+ * here: inline, in <head>, before anything a late-injected blocker can do.
+ * It records what it can see at this instant, takes its own references to the
+ * functions a blocker hooks, and keeps watching for three seconds so the
+ * report can say how long after this point each trap arrived.
+ *
+ * Plain ES5 and self-contained on purpose: it must not depend on anything a
+ * blocker could have changed, and it must run before any other resource.
+ * probes.mjs carries the same sampling logic for the "now" side of the
+ * comparison — keep the two in step (tests/detector-fixture.test.mjs checks
+ * the trap names match).
+ */
+(function () {
+  'use strict';
+  var w = window;
+  var d = document;
+  var D = w.__detectors = {
+    t0: performance.now(),
+    variant: d.documentElement.getAttribute('data-variant'),
+    sync: {},
+    behaviour: { timeoutRan: false, intervalRan: false, fetch: 'pending' },
+    landed: {},
+    bait: {},
+    errors: [],
+    windowNames: null,
+    htmlAttributes: null,
+    pollDone: false,
+    natives: {
+      setTimeout: w.setTimeout,
+      setInterval: w.setInterval,
+      clearInterval: w.clearInterval,
+      fetch: w.fetch
+    }
+  };
+  var start = D.t0;
+  var allowEval = D.variant !== 'strict-csp';
+
+  try { D.windowNames = Object.getOwnPropertyNames(w); } catch (e) { D.errors.push(String(e)); }
+  try { D.htmlAttributes = d.documentElement.getAttributeNames(); } catch (e) { D.errors.push(String(e)); }
+
+  function sampleSync() {
+    var s = {};
+    s['set-constant'] = w.__probeSetConstant === true;
+    try { void w.__probeAopr; s['abort-on-property-read'] = false; } catch (e) { s['abort-on-property-read'] = true; }
+    if (allowEval) {
+      try { s.noeval = (0, w.eval)('1') !== 1; } catch (e) { s.noeval = true; }
+    }
+    return s;
+  }
+
+  function note(key, at) {
+    if (D.landed[key] === undefined) D.landed[key] = at;
+  }
+
+  D.sync = sampleSync();
+  for (var key in D.sync) {
+    if (D.sync[key]) note(key, 0);
+  }
+
+  // The hooks that can only be judged by use. Each callback carries the needle
+  // its rule matches on; if it runs, the rule was not in force at this point.
+  var interval;
+  try {
+    w.setTimeout(function () { void '__probeTimerNeedle'; D.behaviour.timeoutRan = true; }, 0);
+    interval = w.setInterval(function () {
+      void '__probeIntervalNeedle';
+      D.behaviour.intervalRan = true;
+      w.clearInterval(interval);
+    }, 0);
+  } catch (e) { D.errors.push(String(e)); }
+  try {
+    w.fetch('__probe-fetch-blocked?t=early', { cache: 'no-store' })
+      .then(function (res) {
+        return res.text().then(function (text) {
+          // The server answers `real`; the scriptlet's stand-in is an empty 200.
+          D.behaviour.fetch = text === 'real' ? 'real' : (res.ok && text === '' ? 'faked' : 'error');
+        });
+      })
+      .then(null, function () { D.behaviour.fetch = 'error'; });
+  } catch (e) { D.behaviour.fetch = 'error'; }
+
+  // Watch for traps that arrive later. A hooked function shows as a change of
+  // identity against the reference taken above.
+  var schedule = D.natives.setTimeout;
+  function poll() {
+    var at = performance.now() - start;
+    var s = sampleSync();
+    for (var k in s) {
+      if (s[k]) note(k, at);
+    }
+    if (w.setTimeout !== D.natives.setTimeout) note('no-set-timeout-if', at);
+    if (w.setInterval !== D.natives.setInterval) note('no-set-interval-if', at);
+    if (w.fetch !== D.natives.fetch) note('no-fetch-if', at);
+    if (at < 3000) {
+      schedule.call(w, poll, 2);
+    } else {
+      try { D.natives.clearInterval.call(w, interval); } catch (e) { /* nothing to clear */ }
+      D.pollDone = true;
+    }
+  }
+  poll();
+})();
+</script>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Detector fixture</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1>Detector fixture <span id="variant" class="tag"></span></h1>
+  <p class="lede">
+    What a page can learn about a content blocker, checked the way anti-adblock scripts check it.
+    <strong class="status status-detected">detected</strong> means a page could tell;
+    <strong class="status status-pass">pass</strong> means it could not;
+    <strong class="status status-skipped">skipped</strong> means the probe had nothing to test.
+  </p>
+  <p id="host-warning" class="warning" hidden></p>
+  <p id="summary" class="summary">Running probes…</p>
+  <nav>
+    <a id="other-variant" href="#">Other variant</a>
+    <a href="results.json">Last results as JSON</a>
+    <button id="copy-json" type="button" disabled>Copy JSON</button>
+    <button id="rerun" type="button">Reload and rerun</button>
+  </nav>
+</header>
+
+<main>
+  <table id="results">
+    <thead>
+      <tr><th scope="col">Result</th><th scope="col">Probe</th><th scope="col">What the page saw</th></tr>
+    </thead>
+    <tbody></tbody>
+  </table>
+
+  <section>
+    <h2>My Filters</h2>
+    <p>
+      Half of the probes test hooks that only exist when a rule asks for them. Paste these lines into
+      the blocker's own filters (Nullify: Options → My Filters), save, and reload this page. They are
+      scoped to <code>detectors.localhost</code> and use no trusted scriptlet, so a user filter is
+      allowed to carry them. Remove them when you are done.
+    </p>
+    <textarea id="filters" readonly rows="11" spellcheck="false" aria-label="Filter lines to paste"></textarea>
+  </section>
+
+  <section>
+    <h2>Extension id</h2>
+    <p>
+      The web-accessible probe needs the extension's id. It is taken from a stack trace when one
+      leaks it; otherwise add <code>?ext=&lt;id&gt;</code> (from <code>chrome://extensions</code>) to
+      the address.
+    </p>
+  </section>
+
+  <section>
+    <h2>JSON</h2>
+    <pre id="json" tabindex="0">…</pre>
+  </section>
+</main>
+
+<div id="bait-host" class="bait-host" aria-hidden="true"></div>
+<script type="module" src="main.mjs"></script>
+</body>
+</html>

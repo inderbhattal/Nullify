@@ -82,10 +82,29 @@ function parseScriptletArgs(str) {
   return args;
 }
 
+/**
+ * One hostname scope of a cosmetic-scope exception (`@@…$generichide`), or ''
+ * when the text is not something a hostname list can hold.
+ *
+ * Two shapes are accepted: a literal hostname, and uBO's entity form `name.*`
+ * — the name under every public suffix, which is how unbreak.txt excepts the
+ * streaming and link-shortener sites that hop between TLDs. The entity is
+ * kept as written; `scopeCoversHostname` (src/shared/hostname.js) resolves it
+ * against the public suffix list at lookup time. A `*` anywhere else is a URL
+ * wildcard, which is still refused rather than widened.
+ *
+ * Kept identical in scripts/build-rules.mjs and src/shared/filter-parser.js:
+ * the shared vectors in tests/fixtures/filter-vectors.mjs assert both.
+ */
 function normalizeCosmeticScopeDomain(domain) {
   const normalized = String(domain || '').trim().toLowerCase().replace(/^\.+|\.+$/g, '');
-  if (!normalized || normalized.includes('*') || normalized.includes('/') || normalized.includes(':')) return '';
-  if (!normalized.includes('.') && normalized !== 'localhost') return '';
+  if (!normalized || normalized.includes('/') || normalized.includes(':')) return '';
+  const isEntity = normalized.endsWith('.*');
+  const host = isEntity ? normalized.slice(0, -2) : normalized;
+  if (!host || host.includes('*') || host.endsWith('.')) return '';
+  // An entity's name may be a single label (`pahe.*`); a literal needs a dot.
+  if (isEntity) return normalized;
+  if (!host.includes('.') && host !== 'localhost') return '';
   return normalized;
 }
 
@@ -94,7 +113,12 @@ function extractCosmeticScopeExceptionDomains(pattern) {
   if (!value) return [];
 
   if (value.startsWith('||')) {
-    const match = /^\|\|([^/*?^|]+)/.exec(value);
+    // `||name.*^` is the entity form: the wildcard is the whole last label
+    // and nothing but the separator follows. Anything else carrying a `*`
+    // (`||ads*.example.com^`, `||name.*/path`) is a URL wildcard and falls
+    // through to the literal reading, which refuses it.
+    const match = /^\|\|([^/*?^|]+\.\*)\^?$/.exec(value)
+      || /^\|\|([^/*?^|]+)/.exec(value);
     const domain = normalizeCosmeticScopeDomain(match?.[1]);
     return domain ? [domain] : [];
   }
@@ -129,13 +153,13 @@ function dedupeDomains(domains) {
  * scripts/build-rules.mjs and must stay identical to it; the parity suite in
  * tests/parser-parity.test.mjs asserts that. uBO accepts a short spelling for
  * each and the lists this project fetches use them heavily — unbreak.txt ships
- * a whole `$ghide` section. Recognising only the long forms made every
+ * a whole `$ghide` section. Recognizing only the long forms made every
  * short-alias line parse to `null` at runtime, so the domains uBO explicitly
  * excepts from generic hiding kept getting generic cosmetics applied. The
  * build script learned this and the runtime did not, which is precisely the
  * build-vs-runtime divergence the parity suite exists to catch.
  *
- * Downstream matching is by canonical name, so aliases normalise rather than
+ * Downstream matching is by canonical name, so aliases normalize rather than
  * pass through.
  */
 export const COSMETIC_SCOPE_OPTIONS = new Map([

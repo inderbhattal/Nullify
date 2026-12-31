@@ -1,33 +1,40 @@
-import { RangeParser, functionToString, patternToRegex } from './shared-utils.js';
+import {
+  RangeParser, createCallbackMatcher, patternToRegex, proxyApply,
+} from './shared-utils.js';
+
+// What a suppressed interval is asked to run instead of the page's callback.
+// Never handed to the page: it goes into the native and nowhere else.
+const noop = () => {};
 
 /**
  * no-set-interval-if.js — Suppress setInterval calls matching a pattern.
  * uBO: `prevent-setInterval` / `nosiif`. Argument semantics match
  * no-set-timeout-if: `!needle` inverts, and the delay accepts uBO ranges.
+ *
+ * Same shape as no-set-timeout-if, for the same reasons: an `apply`-trapping
+ * Proxy over the native rather than a replacement function, and a suppressed
+ * call that still reaches the native with a no-op callback — so the id is a
+ * real numeric one and `clearInterval` needs no override. The no-op keeps
+ * ticking until the page clears it, which costs nothing and is exactly what
+ * the page would see had its own callback been empty.
  */
 export function noSetInterval(pattern = '', delay = '') {
   const needleNot = String(pattern).charAt(0) === '!';
   const re = patternToRegex(needleNot ? String(pattern).slice(1) : pattern);
   if (re === null) return;
   const range = new RangeParser(delay);
-  const logOnly = pattern === '' && range.unbound();
-  const origSetInterval = window.setInterval;
-  const origClearInterval = window.clearInterval;
-  let tokenCounter = 0;
+  // Log-only form (no needle, no delay): nothing to suppress, so nothing to
+  // install — see no-set-timeout-if.
+  if (pattern === '' && range.unbound()) return;
 
-  window.setInterval = function (fn, ms, ...rest) {
-    const src = functionToString(fn);
-    if (!logOnly && re.test(src) !== needleNot && range.test(ms)) {
-      // A unique string token: never a real timer id, so clearInterval can
-      // recognize and swallow it. No bookkeeping — a Set of every suppressed
-      // token grew forever on pages that poll.
-      return `__n_siif_${++tokenCounter}`;
+  // Delay first, needle second and remembered per callback — see
+  // no-set-timeout-if.
+  const matchesNeedle = createCallbackMatcher(re, needleNot);
+  proxyApply(window, 'setInterval', (context) => {
+    const { callArgs } = context;
+    if (range.test(callArgs[1]) && matchesNeedle(callArgs[0])) {
+      callArgs[0] = noop;
     }
-    return origSetInterval.call(this, fn, ms, ...rest);
-  };
-
-  window.clearInterval = function (id) {
-    if (typeof id === 'string' && id.startsWith('__n_siif_')) return;
-    return origClearInterval.call(this, id);
-  };
+    return context.reflect();
+  });
 }

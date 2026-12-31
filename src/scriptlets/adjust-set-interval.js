@@ -1,5 +1,5 @@
 import {
-  functionToString, parseTimerBoost, parseTimerDelay, patternToRegex, proxyApply,
+  createCallbackMatcher, parseTimerBoost, parseTimerDelay, patternToRegex, proxyApply,
 } from './shared-utils.js';
 
 /**
@@ -16,10 +16,13 @@ export function adjustSetInterval(needle, delay, boost) {
   const targetDelay = parseTimerDelay(delay);
   const mult = parseTimerBoost(boost);
 
+  // The needle's verdict is remembered per callback: a polling loop hands the
+  // same function back on every call, and its source never changes.
+  const matchesNeedle = createCallbackMatcher(re);
   proxyApply(window, 'setInterval', (context) => {
     const { callArgs } = context;
     const ms = callArgs[1];
-    if ((targetDelay === -1 || ms === targetDelay) && re.test(functionToString(callArgs[0]))) {
+    if ((targetDelay === -1 || ms === targetDelay) && matchesNeedle(callArgs[0])) {
       callArgs[1] = ms * mult;
     }
     return context.reflect();

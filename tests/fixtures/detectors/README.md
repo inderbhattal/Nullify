@@ -1,0 +1,94 @@
+# Detector fixture
+
+A page that runs the checks an anti-adblock script runs, and reports which of
+them could tell that a content blocker is there. It is not specific to
+Nullify: the same page is a fair test of any blocker, and comparing two is
+often the quickest way to see what one of them gives away.
+
+It is a manual tool. Nothing in `npm test` opens a browser; what the test
+suite pins (`tests/detector-fixture.test.mjs`) is the server, the filter
+lines, and the logic that decides "detected".
+
+## Run it
+
+```bash
+node scripts/serve-detectors.mjs            # or: --port 9000
+```
+
+1. Paste [`user-filters.txt`](user-filters.txt) into the blocker's own filters
+   (Nullify: Options → My Filters) and save. Half of the probes test hooks
+   that only exist when a rule asks for them. The lines are scoped to
+   `detectors.localhost` and use no trusted scriptlet, so a user filter is
+   allowed to carry them.
+2. Open <http://detectors.localhost:8787/>. Chrome resolves `*.localhost` to
+   loopback by itself; no hosts-file entry is needed.
+3. Open the strict-CSP variant, <http://detectors.localhost:8787/csp/>.
+4. Remove the lines from My Filters when you are done.
+
+Each page load prints its result in the terminal and keeps it at
+`/results.json`; the page shows the same thing as a table, with the full JSON
+below it and on `window.__detectorResults`.
+
+The server binds loopback addresses only and refuses any request whose `Host`
+is not a loopback name.
+
+## Reading a result
+
+| Status | Meaning |
+|---|---|
+| `detected` | A page running this check would see a blocker, or tampering. |
+| `pass` | A page running this check would see an unmodified browser. |
+| `skipped` | The probe had nothing to test. The summary says what is missing. |
+| `info` | Context only. |
+
+A `skipped` probe proves nothing. If `filters-active` names no trap, the
+filter lines did not apply — wrong hostname, not saved, or the site is
+allowlisted — and every rule-driven probe below it is skipped.
+
+## The probes
+
+| Probe | The check a site would run |
+|---|---|
+| `filters-active` | Which of the six rule-driven hooks are in force. |
+| `head-script-race` | Was each hook in place when the page's first inline `<head>` script ran? A hook that lands later can be beaten: the page reads the flag, or keeps its own reference to `setTimeout`/`fetch`, first. Reports how many milliseconds late each one was. |
+| `native-shape` | `toString()`, `name`, `length` and own keys of twenty functions a blocker hooks, against the same functions from a fresh `about:blank` iframe. |
+| `cross-realm-tostring` | The same, stringified with `Function.prototype.toString` borrowed from that iframe — which no same-realm mask can answer for. A Proxy over a native prints `function () { [native code] }`. |
+| `timer-id` | `typeof setTimeout(fn)` for a callback a rule suppresses. A browser returns a number. |
+| `new-globals` | Names on `window` (non-enumerable ones included) that were not there at the first script, or that a clean realm does not have; attributes added to `<html>`. |
+| `stack-trace-url` | Does an error thrown from inside a hook carry a `chrome-extension://<id>/…` frame? |
+| `web-accessible-files` | With that id (or `?ext=<id>`), can the page fetch anything out of the extension's package? |
+| `bait-elements` | The classic bait `<div class="adsbox ad-banner …">`: is it hidden, and is the hiding itself readable (an injected `<style>`, an inline style)? |
+| `bait-scripts` | First-party scripts named like ad scripts (`ads.js`, `prebid-ads.js`, …): did any fail to load, firing `onerror`? |
+| `ad-scripts` | The real ad scripts (AdSense, GPT, IMA, Analytics): did they load, and is the API a page looks for afterwards (`adsbygoogle.loaded`, `googletag.pubads`, `google.ima`, `ga`) there? Needs a network; reports `skipped` without one. |
+
+`bait-elements`, `bait-scripts` and `ad-scripts` are `detected` under any
+blocker that blocks: hiding an ad container and refusing an ad script is the
+job. They are here because they are what sites test first, and because the
+answer to them — neutered stand-ins for the scripts, `$generichide`
+exceptions for the elements — is site by site.
+
+## The two variants
+
+`/` sends no `Content-Security-Policy`. `/csp/` sends a strict one: a nonce
+for the one inline script, `'self'`, the four ad-script hosts, and nothing
+else — in particular no `data:`. Under that policy a script redirected to a
+`data:` URL is refused by the page, while a script served from the extension
+is not, so the two stop being equivalent; `ad-scripts` on `/csp/` is where
+that difference shows. `noeval` cannot be measured there, because the page's
+own policy refuses `eval` first.
+
+## Options
+
+- `?ext=<id>[,<id>]` — extension ids to test web-accessible URLs against.
+- `?settle=<ms>` — how long to wait before probing (default 1500).
+
+## Files
+
+- `index.html` — the page, and the inline first script that records what the
+  page can see at its first instant.
+- `probes.mjs` — the probes. No side effects at import; the pure parts are
+  unit-tested from Node.
+- `main.mjs` — runs them, renders, posts the result.
+- `user-filters.txt` — the filter lines to paste.
+- `bait/` — the first-party bait scripts.
+- `../../../scripts/serve-detectors.mjs` — the server.

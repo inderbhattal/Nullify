@@ -134,3 +134,85 @@ test('memoizePerInstance tolerates a receiver it cannot key on', async () => {
   assert.equal(transform('x', undefined), 'X');
   assert.equal(transform('x', 'primitive'), 'X');
 });
+
+// ---------------------------------------------------------------------------
+// createCallbackMatcher — a needle verdict is remembered per callback
+// ---------------------------------------------------------------------------
+//
+// The timer scriptlets test every `setTimeout`/`setInterval` call's callback
+// against a needle. Stringifying the callback and running the regex over its
+// source cost ~0.5 µs per call for a 1.2 KB callback and grows with it; a
+// polling page hands the same function back thousands of times.
+
+/** A stand-in for a compiled needle that counts how often it is consulted. */
+function countingNeedle(needle) {
+  const seen = [];
+  return { seen, test(source) { seen.push(source); return source.includes(needle); } };
+}
+
+test('createCallbackMatcher judges a function once, however often it is passed', async () => {
+  const { createCallbackMatcher } = await import('./shared-utils.js');
+  const needle = countingNeedle('showAds');
+  const matches = createCallbackMatcher(needle);
+  const hit = function showAds() {};
+  const miss = function render() {};
+
+  for (let i = 0; i < 50; i++) {
+    assert.equal(matches(hit), true);
+    assert.equal(matches(miss), false);
+  }
+  assert.equal(needle.seen.length, 2, 'one test per distinct function');
+  assert.match(needle.seen[0], /function showAds/, 'judged on its real source');
+});
+
+test('createCallbackMatcher keeps verdicts apart per function and per matcher', async () => {
+  const { createCallbackMatcher } = await import('./shared-utils.js');
+  const a = function showAds() {};
+  const b = function showAds() { return 1; }; // same name, another function
+  const plain = createCallbackMatcher(countingNeedle('return 1'));
+  const inverted = createCallbackMatcher(countingNeedle('return 1'), true);
+
+  assert.equal(plain(a), false);
+  assert.equal(plain(b), true);
+  assert.equal(inverted(a), true, '`!needle`: match when the needle is absent');
+  assert.equal(inverted(b), false);
+  assert.equal(plain(a), false, 'the inverted matcher did not overwrite this one');
+});
+
+test('createCallbackMatcher judges a string handler every time, by its text', async () => {
+  // `setTimeout("code", ms)` — a string has no identity to remember it by,
+  // and two equal strings must get the same answer anyway.
+  const { createCallbackMatcher } = await import('./shared-utils.js');
+  const needle = countingNeedle('adblock');
+  const matches = createCallbackMatcher(needle);
+
+  assert.equal(matches('checkAdblock()'), false);
+  assert.equal(matches('adblockDetected()'), true);
+  assert.equal(matches('adblockDetected()'), true);
+  assert.equal(needle.seen.length, 3);
+  assert.equal(matches(undefined), false, 'a missing handler is judged as the text "undefined"');
+  assert.equal(needle.seen[3], 'undefined');
+});
+
+test('createCallbackMatcher agrees with testing the source directly', async () => {
+  const { createCallbackMatcher, functionToString, patternToRegex } = await import('./shared-utils.js');
+  const callbacks = [
+    function adblockCheck() { return 'adblock'; },
+    () => 42,
+    async function load() {},
+    class Widget {},
+    Math.max,
+    function () {}.bind(null),
+  ];
+  for (const pattern of ['adblock', '/^function\\s+\\w+Check/', 'native code', '']) {
+    for (const invert of [false, true]) {
+      const re = patternToRegex(pattern);
+      const matches = createCallbackMatcher(re, invert);
+      for (const cb of callbacks) {
+        const expected = re.test(functionToString(cb)) !== invert;
+        assert.equal(matches(cb), expected, `${pattern} / ${invert} / first`);
+        assert.equal(matches(cb), expected, `${pattern} / ${invert} / remembered`);
+      }
+    }
+  }
+});

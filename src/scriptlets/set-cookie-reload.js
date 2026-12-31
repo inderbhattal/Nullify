@@ -1,4 +1,4 @@
-import { isSafeCookieValue, readCookie } from './set-cookie.js';
+import { isSafeCookieValue, writeCookie } from './set-cookie.js';
 
 /** set-cookie-reload.js — Set cookie and reload the page if cookie wasn't already set. */
 export function setCookiePath(name, value, path) {
@@ -7,25 +7,30 @@ export function setCookiePath(name, value, path) {
   // carries the same trust boundary. Without this gate it would be a way for
   // an untrusted list to write the arbitrary values `set-cookie` now refuses.
   if (isSafeCookieValue(value ?? '') === false) return;
-  const encName = encodeCookiePart(name);
-  const encValue = encodeCookiePart(value || '');
-  // `readCookie` answers `undefined` both for "not set" and for "cookies are
-  // blocked here" (the getter throws in a sandboxed or opaque-origin frame);
-  // the second case falls out below, where the write does not read back.
-  if (readCookie(encName) !== undefined) return;
 
-  const p = path || '/';
+  // …and the same writer. This scriptlet used to build the cookie string
+  // itself: the name went through the VALUE grammar, which allows `=`, so
+  // `set-cookie-reload, sessionid=attacker, 1` stored a cookie named
+  // `sessionid` holding `attacker=1`; and the path was interpolated as given,
+  // so `/; domain=.example.co.uk; max-age=1` appended attributes. The value
+  // gate above was therefore not a boundary at all. `writeCookie` encodes a
+  // name outside the token grammar and refuses any path but `/` (or `none`).
+  //
+  // `dontOverwrite` keeps what this scriptlet has always done with a cookie
+  // that is already there, whatever it holds: leave it, and do not reload.
+  // `false` covers that, a refused path, and a write that did not read back
+  // (cookies blocked, or the browser rejected it) — reloading for any of
+  // those changes nothing and is where a loop would start.
   const expires = new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toUTCString();
-  const secure = location.protocol === 'https:' ? 'Secure; SameSite=Lax;' : '';
-  try {
-    document.cookie = `${encName}=${encValue}; path=${p}; expires=${expires}; ${secure}`;
-  } catch {
-    return; // cookies blocked by policy — nothing was written
-  }
-
-  // Only reload after the write actually took: reloading for a cookie the
-  // browser refused changes nothing and is where a loop would start.
-  if (readCookie(encName) === undefined) return;
+  const written = writeCookie({
+    trusted: false,
+    name: String(name),
+    value: String(value ?? ''),
+    expires,
+    path: path === undefined || path === null ? '' : String(path),
+    options: { dontOverwrite: true, reload: true },
+  });
+  if (!written) return;
 
   // The loop guard. A cookie that reads back here can still be gone on the
   // next load — a server that resets it on every response, a browser that
@@ -50,7 +55,7 @@ export function setCookiePath(name, value, path) {
   // cookie to any script on the origin. It is now a hash: stable for the
   // cookie, and saying nothing about what wrote it or why.
   if (isReloadedDocument()) return;
-  if (!armReloadMarker(encName, encValue)) return;
+  if (!armReloadMarker(String(name), String(value ?? ''))) return;
   try { window.location.reload(); } catch { /* navigation blocked */ }
 }
 
@@ -107,13 +112,4 @@ function reloadMarkerKey(name, value) {
     b = Math.imul(b ^ code, 0x811c9dc5) + i;
   }
   return `_${(a >>> 0).toString(36)}${(b >>> 0).toString(36)}`;
-}
-
-/**
- * §5.23: encode only when the value contains a character the cookie grammar
- * disallows. Unconditional `encodeURIComponent` mangled already-encoded values
- * (`%5B%22required%22%5D` -> `%255B%2522required%2522%255D`).
- */
-function encodeCookiePart(s) {
-  return /[^ -:<-[\]-~]/.test(s) ? encodeURIComponent(s) : s;
 }

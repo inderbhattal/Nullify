@@ -29,11 +29,17 @@ globalThis.WebGLRenderingContext = FakeWebGL;
 
 let cookieJar = [];
 let cookieWritable = true;
+// Every string assigned to `document.cookie`, attributes and all: the jar
+// keeps only `name=value`, which is not enough to see what else was asked for.
+let cookieWrites = [];
 globalThis.document = { createElement: () => new FakeCanvas() };
 Object.defineProperty(globalThis.document, 'cookie', {
   configurable: true,
   get() { return cookieJar.join('; '); },
-  set(v) { if (cookieWritable) cookieJar.push(v.split(';')[0].trim()); },
+  set(v) {
+    cookieWrites.push(v);
+    if (cookieWritable) cookieJar.push(v.split(';')[0].trim());
+  },
 });
 
 const sessionStore = new Map();
@@ -87,6 +93,7 @@ function resetReloadWorld({
   type = 'navigate', legacy, keepCookies = false, keepSession = false,
 } = {}) {
   if (!keepCookies) cookieJar = [];
+  cookieWrites = [];
   if (!keepSession) sessionStore.clear();
   cookieWritable = true;
   navigationType = type;
@@ -358,6 +365,78 @@ test('set-cookie-reload (didn\'t re-break): an unsafe value is refused before an
   setCookiePath('cookieJ', '{"consent":true}'); // §5.23: outside the safe vocabulary
   assert.equal(document.cookie, '', 'nothing may be written');
   assert.equal(reloads, 0);
+});
+
+// --- set-cookie-reload writes through the same gate as set-cookie ------------
+//
+// `set-cookie-reload` is the UNTRUSTED scriptlet: any subscribed list, and any
+// line a user is talked into pasting, can name it. The value was gated
+// (§5.23) but the write was this scriptlet's own: the name went through the
+// value grammar, which allows `=`, and the path was interpolated as given. So
+// a "safe" rule could still choose a cookie's real name and value, or append
+// attributes. It now goes through `writeCookie`, like `set-cookie`.
+
+test('set-cookie-reload: a name cannot smuggle in another cookie\'s name and value', () => {
+  resetReloadWorld();
+  reloads = 0;
+
+  setCookiePath('sessionid=attacker', '1'); // was stored as cookie `sessionid`, value `attacker=1`
+
+  assert.equal(cookieWrites.length, 1);
+  assert.match(cookieWrites[0], /^sessionid%3Dattacker=1;/, 'the `=` belongs to the name and is encoded with it');
+  assert.doesNotMatch(document.cookie, /(^|;\s*)sessionid=/, 'no cookie named `sessionid` may exist');
+});
+
+test('set-cookie-reload: a path cannot carry cookie attributes', () => {
+  for (const path of [
+    '/; domain=.example.co.uk; max-age=1',
+    '/account',
+    '; SameSite=None',
+    '/;',
+  ]) {
+    resetReloadWorld();
+    reloads = 0;
+
+    setCookiePath('consent', 'true', path);
+
+    assert.deepEqual(cookieWrites, [], `nothing may be written for path ${JSON.stringify(path)}`);
+    assert.equal(reloads, 0);
+  }
+});
+
+test('set-cookie-reload: the path is `/`, or omitted on request — exactly as set-cookie', () => {
+  for (const [path, expected] of [[undefined, true], ['', true], ['/', true], ['none', false]]) {
+    resetReloadWorld();
+    reloads = 0;
+
+    setCookiePath('consent', 'true', path);
+
+    assert.equal(cookieWrites.length, 1, `path ${JSON.stringify(path)}`);
+    assert.equal(/; path=\/(;|$)/.test(cookieWrites[0]), expected, cookieWrites[0]);
+    assert.doesNotMatch(cookieWrites[0], /domain=/i);
+    assert.equal(reloads, 1);
+  }
+});
+
+test('set-cookie-reload (didn\'t re-break): an ordinary rule writes a year-long cookie and reloads once', () => {
+  resetReloadWorld();
+  reloads = 0;
+
+  setCookiePath('cookie_consent', 'accepted');
+
+  assert.equal(cookieWrites.length, 1);
+  const [pair, ...attributes] = cookieWrites[0].split(/;\s*/);
+  assert.equal(pair, 'cookie_consent=accepted');
+  const expires = attributes.find((a) => a.startsWith('expires='));
+  assert.ok(expires, 'the cookie outlives the session');
+  const days = (Date.parse(expires.slice('expires='.length)) - Date.now()) / 86_400_000;
+  assert.ok(days > 360 && days < 370, `about a year (${days.toFixed(1)} days)`);
+  assert.equal(reloads, 1);
+
+  // An already-encoded value is not encoded twice (§5.23).
+  resetReloadWorld();
+  setCookiePath('prefs', '1');
+  assert.match(cookieWrites[0], /^prefs=1;/);
 });
 
 // §5.37 — uBO's `$remove$` sentinel deletes the item; 51 shipped rules were

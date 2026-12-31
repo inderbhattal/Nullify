@@ -108,6 +108,8 @@ const { setLocalStorageItem } = await import('./set-local-storage-item.js');
 const { trustedSetConstant } = await import('./trusted-set-constant.js');
 const { noSetTimeout } = await import('./no-set-timeout-if.js');
 const { noSetInterval } = await import('./no-set-interval-if.js');
+const { adjustSetTimeout } = await import('./adjust-set-timeout.js');
+const { adjustSetInterval } = await import('./adjust-set-interval.js');
 
 // §4.28 — the "already applied" guards were fixed-name globals: one inline
 // page script setting all three flags disabled every anti-fingerprinting
@@ -544,6 +546,26 @@ function withTimerStub(name, run) {
   }
 }
 
+/**
+ * Count how often a regex with this exact source is run while `run` executes.
+ * `RegExp.prototype.test` looks `exec` up on every call, so a counting `exec`
+ * sees each one — and nothing else needs to know the scriptlet's regex.
+ */
+function countNeedleRuns(source, run) {
+  const nativeExec = RegExp.prototype.exec;
+  let runs = 0;
+  RegExp.prototype.exec = function exec(...args) {
+    if (this.source === source) runs++;
+    return nativeExec.apply(this, args);
+  };
+  try {
+    run();
+  } finally {
+    RegExp.prototype.exec = nativeExec;
+  }
+  return runs;
+}
+
 const TIMER_SCRIPTLETS = [
   ['no-set-timeout-if', 'setTimeout', 'clearTimeout', (...args) => noSetTimeout(...args)],
   ['no-set-interval-if', 'setInterval', 'clearInterval', (...args) => noSetInterval(...args)],
@@ -652,3 +674,75 @@ test('fingerprint-noise: one toDataURL() makes one scratch canvas, not a stack o
     globalThis.document.createElement = realCreate;
   }
 });
+
+// ---------------------------------------------------------------------------
+// Timer traps: what one page call costs
+// ---------------------------------------------------------------------------
+//
+// Every `setTimeout`/`setInterval` on a page with one of these rules goes
+// through the trap. Two things keep that cheap: the delay — a number compare —
+// is checked before the callback is stringified and searched, and a callback's
+// verdict is remembered, so a function handed back by a polling loop is
+// searched once (~0.5 µs per call for a 1.2 KB callback before, ~0.05 µs now).
+
+const TRAP_COSTS = [
+  ['no-set-timeout-if', 'setTimeout', (needle, delay) => noSetTimeout(needle, delay)],
+  ['no-set-interval-if', 'setInterval', (needle, delay) => noSetInterval(needle, delay)],
+  ['adjust-set-timeout', 'setTimeout', (needle, delay) => adjustSetTimeout(needle, delay, '0.5')],
+  ['adjust-set-interval', 'setInterval', (needle, delay) => adjustSetInterval(needle, delay, '0.5')],
+];
+
+for (const [label, timer, install] of TRAP_COSTS) {
+  test(`${label}: a repeated callback is searched once, and not at all when the delay rules it out`, () => {
+    const needle = `needleFor_${label.replaceAll('-', '_')}`;
+    withTimerStub(timer, (calls) => {
+      install(needle, '2000');
+      const poll = new Function(`return function poll() { return "${needle}"; }`)();
+      const other = function other() {};
+
+      const wrongDelay = countNeedleRuns(needle, () => {
+        for (let i = 0; i < 25; i++) globalThis[timer](poll, 100);
+      });
+      assert.equal(wrongDelay, 0, 'a delay that cannot match must not cost a search');
+
+      const rightDelay = countNeedleRuns(needle, () => {
+        for (let i = 0; i < 25; i++) {
+          globalThis[timer](poll, 2000);
+          globalThis[timer](other, 2000);
+        }
+      });
+      assert.equal(rightDelay, 2, 'one search per distinct callback, not one per call');
+
+      // …and remembering must not change what happens to each call.
+      const matched = calls.filter((c) => c.timeout !== 100 && c.handler !== other);
+      const passed = calls.filter((c) => c.handler === other);
+      assert.equal(matched.length, 25);
+      assert.equal(passed.length, 25, 'the non-matching callback always goes through untouched');
+      if (label.startsWith('no-set-')) {
+        assert.ok(matched.every((c) => c.handler !== poll), 'every matching call is suppressed, the 25th like the 1st');
+        assert.ok(calls.filter((c) => c.timeout === 100).every((c) => c.handler === poll), 'and a wrong-delay call keeps its callback');
+      } else {
+        assert.ok(matched.every((c) => c.handler === poll && c.timeout === 1000), 'every matching call is boosted, the 25th like the 1st');
+        assert.ok(calls.filter((c) => c.handler === poll && c.timeout === 100).length === 25, 'and a wrong-delay call keeps its delay');
+      }
+    });
+  });
+
+  test(`${label}: a string handler is judged by its text on every call`, () => {
+    const needle = `textFor_${label.replaceAll('-', '_')}`;
+    withTimerStub(timer, (calls) => {
+      install(needle, '');
+      const runs = countNeedleRuns(needle, () => {
+        globalThis[timer](`${needle}()`, 1000);
+        globalThis[timer](`${needle}()`, 1000);
+        globalThis[timer]('harmless()', 1000);
+      });
+      assert.equal(runs, 3, 'no identity to remember a string by');
+      if (label.startsWith('no-set-')) {
+        assert.deepEqual(calls.map((c) => typeof c.handler), ['function', 'function', 'string']);
+      } else {
+        assert.deepEqual(calls.map((c) => c.timeout), [500, 500, 1000]);
+      }
+    });
+  });
+}

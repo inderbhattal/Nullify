@@ -1,5 +1,5 @@
 import {
-  RangeParser, functionToString, patternToRegex, proxyApply,
+  RangeParser, createCallbackMatcher, patternToRegex, proxyApply,
 } from './shared-utils.js';
 
 // What a suppressed timer is asked to run instead of the page's callback.
@@ -42,9 +42,13 @@ export function noSetTimeout(pattern = '', delay = '') {
   // a wrapper that does nothing is still a wrapper a page could look for.
   if (pattern === '' && range.unbound()) return;
 
+  // Every setTimeout on the page comes through here, so the order matters:
+  // the delay is a number compare, the needle a search of the callback's
+  // source. Delay first, and the needle's verdict is remembered per callback.
+  const matchesNeedle = createCallbackMatcher(re, needleNot);
   proxyApply(window, 'setTimeout', (context) => {
     const { callArgs } = context;
-    if (re.test(functionToString(callArgs[0])) !== needleNot && range.test(callArgs[1])) {
+    if (range.test(callArgs[1]) && matchesNeedle(callArgs[0])) {
       callArgs[0] = noop;
     }
     return context.reflect();

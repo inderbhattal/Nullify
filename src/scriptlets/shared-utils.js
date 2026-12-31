@@ -366,6 +366,37 @@ export function functionToString(fn) {
   }
 }
 
+/**
+ * A needle test over timer/handler callbacks, remembered per function.
+ *
+ * The timer scriptlets ask "does this callback's source match the needle" on
+ * every `setTimeout`/`setInterval` the page makes. Stringifying the callback
+ * and searching it costs time proportional to its source, and a polling page
+ * hands the same function back thousands of times. A function's source never
+ * changes, so its verdict is computed once and kept in a WeakMap — which holds
+ * nothing alive: an entry goes when the page drops the function.
+ *
+ * A non-function handler (`setTimeout("code", ms)`, or a missing argument) has
+ * no identity to key on and is judged by its text each time.
+ *
+ * @param {{test(source: string): boolean}} re  A stateless matcher — never
+ *   `g`/`y` flagged (`patternToRegex` output qualifies).
+ * @param {boolean} [invert]  uBO's leading `!`: match when the needle is absent.
+ * @returns {(callback: unknown) => boolean}
+ */
+export function createCallbackMatcher(re, invert = false) {
+  const verdicts = new WeakMap();
+  return (callback) => {
+    if (typeof callback !== 'function') return re.test(functionToString(callback)) !== invert;
+    let verdict = verdicts.get(callback);
+    if (verdict === undefined) {
+      verdict = re.test(functionToString(callback)) !== invert;
+      verdicts.set(callback, verdict);
+    }
+    return verdict;
+  };
+}
+
 // wrapper -> the function whose source it should report. Chains are followed,
 // so wrapping a wrapper still reports the innermost native source.
 const nativeSources = new WeakMap();

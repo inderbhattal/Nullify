@@ -1,3 +1,5 @@
+import { entityKeys, scopeCoversHostname } from './hostname.js';
+
 export const CORE_FILTER_SOURCE_ID = '__core';
 
 export const COSMETIC_SELECTOR_DENYLIST = {
@@ -23,11 +25,30 @@ export function shouldSkipDomainCosmeticSelector(domain, selector) {
   return COSMETIC_SELECTOR_DENYSETS.get(normalizedDomain)?.has(normalizedSelector) === true;
 }
 
+/**
+ * Is generic cosmetic filtering switched off on `hostname`?
+ *
+ * `excludedDomains` is what the lists' `@@…$generichide` / `$elemhide`
+ * exceptions name: literal hostnames (the host itself and its subdomains) and
+ * uBO entities (`name.*` — the name under any public suffix). Coverage is
+ * `scopeCoversHostname`'s definition, the same one the scriptlet and cosmetic
+ * lookups use; the list was matched as literal hostnames only, so an entity
+ * entry could never match and the sites named that way kept their generic
+ * hides — bait elements included.
+ *
+ * This runs several times per navigation over a list of ~1,300 entries, so
+ * the hostname's entity keys are derived at most once per call rather than
+ * once per entity entry.
+ */
 export function shouldSkipGenericCosmeticForHostname(hostname, excludedDomains = []) {
   const normalizedHostname = String(hostname || '').trim().toLowerCase();
-  return (excludedDomains || []).some(
-    (domain) => normalizedHostname === domain || normalizedHostname.endsWith(`.${domain}`)
-  );
+  let entities = null;
+  return (excludedDomains || []).some((domain) => {
+    if (typeof domain !== 'string' || !domain) return false;
+    if (!domain.endsWith('.*')) return scopeCoversHostname(domain, normalizedHostname);
+    entities ??= entityKeys(normalizedHostname);
+    return entities.includes(domain);
+  });
 }
 
 export const CORE_FILTER_SOURCE = {

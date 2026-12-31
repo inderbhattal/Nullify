@@ -102,6 +102,58 @@ test('parses domain-scoped generichide exceptions without URL pattern', () => {
   assert.deepEqual(parsed.domains, ['androidpolice.com', 'xda-developers.com']);
 });
 
+// uBO's entity form in a cosmetic-scope exception. Lines taken verbatim from
+// scripts/filter-lists/ubo-unbreak.txt, where 82 of them were being logged as
+// `cosmetic-scope-exception: unsupported domain pattern` and dropped.
+test('parses entity-scoped generichide exceptions in both shapes the lists use', () => {
+  const anchored = parseLine('@@||userupload.*^$ghide');
+  assert.equal(anchored?.type, 'cosmetic-scope-exception');
+  assert.deepEqual(anchored.domains, ['userupload.*']);
+  assert.deepEqual(anchored.scopes, ['generichide']);
+
+  const optionOnly = parseLine('@@*$ghide,domain=empire-anime.*|empire-stream.*|empire-streaming.*|empire-streamz.*');
+  assert.equal(optionOnly?.type, 'cosmetic-scope-exception');
+  assert.deepEqual(optionOnly.domains,
+    ['empire-anime.*', 'empire-stream.*', 'empire-streaming.*', 'empire-streamz.*']);
+});
+
+test('an entity entry is no longer dropped from a mixed generichide domain list', () => {
+  // This one parsed before, minus its entity entries: the line survived and
+  // most of what it named was lost without a skip record.
+  const parsed = parseLine('@@$generichide,domain=f1stream.*|androidpolice.com|~excluded.example');
+  assert.equal(parsed?.type, 'cosmetic-scope-exception');
+  assert.deepEqual(parsed.domains, ['f1stream.*', 'androidpolice.com']);
+});
+
+test('a URL wildcard in a generichide exception is still refused, with a reason', () => {
+  for (const line of [
+    '@@||anime-update*.*^$ghide',     // wildcard inside the name
+    '@@||ads*.example.com^$ghide',
+    '@@||*.example.com^$ghide',
+    '@@||example.*/path^$ghide',      // entity plus a path is a URL pattern
+    '@@://192.168.$generichide',      // EasyList's LAN prefixes
+  ]) {
+    const parsed = parseLine(line);
+    assert.equal(parsed?.skip, true, `${line} must be skipped`);
+    assert.match(parsed.reason || '', /cosmetic-scope-exception/, line);
+  }
+});
+
+test('entity exclusions survive into the source bundle and switch generic hiding off', () => {
+  const bundle = buildSourceBundleFallback({
+    cosmeticRules: [],
+    cosmeticExceptions: [],
+    genericCosmeticExceptionDomains: ['UserUpload.*', 'mail.google.com', 'userupload.*', 'bad*.example.*'],
+    scriptletRules: [],
+  });
+  assert.deepEqual(bundle.cosmetic.genericExcludedDomains, ['userupload.*', 'mail.google.com'],
+    'normalised, deduplicated, and anything that is not a hostname or an entity dropped');
+
+  const excluded = bundle.cosmetic.genericExcludedDomains;
+  assert.equal(shouldSkipGenericCosmeticForHostname('www.userupload.co.uk', excluded), true);
+  assert.equal(shouldSkipGenericCosmeticForHostname('userupload.evil.com', excluded), false);
+});
+
 test('skips generic cosmetic CSS using generated excluded domains', () => {
   const excludedDomains = ['mail.google.com'];
   assert.equal(shouldSkipGenericCosmeticForHostname('mail.google.com', excludedDomains), true);

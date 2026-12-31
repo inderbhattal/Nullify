@@ -262,6 +262,58 @@ export const FILTER_VECTORS = [
     },
   },
 
+  // --- entity-scoped cosmetic-scope exceptions ----------------------------
+  // uBO's entity form (`name.*`: one site under every public suffix) reaches
+  // `$ghide` in two shapes, and unbreak.txt uses both for the streaming and
+  // link-shortener sites that hop between TLDs. Both JS parsers refused any
+  // `*` in a scope domain, so these lines were dropped (82 of the 93
+  // `cosmetic-scope-exception: unsupported domain pattern` skips in the build
+  // log) and generic cosmetics kept hiding the bait elements those sites test
+  // for — which is what the exception exists to stop.
+  {
+    line: '@@||userupload.*^$ghide',
+    expect: { kind: 'cosmetic-scope-exception' },
+    scopeException: { domains: ['userupload.*'], scopes: ['generichide'] },
+  },
+  {
+    // Subdomain-qualified entity, and the long spelling.
+    line: '@@||play.tv3.*^$generichide',
+    expect: { kind: 'cosmetic-scope-exception' },
+    scopeException: { domains: ['play.tv3.*'], scopes: ['generichide'] },
+  },
+  {
+    line: '@@*$ghide,domain=uploadrar.*',
+    expect: { kind: 'cosmetic-scope-exception' },
+    scopeException: { domains: ['uploadrar.*'], scopes: ['generichide'] },
+  },
+  {
+    // Real unbreak.txt shape: entities and a literal host in one list. The
+    // entity entries used to be dropped silently and the line kept, so the
+    // line "parsed" while most of what it named was lost.
+    line: '@@$ghide,domain=f1stream.*|example.com|fbstream.*',
+    expect: { kind: 'cosmetic-scope-exception' },
+    scopeException: {
+      domains: ['f1stream.*', 'example.com', 'fbstream.*'],
+      scopes: ['generichide'],
+    },
+  },
+  {
+    line: '@@||Empire-Anime.*^$ehide,domain=Empire-Stream.*',
+    expect: { kind: 'cosmetic-scope-exception' },
+    scopeException: { domains: ['empire-anime.*', 'empire-stream.*'], scopes: ['elemhide'] },
+  },
+  // A `*` anywhere but a whole trailing label is a URL wildcard, not an
+  // entity. A hostname list cannot express it, so the line is still refused
+  // rather than widened to something it did not say.
+  { line: '@@||anime-update*.*^$ghide', expect: { kind: 'skip' } },
+  { line: '@@||ads*.example.com^$ghide', expect: { kind: 'skip' } },
+  { line: '@@||*.example.com^$ghide', expect: { kind: 'skip' } },
+  { line: '@@||example.*.evil.com^$ghide', expect: { kind: 'skip' } },
+  { line: '@@||example.*/path^$ghide', expect: { kind: 'skip' } },
+  { line: '@@*$ghide,domain=*', expect: { kind: 'skip' } },
+  // …and so are the address-prefix forms EasyList carries for LAN hosts.
+  { line: '@@://192.168.$generichide', expect: { kind: 'skip' } },
+
   // --- `+js(...)` must END the line (§5.14a) -------------------------------
   // Both JS parsers match /^([^#]*)#(?:#\+js\(|\+js\()(.+)\)$/ and, when that
   // fails, fall through to the plain `##`/`#@#` branches — so trailing text

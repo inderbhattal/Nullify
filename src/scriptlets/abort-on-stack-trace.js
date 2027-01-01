@@ -1,5 +1,9 @@
 import { ABORT_MESSAGE, initPattern, testPattern } from './shared-utils.js';
 
+// Taken as the bundle loads. A rule can trap `Error` itself, and the trap must
+// not build its Error through the global it has trapped.
+const ErrorCtor = Error;
+
 /**
  * abort-on-stack-trace.js — Abort when a property is touched from a call stack
  * matching a needle. uBO: `abort-on-stack-trace` / `aost`.
@@ -57,7 +61,7 @@ export function normalizeStack(rawStack) {
 }
 
 function matchesStack(needleDetails) {
-  const stack = normalizeStack(new Error(ABORT_MESSAGE).stack);
+  const stack = normalizeStack(new ErrorCtor(ABORT_MESSAGE).stack);
   return needleDetails.matchAll !== true && testPattern(needleDetails, stack);
 }
 

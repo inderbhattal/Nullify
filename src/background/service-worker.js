@@ -82,6 +82,7 @@ import {
 import { ancestorDomains, isPublicSuffix, lookupDomains } from '../shared/psl.js';
 import { answerSuffixQuestion } from '../shared/suffix-answers.js';
 import { encodeBinaryRules } from '../shared/rule-transport.js';
+import { isSelfContainedSelector } from '../shared/css-self-contained.js';
 import { applyScriptletExceptions } from '../shared/filter-syntax.js';
 import {
   PROC_OPS,
@@ -1391,7 +1392,40 @@ function isSafeCssSelector(selector) {
     !trimmed.includes(';') &&
     !isProceduralSelector(trimmed) &&
     hasBalancedSelectorDelimiters(trimmed) &&
-    !hasInvalidUniversalUsage(trimmed);
+    !hasInvalidUniversalUsage(trimmed) &&
+    // Whatever the checks above let through, what is written into a sheet
+    // must end where it says it ends (see `writableSelectors`).
+    isSelfContainedSelector(trimmed);
+}
+
+/**
+ * The selectors of `list` that may be handed to a CSS builder: every
+ * procedural one (those go to the engine, not into a sheet), and every plain
+ * one that is self-contained as a rule's selector
+ * (src/shared/css-self-contained.js).
+ *
+ * The builders join up to 150 selectors into one rule and the rules into one
+ * sheet, and their own gate, here and in the Rust core, balanced brackets and
+ * quotes without reading the text as a style sheet is read. A selector with a
+ * form feed inside a quoted attribute value passed it: to a browser the
+ * string ends at the form feed, and the quote meant to close it opens one
+ * that runs to the end of the sheet. A selector that ended in a backslash
+ * escaped the comma or the brace written after it. Either cost the page every
+ * rule that followed, and nothing said so.
+ *
+ * Checked here, before either builder, so that both paths write the same
+ * sheets. A selector that is refused costs its own rule and nothing else.
+ * Every selector in the vendored lists passes
+ * (src/shared/css-self-contained.test.mjs), so the sheets built from them
+ * are byte for byte what they were. Returns `list` itself when nothing is
+ * refused.
+ */
+function writableSelectors(list) {
+  if (!Array.isArray(list)) return [];
+  const kept = list.filter((selector) => typeof selector !== 'string'
+    || isProceduralSelector(selector)
+    || isSelfContainedSelector(selector.trim()));
+  return kept.length === list.length ? list : kept;
 }
 
 function buildCssFromSelectorList(selectors, declarations) {
@@ -1431,13 +1465,18 @@ let _cssBuilderOverride = null;
  * the shield then read as a running ad. `exceptionCss` is kept in the bundle
  * shape, always empty; `rules.exceptions` still reaches the procedural engine.
  */
-function buildPageBundle(rawRules, cssChunkSize = 150) {
+function buildPageBundle(givenRules, cssChunkSize = 150) {
+  const rawRules = {
+    generic: writableSelectors(givenRules.generic),
+    domainSpecific: writableSelectors(givenRules.domainSpecific),
+    exceptions: givenRules.exceptions,
+  };
   const buildWithWasm = _pageBundleBuilderOverride || (wasmReady ? build_page_bundle : null);
   if (buildWithWasm) {
     try {
       const bundle = buildWithWasm(
-        rawRules.generic || [],
-        rawRules.domainSpecific || [],
+        rawRules.generic,
+        rawRules.domainSpecific,
         rawRules.exceptions || [],
         cssChunkSize
       );
@@ -8059,6 +8098,7 @@ export const __testHooks = {
   whenPageBundleWritesSettled,
   hasCachedDomainRules: (hostname) => domainRulesCache.has(hostname),
   buildPageBundle,
+  isSafeCssSelector,
   queueActiveIndexRebuild,
   ingestLegacyRules,
   isActiveIndexRebuildInFlight,

@@ -699,7 +699,7 @@ const NEEDS_DIST = HAVE_DIST ? false : 'dist/ has not been built (npm run build:
 // the worker-flags series (`quietStats` and the four after it), so that the
 // margin stays room for what comes next and is not spent on what is known.
 const BUNDLE_BUDGETS = {
-  'service-worker.js': { recorded: 217084, margin: 8192 },
+  'service-worker.js': { recorded: 220382, margin: 8192 },
   'content.js': { recorded: 55216, margin: 4096 },
   'popup.js': { recorded: 5896, margin: 1024 },
   'options.js': { recorded: 23835, margin: 2048 },

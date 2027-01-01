@@ -860,31 +860,28 @@ function hashString(input) {
  * `ensureRuleDataReady` compares it with the stored stamp on every worker
  * start, before the worker can answer a page.
  *
- * The packaged sources enter it as the digest the rules build wrote beside
- * them, not as the sources themselves. Fetching, parsing, re-serialising and
- * hashing rules/filter-sources.json (7 MB in a release) took 40 ms of a 43 ms
- * start, to recompute an answer only an update can change. A package that
- * lacks the digest (one built before it existed, or a record that is not one)
- * is hashed the old way, with the old input, so its version is what it was.
+ * The packaged sources enter it as their digest, the SHA-256 of
+ * rules/filter-sources.json, and as nothing else. The rules build writes that
+ * digest beside the file, and reading it is what a start normally costs:
+ * fetching, parsing, re-serialising and hashing the sources themselves (7 MB
+ * in a release) took 40 ms of a 43 ms start. When the record cannot be read
+ * the worker takes the digest from the sources' bytes, which is the same
+ * value by construction. So one package has one version however its digest
+ * was come by: a record whose read failed once is not an update, and neither
+ * is a package built without one.
+ *
+ * Rejects when the sources cannot be read either. There is then no version,
+ * and a start without one changes nothing (`runRuleDataReadyPass`).
  */
 async function computeBundledRuleDataVersion() {
   if (!bundledRuleDataVersionPromise) {
     bundledRuleDataVersionPromise = (async () => {
-      const packagedDigest = await loadPackagedSourcesDigest();
-      if (packagedDigest !== null) {
-        return hashString(JSON.stringify({
-          schema: RULE_DATA_SCHEMA_VERSION,
-          core: CORE_FILTER_SOURCE,
-          cosmeticSelectorDenylist: COSMETIC_SELECTOR_DENYLIST,
-          packagedDigest,
-        }));
-      }
-      const packaged = await loadPackagedFilterSources();
+      const packagedDigest = (await loadPackagedSourcesDigest()) ?? (await digestPackagedSources());
       return hashString(JSON.stringify({
         schema: RULE_DATA_SCHEMA_VERSION,
         core: CORE_FILTER_SOURCE,
         cosmeticSelectorDenylist: COSMETIC_SELECTOR_DENYLIST,
-        packaged: packaged || {},
+        packagedDigest,
       }));
     })().catch((err) => {
       bundledRuleDataVersionPromise = null;
@@ -1516,8 +1513,10 @@ const PACKAGED_SOURCES_DIGEST_SHAPE = /^[0-9a-f]{64}$/;
  * writes beside it (`writeFilterSourcesVersion` in scripts/build-rules.mjs).
  * A hundred bytes, read instead of the file they describe.
  *
- * @returns {Promise<string|null>} null when there is no record or it does not
- *   hold a digest; the caller then hashes the sources themselves.
+ * @returns {Promise<string|null>} null when the record cannot be read or does
+ *   not hold a digest. A file that is missing and a read that failed look
+ *   alike from here, so null says nothing about the package: the caller takes
+ *   the same digest from the sources (`digestPackagedSources`).
  */
 async function loadPackagedSourcesDigest() {
   try {
@@ -1529,6 +1528,24 @@ async function loadPackagedSourcesDigest() {
   } catch {
     return null;
   }
+}
+
+/**
+ * The SHA-256 of rules/filter-sources.json as it is packaged, as lowercase
+ * hex: what the record beside it holds, taken from the file itself. The bytes
+ * are hashed as they are fetched and never parsed.
+ *
+ * Rejects when the file cannot be read: without its sources nothing can be
+ * said about the package, and "no sources" must not pass for a package of its
+ * own with a version of its own.
+ *
+ * @returns {Promise<string>}
+ */
+async function digestPackagedSources() {
+  const response = await fetch(chrome.runtime.getURL('rules/filter-sources.json'));
+  if (response?.ok === false) throw new Error('rules/filter-sources.json could not be read');
+  const digest = await crypto.subtle.digest('SHA-256', await response.arrayBuffer());
+  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
 // ---------------------------------------------------------------------------
@@ -7004,6 +7021,7 @@ export const __testHooks = {
   RULE_DATA_SCHEMA_VERSION,
   checkFilterListUpdates,
   getActiveRuleDataVersion: () => activeRuleDataVersion,
+  digestPackagedSources,
   performEarlyInjection,
   earlyCssRecordCount: () => earlyCssDocuments.size,
   earlyCssPendingCount: () => earlyCssPending.size,

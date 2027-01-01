@@ -109,7 +109,10 @@ const CALLS_AT_STARTUP = [
   'storage.get ["ruleDataVersion"]',
   'storage.get ["ruleIndexState"]',
   'storage.get ["filterListsMeta"]',
-  'storage.set ruleDataVersion',
+  // A line stood here: `storage.set ruleDataVersion`. This worker is served no
+  // packaged sources, and the version used to be computed for it all the same,
+  // from "no sources", and stamped. A package whose sources cannot be read has
+  // no version now, and nothing is stamped for it. No call was added.
   'storage.get ["bloomFilter"]',
   // The one line that moved since the record was made: the start-up read
   // carries one more key, `docStartRegistered`, so that a worker learns

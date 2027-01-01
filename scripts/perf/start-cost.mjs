@@ -53,6 +53,20 @@ export async function measureStartCost(root, store, { quick = false } = {}) {
     w.teardown();
   }
   store.exact('start.warm.packaged-sources-fetches', last.sourceFetches, 'fetches', 'fetches of rules/filter-sources.json during a start on an indexed profile');
+  // The same start when the version record cannot be read: the worker takes
+  // the digest from the sources' bytes, which gives the same version.
+  const unrecorded = [];
+  let unrecordedFetches = 0;
+  for (let i = 0; i < (quick ? 4 : 10); i++) {
+    const w = await wake(root, first, { sourcesText: text, sourcesVersion: null });
+    await settle(10);
+    unrecorded.push(w.boot);
+    unrecordedFetches = w.sourceFetches;
+    w.hooks.cancelPendingStatsPersistForTest();
+    w.teardown();
+  }
+  store.exact('start.warm.no-record.packaged-sources-fetches', unrecordedFetches, 'fetches', 'fetches of rules/filter-sources.json during a start on an indexed profile when the version record cannot be read');
+  store.timed('start.warm.no-record.critical.time', summarize(unrecorded.map((s) => s.criticalUs)), 'a worker start on an indexed profile when the version record cannot be read: the sources are fetched as bytes and hashed (SHA-256), not parsed');
   store.timed('start.warm.critical.time', summarize(samples.map((s) => s.criticalUs)), 'a worker start on an indexed profile until GET_INIT_DATA can be answered: the worker\'s own work, test stubs for Chrome, WASM already compiled in this process');
   store.timed('start.warm.ready.time', summarize(samples.map((s) => s.readyUs)), 'the same, until background set-up is done');
   store.exact('start.warm.chrome-calls', total(last.all), 'calls', `Chrome API calls in a whole start: ${JSON.stringify(last.all)}`);

@@ -133,11 +133,15 @@ export async function loadServiceWorker({
         json: async () => (typeof versionRecord === 'function' ? versionRecord(String(url)) : versionRecord),
       };
     }
+    // The sources are served as a file is: parsed on `json()`, and as bytes on
+    // `arrayBuffer()`, which is what the worker hashes when it has no record.
+    // The bytes of an object handed over ready-made are those of its JSON,
+    // the same text an `'auto'` record is the digest of.
     if (packagedSourcesText != null && String(url).endsWith('filter-sources.json')) {
-      return { ok: true, json: async () => JSON.parse(packagedSourcesText) };
+      return { ok: true, json: async () => JSON.parse(packagedSourcesText), arrayBuffer: async () => bytesOf(packagedSourcesText) };
     }
     if (packagedSources && String(url).includes('filter-sources.json')) {
-      return { ok: true, json: async () => packagedSources };
+      return { ok: true, json: async () => packagedSources, arrayBuffer: async () => bytesOf(JSON.stringify(packagedSources)) };
     }
     if (legacyRules && String(url).endsWith('rules/cosmetic-rules.json')) {
       return { ok: true, json: async () => structuredClone(legacyRules.cosmetic) };
@@ -189,6 +193,12 @@ export async function loadServiceWorker({
  * The record the rules build writes for a filter-sources.json with this text
  * (scripts/build-rules.mjs, `writeFilterSourcesVersion`), or null for none.
  */
+/** The UTF-8 bytes of a text, as the ArrayBuffer a fetch response hands out. */
+function bytesOf(text) {
+  const bytes = Buffer.from(text, 'utf8');
+  return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+}
+
 export function sourcesVersionRecord(text) {
   if (typeof text !== 'string') return null;
   return { sha256: createHash('sha256').update(text).digest('hex'), bytes: Buffer.byteLength(text) };

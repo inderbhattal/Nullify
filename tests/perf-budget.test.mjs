@@ -42,7 +42,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
-  answerLikeAFreshPage, bootWorker, countDb, navigate, settle, tally, wake,
+  answerLikeAFreshPage, bootWorker, countDb, navigate, settle, shippedSourcesVersion, tally, wake,
 } from '../scripts/perf/worker-env.mjs';
 import { entityKeys } from '../src/shared/hostname.js';
 import { lookupDomains } from '../src/shared/psl.js';
@@ -443,6 +443,24 @@ test('the version record that ships is the digest of the sources that ship', { s
   assert.equal(record.bytes, bytes.length);
 });
 
+test('the shipped sources give the version the shipped record gives', { skip: NEEDS_RULES }, async () => {
+  // When the record cannot be read the worker hashes the sources itself. That
+  // is only the same version if the record is the digest of exactly the bytes
+  // the worker is served, which the test above says of the two files and this
+  // one says of the worker: the same stamp, with the record and without.
+  const sourcesText = readFileSync(path.join(ROOT, 'rules', 'filter-sources.json'), 'utf8');
+  const stamps = {};
+  for (const [how, sourcesVersion] of [['with the record', shippedSourcesVersion(ROOT)], ['without it', null]]) {
+    const w = await bootWorker(ROOT, { sourcesText, sourcesVersion });
+    await settle(20);
+    stamps[how] = w.chrome.storage.local._data().ruleDataVersion;
+    w.hooks.cancelPendingStatsPersistForTest();
+    w.teardown();
+  }
+  assert.match(stamps['with the record'], /^rv\d+-[0-9a-f]+$/);
+  assert.equal(stamps['without it'], stamps['with the record']);
+});
+
 // The reply of a host with no rules of its own, without the lists' content in
 // it (see LIST_CONTENT). The sheet is 0 bytes both when the commit was dealt
 // with first and when the request arrives while its insertCSS is out.
@@ -462,7 +480,7 @@ const NEEDS_DIST = HAVE_DIST ? false : 'dist/ has not been built (npm run build:
 // to catch is a module dragged into a bundle whole (the public-suffix table is
 // 84 KB, the element picker 72 KB).
 const BUNDLE_BUDGETS = {
-  'service-worker.js': { recorded: 209485, margin: 8192 },
+  'service-worker.js': { recorded: 209682, margin: 8192 },
   'content.js': { recorded: 137717, margin: 4096 },
   'popup.js': { recorded: 90137, margin: 4096 },
   'options.js': { recorded: 107318, margin: 4096 },

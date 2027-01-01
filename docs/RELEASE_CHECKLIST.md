@@ -679,6 +679,57 @@ node scripts/serve-detectors.mjs   # loopback only; prints each page load's resu
       cleaned up still hands scriptlets over, because a page that loaded
       before it may hold a boot; after one more `chrome.runtime.reload()`
       the fixture's `new-globals` reports the boot key again.
+- [ ] **Call-intercepting scriptlets.** Add to My Filters:
+      `detectors.localhost##+js(noeval-if, zzmarker)`,
+      `detectors.localhost##+js(nobab)`, `detectors.localhost##+js(nowebrtc)`.
+      Reload the fixture, then in its console:
+  - [ ] `eval('"zzmarker"')` and `eval('var blockadblock = 1')` are
+        `undefined`; `eval('1+1')` is `2`;
+        `typeof setTimeout('x.bab_elementid)', 0)` is `'number'`.
+  - [ ] `const pc = new RTCPeerConnection(); [pc instanceof RTCPeerConnection, pc.createOffer(), Object.getOwnPropertyNames(pc).length]`
+        is `[true, undefined, 0]`, and chrome://webrtc-internals lists no
+        connection. Then
+        `'use strict'; Object.freeze(pc); try { pc.x = 1 } catch (e) { e.message }`
+        reads "Cannot add property x, object is not extensible", and
+        `pc instanceof RTCPeerConnection` is still `true`.
+  - [ ] `[eval, setTimeout, RTCPeerConnection].map(String)` all read as
+        native code; `RTCPeerConnection === webkitRTCPeerConnection` is
+        `true`.
+  - [ ] Trusted Types:
+        `const p = trustedTypes.createPolicy('probe', { createScript: (s) => s }); eval(p.createScript('"zzmarker"'))`
+        is `undefined`. Note what it returns without the rule.
+  - [ ] Add `detectors.localhost##+js(acs, eval, zz)` above the
+        `noeval-if` line, reload, then below it, reload: in either order
+        `eval('"zzmarker"')` is `undefined`.
+  - [ ] The fixture's verdicts match the run without these lines.
+- [ ] **Stack-conditioned rules.** With
+      `detectors.localhost##+js(aost, Error, /stackDepth:1\s/)` in My Filters
+      (or on cgaa.org, where the lists ship that rule), `typeof Error` in the
+      console answers at once. Before this release it took over a minute.
+  - [ ] `Error.prepareStackTrace = () => { console.log('asked'); return ''; }`,
+        then trigger the rule: nothing is logged, and
+        `Object.getOwnPropertyDescriptor(Error, 'prepareStackTrace').value` is
+        still the function you set.
+  - [ ] `Object.prototype.re = /$^/` in the console does not switch the rule
+        off. Delete the property afterwards.
+- [ ] **The two trusted ones run only from a list.** On a site with a
+      `trusted-replace-argument, document.…` rule:
+      `Object.getOwnPropertyNames(document)` has no method name, and
+      `document.getElementById === Document.prototype.getElementById`. On a
+      site with a `Function.prototype.constructor, "debugger", abort` rule: no
+      debugger loop with DevTools open, `Function.prototype.constructor ===
+      Function`, and `Object.getPrototypeOf((async () => {}).constructor) ===
+      Function`. Note whether the thrown error's `stack` shows a
+      `chrome-extension://` frame.
+- [ ] **Shield hosts.** With `www.youtube.com##+js(noeval-if, zzmarker)` and
+      `www.youtube.com##+js(nowebrtc)` in My Filters, `eval('"zzmarker"')` on
+      www.youtube.com returns `"zzmarker"` (held back), and from the options
+      page's console
+      `(await chrome.runtime.sendMessage({type:'GET_ERROR_REPORT'})).scriptlets.heldOnShieldHosts`
+      counts both names. Set `shieldHostNewScriptlets` the way the
+      `docStartScriptlets` step sets its flag and reload: the `eval` returns
+      `undefined`; play three videos, the shield behaves as before. Set it
+      back off.
 - [ ] Remove the fixture's lines from My Filters.
 
 ## Settings & UI
@@ -730,6 +781,12 @@ node scripts/serve-detectors.mjs   # loopback only; prints each page load's resu
     waiting. Expected only with `docStartScriptlets` on.
   - A high `notApplied` with a low `notHeld` means replies still beat the
     commit, and those frames are sent the sheet twice.
+- [ ] **A package without its version record.** Remove
+      `rules/filter-sources.version.json` from an unpacked copy and reload it
+      over an indexed profile: nothing is rebuilt, and each worker start shows
+      one request for `rules/filter-sources.json` (service worker DevTools,
+      Network). Put the file back and reload: nothing is rebuilt and the
+      request is gone.
 - [ ] **First start after the update.** Update over an installed copy (reload
       the unpacked extension). The worker rebuilds its cosmetic index once,
       because the packaged lists' version is now taken from

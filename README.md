@@ -117,6 +117,26 @@ On that route the scriptlets still land after the reply, so a page's first inlin
 
 The registry in `src/scriptlets/registry.js` dispatches 100 registry names (uBO aliases included) over 53 implementations — uBO ships more, and rules naming one we do not have resolve to nothing rather than failing the page.
 
+Five implementations intercept a call rather than a property: `noeval-if`,
+`prevent-bab` (`nobab`), `nowebrtc`, and the trusted `trusted-replace-argument`
+and `trusted-suppress-native-method`. They are built on
+`src/scriptlets/call-hooks.js`: a Proxy over the native that traps calls and
+`new`, installed where the method lives (a rule naming
+`document.getElementById` or `HTMLScriptElement.prototype.setAttribute`
+replaces the slot on the prototype that holds the method and decides only
+calls made on, or through, the object the rule named). Arguments are matched
+with natives captured at load, and no hook is ever switched off while a
+page's `toString` runs. Two limits are shared with uBlock Origin and written
+down in that file: a value whose `toString` answers differently the second
+time it is asked, and a receiver taken out of the named prototype's chain,
+leave a call undecided. A rule that takes a stack reads it with the page's
+`Error.prepareStackTrace` and `Error.stackTraceLimit` shadowed for that one
+read, so a page can neither watch nor forge it.
+
+None of the five is dispatched on the YouTube shield's hosts unless the flag
+`shieldHostNewScriptlets` is on (off in this release); rules held back are
+counted in the error report as `scriptlets.heldOnShieldHosts`.
+
 ### Redirect resources (`$redirect=`)
 A blocked request fails, and "did the ad script fail to load" is the first thing an anti-adblock check asks. `$redirect=<name>` answers the request instead, with a stand-in from `web_accessible_resources/`: a script that defines the API the page is about to call (`google.ima`, `googletag`, `adsbygoogle`, `ga`, …), a silent clip a player can play to the end, a transparent pixel, an empty document. The names are uBlock Origin's, because that is what the lists write; `src/shared/redirect-resources.js` maps every name and alias to a file, and a filter that names one it does not have keeps its block and loses only the stand-in (`redirect-unknown-resource` in the skip log — zero in the vendored lists).
 
@@ -234,8 +254,10 @@ SHA-256 and size of the snapshot. The service worker reads that small record
 to learn whether the packaged lists changed, and so does not have to parse and
 hash 7 MB on every start. The two files must come from the same build (a test
 checks it, locally and in the build workflow): run `npm run build:rules`, never
-copy one of them alone. A package without the record still works; it hashes
-the snapshot as before.
+copy one of them alone. If the record is missing or cannot be read, the worker
+takes the same digest from the snapshot's bytes and arrives at the same
+version, at about 20 ms a start; if the snapshot cannot be read either, that
+worker life has no version and rebuilds nothing.
 
 After install the service worker refreshes the nine lists in
 `REMOTE_FILTER_LISTS` over the network and stores the result in IndexedDB.

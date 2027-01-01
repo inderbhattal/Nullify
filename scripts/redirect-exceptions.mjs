@@ -171,6 +171,46 @@ function intersectDomains(ruleDomains, exceptionDomains) {
   return out;
 }
 
+/**
+ * `||host…` → the host text, when the host is spelled out in full and ends
+ * there (at `/`, `^`, `?`, `:`, `|` or the end of the pattern); null for any
+ * other pattern. Remembered per pattern.
+ */
+const anchoredHosts = new Map();
+function anchoredHostOf(pattern) {
+  let host = anchoredHosts.get(pattern);
+  if (host === undefined) {
+    const match = /^\|\|([a-z0-9.-]+)(?:[/^?:|]|$)/i.exec(pattern);
+    host = match ? match[1].toLowerCase() : null;
+    anchoredHosts.set(pattern, host);
+  }
+  return host;
+}
+
+/** Could a filter anchored on host text `a` match a URL on host `b`? Only from the start of a label. */
+const hostStartsLabelOf = (a, b) => b.startsWith(a) || b.includes(`.${a}`);
+
+/**
+ * Can these two patterns have a URL in common — as far as their hosts say?
+ *
+ * A corpus pairs every redirect with every exception, and nearly all of
+ * those pairs are two filters anchored on two unrelated hosts. For one to
+ * cover the other (with or without a trailing `^` added to either), the
+ * covering filter's host text has to sit at a label boundary of the other's:
+ * `example.com` in `cdn.example.com`, or `ads.com` at the start of
+ * `ads.community.org`. Where neither does, the answer is no, and it costs two
+ * string searches instead of four pattern comparisons.
+ *
+ * True — "compare them properly" — whenever a host is not spelled out.
+ */
+export function hostsCanOverlap(a, b) {
+  const hostA = anchoredHostOf(a);
+  if (hostA === null) return true;
+  const hostB = anchoredHostOf(b);
+  if (hostB === null) return true;
+  return hostStartsLabelOf(hostA, hostB) || hostStartsLabelOf(hostB, hostA);
+}
+
 /** Does a pattern stop at its last character, with no `^`, `|` or `*` to say what may follow? */
 const endsOpen = (pattern) => !/[\^|*]$/.test(pattern);
 
@@ -204,6 +244,7 @@ function computeUrlOverlap(rulePattern, ruleUrlFilter, exception) {
 /** `computeUrlOverlap`, remembered per pair of filters — lists repeat both. */
 const overlapCache = new Map();
 function urlOverlap(rule, exception) {
+  if (!hostsCanOverlap(rule.pattern, exception.pattern)) return null;
   const ruleUrlFilter = rule.condition.urlFilter ?? null;
   const key = `${rule.pattern}\n${ruleUrlFilter ?? ''}\n${exception.pattern}\n${exception.urlFilter ?? ''}`;
   let overlap = overlapCache.get(key);

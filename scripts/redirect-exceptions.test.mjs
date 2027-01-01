@@ -10,7 +10,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { cancellationCondition, isMatchAllPattern, patternCovers } from './redirect-exceptions.mjs';
+import fs from 'node:fs';
+
+import { FILTER_LISTS, vendoredListPath } from './build-rules.mjs';
+import { cancellationCondition, hostsCanOverlap, isMatchAllPattern, patternCovers } from './redirect-exceptions.mjs';
 
 test('patternCovers: a pattern covers itself, and the one without a trailing separator covers the one with', () => {
   assert.equal(patternCovers('||example.com/a.js', '||example.com/a.js'), true);
@@ -290,4 +293,57 @@ test('filters that end differently — one in a separator, one not — overlap i
   // Still about the same script: a different path does not overlap.
   const other = exception({ pattern: '||amazon-adsystem.com/aax2/other.js', urlFilter: '||amazon-adsystem.com/aax2/other.js' });
   assert.equal(cancellationCondition(redirect, other), null);
+});
+
+test('hostsCanOverlap: two host-anchored filters on unrelated hosts are told apart without comparing them', () => {
+  // Nearly every (redirect, exception) pair in a corpus is about two
+  // different hosts. That is decided from the host texts alone; the full
+  // comparison is for the pairs that are left.
+  assert.equal(hostsCanOverlap('||ads.example/lib.js', '||other.example^'), false);
+  assert.equal(hostsCanOverlap('||example.com^', '||notexample.com/x'), false, 'a label boundary, not a suffix');
+  assert.equal(hostsCanOverlap('||a.example.com/x', '||b.example.com/x'), false);
+
+  // Related hosts, in either order, go on to the full comparison…
+  assert.equal(hostsCanOverlap('||example.com^', '||cdn.example.com/lib.js'), true);
+  assert.equal(hostsCanOverlap('||cdn.example.com/lib.js', '||example.com^'), true);
+  assert.equal(hostsCanOverlap('||example.com/a.js', '||example.com/b.js'), true, 'same host: the paths are not looked at here');
+  // …and so does a host that is only the start of one: `||ads.com` with
+  // nothing after it matches `ads.community.org` too.
+  assert.equal(hostsCanOverlap('||ads.com', '||ads.community.org/foo.js'), true);
+
+  // Anything whose host is not spelled out in full is never ruled out here.
+  for (const pattern of ['/prebid-ads.js', '|https://example.com/x', '||ads*.example.com^', '||example.*^', '*', '/ads\\d+/']) {
+    assert.equal(hostsCanOverlap(pattern, '||unrelated.example^'), true, pattern);
+    assert.equal(hostsCanOverlap('||unrelated.example^', pattern), true, pattern);
+  }
+});
+
+test('hostsCanOverlap (didn\'t re-break): it never rules out a pair the full comparison would match', () => {
+  // Every pattern a `$redirect=`, `$redirect-rule=` or redirect exception in
+  // the vendored lists is written with, each against each.
+  const patterns = new Set();
+  for (const list of FILTER_LISTS) {
+    const text = fs.readFileSync(vendoredListPath(list.id), 'utf8');
+    for (const line of text.split('\n')) {
+      if (!/[$,]redirect(?:-rule)?(?:=|,|$)/.test(line) || line.startsWith('!')) continue;
+      const pattern = line.replace(/^@@/, '').replace(/\$[^$]*$/, '');
+      if (pattern) patterns.add(pattern);
+    }
+  }
+  const all = [...patterns];
+  assert.ok(all.length > 400, `patterns in the snapshots: ${all.length}`);
+  let ruledOut = 0;
+  let compared = 0;
+  for (const a of all) {
+    for (const b of all) {
+      if (hostsCanOverlap(a, b)) { compared += 1; continue; }
+      ruledOut += 1;
+      // Sampled: the full comparison of every ruled-out pair is the cost this exists to avoid.
+      if (ruledOut % 97 !== 0) continue;
+      for (const [x, y] of [[a, b], [b, a], [a, `${b}^`], [b, `${a}^`]]) {
+        assert.equal(patternCovers(x, y), false, `${x} covers ${y}, but their hosts were ruled out`);
+      }
+    }
+  }
+  assert.ok(ruledOut > compared * 2, `ruled out ${ruledOut}, left to compare ${compared}`);
 });

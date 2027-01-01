@@ -565,7 +565,10 @@ test('chrome.storage.local is written in one place, which the worker wraps', asy
   assert.equal(workerUse.writerNamed, 3, 'and named nowhere else: the import and those two calls');
 
   const source = await readFile(new URL('background/service-worker.js', SRC), 'utf8');
-  assert.match(source, /\nfunction setStorage\(key, value\) \{\n(?:\s*\/\/[^\n]*\n)*\s*if \(!MEMORY_BACKED_KEYS\.has\(key\)\) return writeStorage\(key, value\);\n\s*return writeAndKeepCopy\(key, value\);\n\}/,
+  // Before them, one statement that sends nothing anywhere: a write of the
+  // stored filter drops the reading of it a start may be holding
+  // (tests/sw-harness/sw-start-readings.test.mjs).
+  assert.match(source, /\nfunction setStorage\(key, value\) \{\n(?:\s*\/\/[^\n]*\n)*\s*if \(key === StorageKeys\.BLOOM_FILTER\) bloomReadAtStart = null;\n(?:\s*\/\/[^\n]*\n)*\s*if \(!MEMORY_BACKED_KEYS\.has\(key\)\) return writeStorage\(key, value\);\n\s*return writeAndKeepCopy\(key, value\);\n\}/,
     'setStorage is those two lines: every write goes one way or the other');
   assert.equal(source.match(/\bwriteAndKeepCopy\(/g).length, 2, 'and the copying half has one caller');
 });

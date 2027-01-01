@@ -352,15 +352,30 @@ test('3.1: a failed settings read makes UPDATE_SETTINGS answer {error} and keep 
 
 test('3.1: a failed SETTINGS read on an ordinary wake does not rewrite defaults', async () => {
   const stub = makeChromeStub();
-  // The first single-key SETTINGS read of a boot is initializeDefaults'.
-  const fired = stub.storage.local._failNextRead(readsSettingsOnly);
-  const { chrome, hooks } = await loadServiceWorker({
-    stub,
-    seed: { allowlist: [...SEEDED], userFilters: USER_FILTERS_TEXT, userFiltersApplied: USER_FILTERS_TEXT },
-  });
+  const seed = { allowlist: [...SEEDED], userFilters: USER_FILTERS_TEXT, userFiltersApplied: USER_FILTERS_TEXT };
+  // A first worker, so that there are allow rules for the wake to keep.
+  const first = await loadServiceWorker({ stub, seed, awaitReady: true });
+  assert.equal(allowRules(stub).length, 3, 'precondition: the allow rules are in place');
+  first.teardown();
+
+  // initializeDefaults used to make the first single-key SETTINGS read of a
+  // boot, and one failed read was the fault. It is answered from the worker's
+  // copy now, which the start-up read fills, and it asks storage itself only
+  // when that read failed. So the fault that reaches it is one that fails
+  // every read of the settings: the start-up read, and then its own.
+  const get = stub.storage.local.get;
+  let failed = 0;
+  const names = (keys) => (keys == null ? [] : typeof keys === 'string' ? [keys] : Array.isArray(keys) ? keys : Object.keys(keys));
+  stub.storage.local.get = (keys, cb) => {
+    if (names(keys).includes('settings')) { failed += 1; stub.storage.local._failNextRead(() => true); }
+    return get(keys, cb);
+  };
+  const fired = () => failed >= 2;
+  const { chrome, hooks } = await loadServiceWorker({ stub, idb: first.idb, seed });
 
   await hooks.whenCriticalReady();
   await hooks.whenBackgroundSetupDone();
+  stub.storage.local.get = get;
 
   assert.equal(fired(), true, 'the fault must have been consumed during the boot');
   assert.deepEqual(chrome.storage.local._data().allowlist, SEEDED,

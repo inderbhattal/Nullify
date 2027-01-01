@@ -132,22 +132,32 @@ const CALLS_AT_STARTUP = [
   'storage.set nullify:shieldSweptLife',
   'tabs.query',
   'storage.get ["bloomFillThreshold"]',
-  'storage.get ["settings"]',
+  // Re-recorded on purpose, and only reads went: four calls a start repeated.
+  // `storage.get ["settings"]` stood here and again three lines down (the
+  // defaults check and the privacy settings: both are answered from the copy
+  // the read above filled). Of three `dnr.getEnabledRulesets` the last is
+  // gone (one reading after the update serves the log line and the returned
+  // map), and so is the `dnr.getDynamicRules` before the last line (the
+  // privacy rules are compared with the reading the allowlist check took).
+  // tests/sw-harness/sw-start-readings.test.mjs has the reasons and the
+  // cases where a second read is still made.
+  //
+  // Every call that changes something is here as it was, with its arguments.
+  // The three `privacy.*` calls now stand together: they are one chain, the
+  // rulesets are another, and the privacy chain no longer waits for a storage
+  // read between its steps. Nothing orders one chain against the other.
   'storage.get ["userFilters","userFiltersApplied","userFiltersAppliedEngine"]',
   'storage.get ["lastUpdateCheck"]',
-  'storage.get ["settings"]',
   'storage.get ["enabledRulesets"]',
   'privacy.webRTC.set',
-  'dnr.getEnabledRulesets',
   'privacy.hyperlinkAuditing.set',
-  'dnr.updateEnabledRulesets',
-  'storage.get ["filterListsMeta"]',
   'privacy.thirdPartyCookies.clear',
   'dnr.getEnabledRulesets',
+  'dnr.updateEnabledRulesets',
+  'storage.get ["filterListsMeta"]',
   'dnr.getEnabledRulesets',
   'alarms.create',
   'alarms.create',
-  'dnr.getDynamicRules',
   'dnr.updateDynamicRules',
 ];
 // Re-recorded on purpose. Three reads stood here, between the message and the

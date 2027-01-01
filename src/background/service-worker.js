@@ -262,6 +262,8 @@ const storedCopies = new Map();
  * storage as it was, and then the copy as well.
  */
 function setStorage(key, value) {
+  // The filter the start read is not the stored one any more.
+  if (key === StorageKeys.BLOOM_FILTER) bloomReadAtStart = null;
   // A key without a copy goes straight to the writer: the writer's own
   // promise, settled when it always was. An async function around every write
   // puts one more step between each write and whatever its caller does next,
@@ -322,6 +324,81 @@ async function storedOrDefault(key, fallback = null) {
   }
   return storedCopies.get(key) ?? fallback;
 }
+
+/**
+ * `getStorage(key)` for a key in MEMORY_BACKED_KEYS: the worker's copy when it
+ * has one, and a strict read when it does not, which throws StorageReadError
+ * as `getStorage` does. For the callers that must tell "not stored" from "not
+ * read" because they write on the strength of the answer. A copy only ever
+ * comes from a read that succeeded or a write that landed, so it can stand in
+ * for one.
+ */
+async function storedStrict(key) {
+  if (storedCopies.has(key)) return storedCopies.get(key);
+  const value = await getStorage(key);
+  noteStoredValueRead(key, value);
+  return storedCopies.has(key) ? storedCopies.get(key) : value;
+}
+
+// ── Readings a start takes once ────────────────────────────────────────────
+// A worker start used to read the stored filter twice (once only to see
+// whether there is one: 120 KB each time) and the dynamic rules twice. The
+// first reader now leaves what it read for the second, under two conditions
+// that keep this from ever serving something stale: every write of the key
+// (or of the rules) drops the reading, and the start drops whatever is left
+// when it is done, so nothing is held for the life of the worker.
+
+// A reading is also not kept when a write was issued while the read was out:
+// the answer is then from before the write, and would arrive after the write
+// had already dropped whatever was there to drop.
+
+// The stored filter as stage 1 found it, for `loadBloomFilter` in stage 2:
+// `{ data }`. Only a filter that was found is left here: "nothing stored" and
+// "the read failed" look the same to the lenient read, and then stage 2 asks
+// again. While stage 1's read is out this holds a mark, `{ out: true }`; a
+// write of the filter clears it like any reading (`setStorage`), and the
+// answer is kept only if the mark is still there.
+let bloomReadAtStart = null;
+// The dynamic rules as the start's allowlist check read them, for the privacy
+// rules' comparison that follows. `{ rules }`.
+let dynamicRulesReadAtStart = null;
+// Counts `updateDynamicRules` calls, so a reading that was out while one was
+// issued is never kept.
+let dynamicRuleWrites = 0;
+// `updateDynamicRules` calls that Chrome has not answered yet. A reading asked
+// for while one is out is not kept either: nothing in Chrome's documentation
+// says that a read is answered after every write issued before it, so the
+// worker does not rely on it. If Chrome does answer out of that order, the
+// reading is simply not handed on, and the comparison reads for itself as it
+// always did.
+let dynamicRuleWritesOut = 0;
+// True until the start's background setup has settled: later reads are not
+// kept for anyone.
+let startReadingsWanted = true;
+
+/**
+ * Every write of dynamic rules in this file goes through here, and no other
+ * file writes them (tests/sw-harness/sw-start-readings.test.mjs fails when
+ * that stops being true): a reading taken before a write is dropped by it.
+ * Not `async`: the caller gets Chrome's own promise, issued in the same turn.
+ */
+function updateDynamicRules(options) {
+  dynamicRuleWrites++;
+  dynamicRulesReadAtStart = null;
+  dynamicRuleWritesOut++;
+  const answered = () => { dynamicRuleWritesOut--; };
+  let sent;
+  try {
+    sent = chrome.declarativeNetRequest.updateDynamicRules(options);
+  } catch (err) {
+    answered();
+    throw err;
+  }
+  // Counted back in on the side: what the caller gets is Chrome's promise.
+  Promise.resolve(sent).then(answered, answered);
+  return sent;
+}
+
 let cachedAllowlist = new Set();
 let cachedGenericCss = null;
 let cachedGenericProceduralRules = [];
@@ -2078,7 +2155,15 @@ async function runRuleDataReadyPass() {
   // rewrite of the stored sources — so an unknown version must not read as
   // "changed": report and leave the index alone for this SW life (the boot
   // continues; the next wake retries).
+  // Stage 2 loads this same filter a moment from now (`loadBloomFilter`), so
+  // what is read here is left for it, unless the filter was written while the
+  // read was out (see `bloomReadAtStart`).
+  const bloomReadOut = startReadingsWanted ? { out: true } : null;
+  if (bloomReadOut) bloomReadAtStart = bloomReadOut;
   const existingBloom = await getStorageOrDefault(StorageKeys.BLOOM_FILTER, null);
+  if (bloomReadOut && bloomReadAtStart === bloomReadOut) {
+    bloomReadAtStart = existingBloom ? { data: existingBloom } : null;
+  }
   let storedRuleDataVersion;
   try {
     storedRuleDataVersion = await getStorage(StorageKeys.RULE_DATA_VERSION);
@@ -2285,6 +2370,11 @@ function ensureBackgroundSetup() {
   })().catch((err) => {
     _backgroundSetupPromise = null;
     reportError('Background setup', err, { fatal: true });
+  }).finally(() => {
+    // The start is over: what it read for its own later steps is let go.
+    startReadingsWanted = false;
+    bloomReadAtStart = null;
+    dynamicRulesReadAtStart = null;
   });
 
   return _backgroundSetupPromise;
@@ -2536,9 +2626,18 @@ async function refreshMemoryCache() {
   // the storage write and then died (SW kill / updateDynamicRules throw)
   // before the allowAllRequests rules landed. The stored list is already
   // normalized in that case, so a normalization-only check never repairs it.
+  const writesBeforeRead = dynamicRuleWrites;
+  const noWriteOut = dynamicRuleWritesOut === 0;
   const existingDynamicRules = await chrome.declarativeNetRequest
     .getDynamicRules()
     .catch(() => null);
+  // The privacy rules are compared with the dynamic rules a moment from now
+  // (`commitPrivacyRulePlan`): this reading serves, unless a write was still
+  // unanswered when it was asked for, or was issued while it was out. Any
+  // write after it drops it (`updateDynamicRules`).
+  if (startReadingsWanted && Array.isArray(existingDynamicRules) && noWriteOut && writesBeforeRead === dynamicRuleWrites) {
+    dynamicRulesReadAtStart = { rules: existingDynamicRules };
+  }
   const dnrAllowRuleCount = Array.isArray(existingDynamicRules)
     ? existingDynamicRules.filter((rule) => rule.id >= DNR_ALLOWLIST_START).length
     : normalizedAllowlist.length; // read failed — assume in sync, don't churn
@@ -2649,7 +2748,11 @@ async function ensureLoadedBloomUsable() {
 }
 
 async function loadBloomFilter() {
-  const data = await getStorageOrDefault(StorageKeys.BLOOM_FILTER, null);
+  // What stage 1 read, unless the filter has been written since (an index
+  // rebuild in stage 1 does that), in which case it is read here as before.
+  const atStart = bloomReadAtStart && 'data' in bloomReadAtStart ? bloomReadAtStart : null;
+  bloomReadAtStart = null;
+  const data = atStart ? atStart.data : await getStorageOrDefault(StorageKeys.BLOOM_FILTER, null);
   if (data) {
     try {
       if (typeof data === 'string') {
@@ -2805,9 +2908,12 @@ async function initializeDefaults() {
   // defaults; a failed read is reported and re-attempted on the next start.
   // Not rethrown: at the ensureBackgroundSetup call site that would abort
   // privacy rules, rulesets and the update alarm for this SW life.
+  // Answered from the worker's copy when the start has read the settings
+  // already, which is every start but an install's: a copy is a read that
+  // succeeded (`storedStrict`), so the rule above holds.
   let existing;
   try {
-    existing = await getStorage(StorageKeys.SETTINGS);
+    existing = await storedStrict(StorageKeys.SETTINGS);
   } catch (err) {
     if (!(err instanceof StorageReadError)) throw err;
     reportError('initializeDefaults:storageRead', err);
@@ -2865,9 +2971,11 @@ async function _applyPrivacySettingsNow() {
   // browser privacy controls, while the stored settings (and so the options
   // page) still said off. A failed read now changes nothing; the rules already
   // in place stay as they are and the next start or settings change retries.
+  // From the worker's copy where it has one (`storedStrict`): the start has
+  // read the settings by then, and UPDATE_SETTINGS has just written them.
   let settings;
   try {
-    settings = (await getStorage(StorageKeys.SETTINGS)) || {};
+    settings = (await storedStrict(StorageKeys.SETTINGS)) || {};
   } catch (err) {
     if (!(err instanceof StorageReadError)) throw err;
     reportError('applyPrivacySettings:storageRead', err);
@@ -2958,7 +3066,7 @@ async function emitPrivacyRules(plan, removeRuleIds, addRules) {
     plan.push({ removeRuleIds, addRules: addRules || [] });
     return;
   }
-  await chrome.declarativeNetRequest.updateDynamicRules(
+  await updateDynamicRules(
     addRules ? { removeRuleIds, addRules } : { removeRuleIds }
   );
 }
@@ -3003,12 +3111,16 @@ async function commitPrivacyRulePlan(plan) {
     for (const rule of entry.addRules) desired.set(rule.id, rule);
   }
 
-  const snapshot = await chrome.declarativeNetRequest.getDynamicRules().catch((err) => {
+  // The start's own reading when it is still good (see "Readings a start
+  // takes once"): nothing has written dynamic rules since it was taken.
+  const atStart = dynamicRulesReadAtStart;
+  dynamicRulesReadAtStart = null;
+  const snapshot = atStart ? atStart.rules : await chrome.declarativeNetRequest.getDynamicRules().catch((err) => {
     console.warn('[AdBlock] Could not read dynamic rules; writing every privacy rule:', err?.message || err);
     return null;
   });
   if (!snapshot) {
-    await chrome.declarativeNetRequest.updateDynamicRules({
+    await updateDynamicRules({
       removeRuleIds: ownedIds,
       addRules: [...desired.values()],
     });
@@ -3031,7 +3143,7 @@ async function commitPrivacyRulePlan(plan) {
   }
 
   if (removeRuleIds.length === 0 && addRules.length === 0) return;
-  await chrome.declarativeNetRequest.updateDynamicRules({ removeRuleIds, addRules });
+  await updateDynamicRules({ removeRuleIds, addRules });
 }
 
 const DNR_HEADER_RULES_START = 800_000;
@@ -4516,7 +4628,7 @@ async function _applyUserFiltersNow(filtersText, { appendedLine } = {}) {
   // rules stay active; report failure to the caller instead of recording
   // success — storage and DNR must not diverge silently.
   try {
-    await chrome.declarativeNetRequest.updateDynamicRules({ removeRuleIds: userRuleIds });
+    await updateDynamicRules({ removeRuleIds: userRuleIds });
   } catch (err) {
     reportError('userFilters:updateDynamicRules', err);
     return { error: `Failed to apply user filters: ${err?.message || String(err)}` };
@@ -4527,7 +4639,7 @@ async function _applyUserFiltersNow(filtersText, { appendedLine } = {}) {
   for (let i = 0; i < vetted.length; i += USER_RULE_ADD_CHUNK) {
     const chunk = vetted.slice(i, i + USER_RULE_ADD_CHUNK);
     try {
-      await chrome.declarativeNetRequest.updateDynamicRules({ addRules: chunk });
+      await updateDynamicRules({ addRules: chunk });
       appliedNetworkRules += chunk.length;
       for (const rule of chunk) appliedIds.add(rule.id);
     } catch (chunkErr) {
@@ -4546,7 +4658,7 @@ async function _applyUserFiltersNow(filtersText, { appendedLine } = {}) {
       // Chunk rejected — isolate the offender(s) by retrying rule-by-rule.
       for (const rule of chunk) {
         try {
-          await chrome.declarativeNetRequest.updateDynamicRules({ addRules: [rule] });
+          await updateDynamicRules({ addRules: [rule] });
           appliedNetworkRules += 1;
           appliedIds.add(rule.id);
         } catch (ruleErr) {
@@ -5281,7 +5393,7 @@ async function rebuildAllowlistRules(allowlist) {
 
   applyAllowlistPriorityBand(newRules);
 
-  await chrome.declarativeNetRequest.updateDynamicRules({
+  await updateDynamicRules({
     removeRuleIds: allowlistRuleIds,
     addRules: newRules,
   });
@@ -5552,12 +5664,18 @@ async function _applyRulesetsNow() {
   let deltaOnly = false;
   let toEnable = enableRulesetIds;
   let toDisable = disableRulesetIds;
+  // What Chrome has enabled, for as long as nothing below has changed it. On
+  // a start where nothing is to be done this one reading also serves the log
+  // line and the map this returns: they used to ask twice more.
+  let enabledNow = null;
   if (isFeatureEnabled('rulesetDeltaApply')) {
     try {
-      const alreadyEnabled = new Set(await chrome.declarativeNetRequest.getEnabledRulesets());
+      const alreadyEnabledIds = await chrome.declarativeNetRequest.getEnabledRulesets();
+      const alreadyEnabled = new Set(alreadyEnabledIds);
       toEnable = enableRulesetIds.filter((id) => !alreadyEnabled.has(id));
       toDisable = disableRulesetIds.filter((id) => alreadyEnabled.has(id));
       deltaOnly = true;
+      enabledNow = alreadyEnabledIds;
     } catch (snapshotErr) {
       console.warn('[AdBlock] Could not read enabled rulesets; applying the full set:', snapshotErr?.message || snapshotErr);
     }
@@ -5566,6 +5684,7 @@ async function _applyRulesetsNow() {
   try {
     // 1. Try batch operation first (most efficient)
     if (!deltaOnly || toEnable.length > 0 || toDisable.length > 0) {
+      enabledNow = null; // about to change
       await chrome.declarativeNetRequest.updateEnabledRulesets({
         enableRulesetIds: toEnable,
         disableRulesetIds: toDisable,
@@ -5589,14 +5708,17 @@ async function _applyRulesetsNow() {
     }
   }
 
-  try {
-    const enabledRulesets = await chrome.declarativeNetRequest.getEnabledRulesets();
-    log('[AdBlock] Enabled static rulesets:', enabledRulesets.join(', '));
-  } catch (err) {
-    console.warn('[AdBlock] Failed to read enabled static rulesets:', err);
+  if (!enabledNow) {
+    try {
+      enabledNow = await chrome.declarativeNetRequest.getEnabledRulesets();
+    } catch (err) {
+      console.warn('[AdBlock] Failed to read enabled static rulesets:', err);
+    }
   }
+  if (enabledNow) log('[AdBlock] Enabled static rulesets:', enabledNow.join(', '));
 
-  return getEffectiveEnabledRulesetsMap();
+  // Without a reading (the read just failed) the map asks once more itself.
+  return getEffectiveEnabledRulesetsMap(enabledNow);
 }
 
 // Debounced cosmetic index rebuild — toggling several rulesets in quick
@@ -5661,8 +5783,9 @@ function setRulesetEnabled(rulesetId, enabled) {
   });
 }
 
-async function getEffectiveEnabledRulesetsMap() {
-  const activeRulesets = new Set(await chrome.declarativeNetRequest.getEnabledRulesets().catch(() => []));
+/** @param {string[]|null} [enabledIds] what Chrome has enabled, when the caller has just read it */
+async function getEffectiveEnabledRulesetsMap(enabledIds = null) {
+  const activeRulesets = new Set(enabledIds ?? await chrome.declarativeNetRequest.getEnabledRulesets().catch(() => []));
   const effective = normalizeEnabledRulesetsMap({});
 
   for (const listId of ALL_KNOWN_LIST_IDS) {
@@ -7649,6 +7772,11 @@ export const __testHooks = {
     badgeTimers.clear();
     badgeDue.clear();
   },
+  // Readings a start takes once
+  startReadingsForTest: () => ({
+    wanted: startReadingsWanted, bloom: Boolean(bloomReadAtStart && 'data' in bloomReadAtStart),
+    dynamicRules: Boolean(dynamicRulesReadAtStart), writesOut: dynamicRuleWritesOut,
+  }),
   // `quietStats`
   loggerStateForTest: () => ({
     known: loggerPagesKnown, pages: [...loggerPages], undecided: loggerUndecided,

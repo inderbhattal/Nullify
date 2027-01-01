@@ -491,8 +491,8 @@ test('5.1 (flag off): behaviour is unchanged', async () => {
   const probe = probeRulesetCalls(chrome);
   await hooks.applyRulesets();
   assert.deepEqual(shapeOf(probe.updates), [{ enable: RULESETS_IN_LIST_ORDER, disable: [] }]);
-  assert.deepEqual(probe.order, ['update', 'get', 'get'],
-    'the batch is unconditional: the two reads are the log line and the effective map, after it');
+  assert.deepEqual(probe.order, ['update', 'get'],
+    'the batch is unconditional: the one read after it serves the log line and the effective map (it was two reads)');
 
   // Batch failure: reset (disable the union, wanted first), then single
   // enables in priority order.

@@ -165,9 +165,11 @@ async function measureMode(options) {
 }
 
 // First recorded at 3552601. A fix that lowers a count lowers its line here, in the same commit.
+// The six start lines fell with "Readings a start takes once": a first start
+// by 4 (47, 51, 57), a later one by 6 (24, 25, 26). Only reads went.
 const MODE_BUDGETS = {
   'flag-unset': {
-    'start.first.chrome-calls': { recorded: 47 },
+    'start.first.chrome-calls': { recorded: 43 },
     'rules-host.first.chrome-calls': { recorded: 9 },
     'rules-host.first.db-calls': { recorded: 4 },
     'rules-host.repeat.chrome-calls': { recorded: 9 },
@@ -185,11 +187,11 @@ const MODE_BUDGETS = {
     'third-party-frame.repeat.db-calls': { recorded: 0 },
     'racing-frame.reply.css-bytes': { recorded: 0 },
     'racing-frame-with-scriptlets.reply.css-bytes': { recorded: 0 },
-    'start.later.chrome-calls': { recorded: 24 },
+    'start.later.chrome-calls': { recorded: 18 },
     'start.later.source-fetches': { recorded: 0 },
   },
   'flag-on': {
-    'start.first.chrome-calls': { recorded: 51 },
+    'start.first.chrome-calls': { recorded: 47 },
     'rules-host.first.chrome-calls': { recorded: 4 },
     'rules-host.first.db-calls': { recorded: 4 },
     'rules-host.repeat.chrome-calls': { recorded: 4 },
@@ -207,11 +209,11 @@ const MODE_BUDGETS = {
     'third-party-frame.repeat.db-calls': { recorded: 0 },
     'racing-frame.reply.css-bytes': { recorded: 0 },
     'racing-frame-with-scriptlets.reply.css-bytes': { recorded: 69 },
-    'start.later.chrome-calls': { recorded: 25 },
+    'start.later.chrome-calls': { recorded: 19 },
     'start.later.source-fetches': { recorded: 0 },
   },
   'flag-on-tables': {
-    'start.first.chrome-calls': { recorded: 57 },
+    'start.first.chrome-calls': { recorded: 53 },
     'rules-host.first.chrome-calls': { recorded: 4 },
     'rules-host.first.db-calls': { recorded: 4 },
     'rules-host.repeat.chrome-calls': { recorded: 4 },
@@ -229,7 +231,7 @@ const MODE_BUDGETS = {
     'third-party-frame.repeat.db-calls': { recorded: 0 },
     'racing-frame.reply.css-bytes': { recorded: 0 },
     'racing-frame-with-scriptlets.reply.css-bytes': { recorded: 69 },
-    'start.later.chrome-calls': { recorded: 26 },
+    'start.later.chrome-calls': { recorded: 20 },
     'start.later.source-fetches': { recorded: 0 },
   },
 };
@@ -237,6 +239,57 @@ const MODE_BUDGETS = {
 for (const [mode, options] of Object.entries(MODES)) {
   test(`budget, ${mode}: Chrome calls per start and per frame, storage and IndexedDB reads per frame`, async (t) => {
     check(t, await measureMode(options), MODE_BUDGETS[mode]);
+  });
+}
+
+// ---------------------------------------------------------------------------
+// A start on a profile where nothing changed, by API
+// ---------------------------------------------------------------------------
+
+// What every wake pays: Chrome stops an idle worker after some thirty seconds,
+// so this is the first navigation after any pause, and every alarm or tab
+// event that wakes it. Reads and writes are counted apart, and storage by
+// area: `storage.session` is memory, `storage.local` is disk.
+const START_APIS = [
+  'storage.local.get', 'storage.session.get', 'dnr.getDynamicRules', 'dnr.getEnabledRulesets',
+  'scripting.getRegisteredContentScripts', 'tabs.query',
+];
+const START_MODES = {
+  'flag-unset': null,
+};
+const START_BUDGETS = {
+  'flag-unset': {
+    'start.later.storage.local.get': { recorded: 9 },
+    'start.later.storage.session.get': { recorded: 2 },
+    'start.later.dnr.getDynamicRules': { recorded: 1 },
+    'start.later.dnr.getEnabledRulesets': { recorded: 1 },
+    'start.later.scripting.getRegisteredContentScripts': { recorded: 1 },
+    'start.later.tabs.query': { recorded: 1 },
+    'start.later.privacy-calls': { recorded: 3 },
+    'start.later.writes-and-the-rest': { recorded: 0 },
+    'start.later.chrome-calls': { recorded: 18 },
+  },
+};
+
+for (const [mode, flags] of Object.entries(START_MODES)) {
+  test(`budget, ${mode}: Chrome calls of a start on an unchanged profile, by API`, async (t) => {
+    const sources = samplePackagedSources();
+    const first = await bootWorker(ROOT, { flags, sources });
+    await settle(20);
+    first.hooks.cancelPendingStatsPersistForTest();
+    first.teardown();
+    const later = await wake(ROOT, first, { flags, sources });
+    const by = later.callsByArea;
+    const measured = {};
+    for (const api of START_APIS) measured[`start.later.${api}`] = { value: by[api] || 0 };
+    const privacy = Object.entries(by).filter(([api]) => api.startsWith('privacy.'));
+    measured['start.later.privacy-calls'] = { value: privacy.reduce((sum, [, n]) => sum + n, 0), detail: Object.fromEntries(privacy) };
+    const rest = Object.entries(by).filter(([api]) => !START_APIS.includes(api) && !api.startsWith('privacy.'));
+    measured['start.later.writes-and-the-rest'] = { value: rest.reduce((sum, [, n]) => sum + n, 0), detail: Object.fromEntries(rest) };
+    measured['start.later.chrome-calls'] = { value: Object.values(by).reduce((a, b) => a + b, 0), detail: by };
+    check(t, measured, START_BUDGETS[mode]);
+    later.hooks.cancelPendingStatsPersistForTest();
+    later.teardown();
   });
 }
 
@@ -574,7 +627,7 @@ const NEEDS_DIST = HAVE_DIST ? false : 'dist/ has not been built (npm run build:
 // the worker-flags series (`quietStats` and the four after it), so that the
 // margin stays room for what comes next and is not spent on what is known.
 const BUNDLE_BUDGETS = {
-  'service-worker.js': { recorded: 214907, margin: 8192 },
+  'service-worker.js': { recorded: 215216, margin: 8192 },
   'content.js': { recorded: 55216, margin: 4096 },
   'popup.js': { recorded: 5896, margin: 1024 },
   'options.js': { recorded: 23835, margin: 2048 },

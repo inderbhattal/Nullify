@@ -2,10 +2,8 @@
 // start on an already-indexed profile, and the heavy operations (index
 // rebuild, user-filter apply, scriptlet-table build).
 // usage: node worker-more.mjs [--root repo] [--json] [--quick]
-import { readFileSync } from 'node:fs';
-import path from 'node:path';
 import { repoRoot, metricStore, hasFlag, summarize, allocatedBytes, timeIt, utf8, fromRoot, emitJson } from './lib.mjs';
-import { bootWorker, countDb, frameSender, matchedRequests, tally, total, settle, wake } from './worker-env.mjs';
+import { bootWorker, countDb, frameSender, matchedRequests, tally, total, settle, wake, workerTableInput } from './worker-env.mjs';
 
 /** Every matched DNR rule, on an unpacked install, runs this listener once. */
 async function measureRequests(w, store, { quick }) {
@@ -133,15 +131,21 @@ async function measureHeavy(root, w, store, { quick }) {
 
 async function measureTables(root, store) {
   const { compileScriptletTables } = await import(fromRoot(root, 'src/background/scriptlet-tables.js'));
-  const listRules = JSON.parse(readFileSync(path.join(root, 'rules', 'scriptlet-rules.json'), 'utf8'));
+  // The compile the worker makes: a first start on the shipped sources, and
+  // then what is in its own stores.
+  const w = await bootWorker(root);
+  await settle(20);
+  const input = await workerTableInput(w);
+  w.hooks.cancelPendingStatsPersistForTest();
+  w.teardown();
   let out;
-  store.timed('tables.compile.time', await timeIt(() => { out = compileScriptletTables({ listRules }); }, { rounds: 9, warmup: 2 }), 'compileScriptletTables() on the shipped scriptlet rules');
+  store.timed('tables.compile.time', await timeIt(() => { out = compileScriptletTables(input); }, { rounds: 9, warmup: 2 }), 'compileScriptletTables() on what a worker started on the shipped sources holds in its stores');
   const code = out.shards.map((s) => s.code.length);
-  store.exact('tables.count', out.shards.length, 'tables', 'list tables compiled from the shipped index');
+  store.exact('tables.count', out.shards.length, 'tables', 'list tables compiled from the worker\'s own index of the shipped sources');
   store.exact('tables.code.bytes', code.reduce((a, b) => a + b, 0), 'bytes', 'code registered through chrome.userScripts, all tables');
   store.exact('tables.code.largest.bytes', Math.max(...code), 'bytes', 'largest single table');
   store.exact('tables.match-patterns', out.shards.reduce((s, t) => s + t.matches.length, 0), 'patterns', 'match patterns registered, all tables');
-  const { bytes } = await allocatedBytes(() => compileScriptletTables({ listRules }), { interval: 8192 });
+  const { bytes } = await allocatedBytes(() => compileScriptletTables(input), { interval: 8192 });
   store.alloc('tables.compile.alloc', bytes, 'JS heap allocated by one compile');
 }
 

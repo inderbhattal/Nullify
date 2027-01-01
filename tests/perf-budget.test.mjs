@@ -28,7 +28,8 @@
  *   - always: a small index served by the loader. Call counts do not depend on
  *     how many rules there are.
  *   - needs rules/: the shipped index, for the numbers that do (how often the
- *     scriptlet pre-check lets a host through, what a reply weighs).
+ *     scriptlet pre-check lets a host through, what a reply weighs, what the
+ *     scriptlet-table compile allocates).
  *   - needs dist/: the size of each bundle.
  * The last two skip, and say so, where the builds have not run; the release
  * workflow runs this file after both.
@@ -41,9 +42,12 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { allocatedBytes } from '../scripts/perf/lib.mjs';
 import {
   answerLikeAFreshPage, bootWorker, countDb, matchedRequests, navigate, request, settle, shippedSourcesVersion, tally, wake,
+  workerTableInput,
 } from '../scripts/perf/worker-env.mjs';
+import { compileScriptletTables } from '../src/background/scriptlet-tables.js';
 import { entityKeys } from '../src/shared/hostname.js';
 import { PROC_OP_REGEX, isProceduralSelector } from '../src/shared/proc-ops.js';
 import { lookupDomains } from '../src/shared/psl.js';
@@ -977,6 +981,54 @@ const SHIPPED_BUDGETS = {
 };
 
 // ---------------------------------------------------------------------------
+// The scriptlet-table compile
+// ---------------------------------------------------------------------------
+
+// With `docStartScriptlets` on the worker compiles every scriptlet rule into
+// tables whenever the lists change, on its one thread. What that allocates is
+// not a timing: V8's sampling heap profiler counts it, the same way
+// `npm run perf:baseline` does (`tables.compile.alloc`). It is a sample all
+// the same (a megabyte or so apart from one run to the next), and it moves
+// with the Node version, so the value is rounded and the margin is wide; what
+// it is there to catch is a string or an array built once for every host
+// again, which is how the compile came to allocate 42 bytes for each byte it
+// wrote.
+//
+// Per byte of table, so that a list refresh, which grows both, does not move it.
+const TABLE_BUDGETS = {
+  'tables.compile.alloc-per-table-byte': { recorded: 22, margin: 8 },
+};
+
+test('budget, shipped index: what compiling the scriptlet tables allocates for each byte of table', { skip: NEEDS_RULES }, async (t) => {
+  // What the worker compiles: its own index of the shipped sources.
+  const w = await bootWorker(ROOT);
+  await settle(20);
+  const input = await workerTableInput(w);
+  w.hooks.cancelPendingStatsPersistForTest();
+  w.teardown();
+  // Twice before anything is counted: the public suffix set is built on first
+  // use, and code that has not been optimised yet allocates more.
+  let compiled;
+  for (let i = 0; i < 2; i++) compiled = compileScriptletTables(input);
+  const tableBytes = compiled.shards.reduce((sum, shard) => sum + shard.code.length, 0);
+  assert.ok(tableBytes > 1_000_000, `the shipped index compiles to ${tableBytes} bytes of tables`);
+
+  const samples = [];
+  for (let i = 0; i < 3; i++) {
+    samples.push((await allocatedBytes(() => compileScriptletTables(input), { interval: 8192 })).bytes);
+  }
+  samples.sort((a, b) => a - b);
+  const allocated = samples[1];
+
+  check(t, {
+    'tables.compile.alloc-per-table-byte': {
+      value: Math.round(allocated / tableBytes),
+      detail: `${(allocated / 1e6).toFixed(1)} MB allocated (median of 3, sampled) for ${tableBytes} bytes of tables`,
+    },
+  }, TABLE_BUDGETS);
+});
+
+// ---------------------------------------------------------------------------
 // Bundles
 // ---------------------------------------------------------------------------
 
@@ -995,8 +1047,11 @@ const NEEDS_DIST = HAVE_DIST ? false : 'dist/ has not been built (npm run build:
 // service-worker.js and options.js are recorded as built by each commit of
 // the worker-flags series (`quietStats` and the four after it), so that the
 // margin stays room for what comes next and is not spent on what is known.
+// The same for the scriptlet-table series after them: service-worker.js was
+// 226,536 bytes before the compile indexed a rule's exclusions and bounded
+// what multiplies in them.
 const BUNDLE_BUDGETS = {
-  'service-worker.js': { recorded: 226539, margin: 8192 },
+  'service-worker.js': { recorded: 227999, margin: 8192 },
   'content.js': { recorded: 55381, margin: 4096 },
   'popup.js': { recorded: 5896, margin: 1024 },
   'options.js': { recorded: 23835, margin: 2048 },

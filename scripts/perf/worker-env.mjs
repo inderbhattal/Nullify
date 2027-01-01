@@ -71,6 +71,19 @@ export async function bootWorker(root, {
 }
 
 /** Let timers and the microtasks behind them run `n` times. */
+/**
+ * What a worker compiles its scriptlet tables from, read from its own stores
+ * as `loadScriptletTables` reads them, with its own trust gate. Not the built
+ * rules/scriptlet-rules.json: the index a worker makes of the shipped sources
+ * differs from that file by a handful of rules, and the figures quoted for
+ * the tables are the worker's.
+ *
+ * @param {{hooks: object}} w a worker from `bootWorker`, its index built
+ */
+export async function workerTableInput(w) {
+  return { listRules: await w.hooks.db.getAllScriptletRules(), mayRun: w.hooks.mayRunScriptlet };
+}
+
 export async function settle(n = 8) {
   for (let i = 0; i < n; i++) await new Promise((resolve) => setImmediate(resolve));
 }

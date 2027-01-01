@@ -47,7 +47,13 @@ export async function measureBundles(root, store, { rounds = 25 } = {}) {
   }
 }
 
-/** The largest list table of the shipped index, as a registration's data source. */
+/**
+ * A large list table, as a registration's data source: the largest one the
+ * built rules/scriptlet-rules.json compiles to. That file is not what a worker
+ * holds (scripts/perf/worker-env.mjs, `workerTableInput`, is where the tables'
+ * own figures come from); here it only has to be a table of the right size
+ * for a page to read.
+ */
 async function firstTable(root) {
   const rulesFile = path.join(root, 'rules', 'scriptlet-rules.json');
   if (!existsSync(rulesFile)) return { code: '', host: 'example.com' };

@@ -30,8 +30,19 @@
  *
  * Left on the late path, which still delivers them (the dispatcher dedupes):
  * entity scopes (`name.*##+js(…)`), domain-less list rules, hosts that are not
- * plain lower-case hostnames or that no URL could have (`isMatchPatternHost`),
- * and user rules with an entity exclusion.
+ * plain lower-case hostnames, that no URL could have (`isMatchPatternHost`) or
+ * that are longer than a name can be (`MAX_HOST_LENGTH`), user rules with an
+ * entity exclusion, and what a compile would have to resolve past
+ * `MAX_ENTITY_WORK`.
+ *
+ * Cost. A compile runs on the worker's only thread, over whatever the lists
+ * and My Filters hold, so what it does is kept in proportion to what it is
+ * given: a host is described once, a rule's scopes are read once, and its
+ * exclusions are read for each of its hosts only while they are few
+ * (`EXCLUSION_SCAN_LIMIT`), and indexed otherwise. The one thing that
+ * multiplies by nature is counted and bounded (`MAX_ENTITY_WORK`).
+ * `stats.steps` is the count of what the loops here did, and
+ * tests/sw-harness/scriptlet-tables.test.mjs pins that it grows in proportion.
  *
  * Shards. List hosts are spread over `shardCount` tables by a hash of their
  * registrable domain, so a frame is matched by one list table, never two, and
@@ -41,7 +52,7 @@
  * of their own, because they change on a different clock.
  */
 
-import { ancestorDomains, isPublicSuffix } from '../shared/psl.js';
+import { isPublicSuffix } from '../shared/psl.js';
 import { KNOWN_SCRIPTLET_NAMES } from '../shared/scriptlet-names.js';
 import { encodeScriptletSpec, tableDataSource } from '../shared/scriptlet-channel.js';
 
@@ -56,6 +67,40 @@ export const TABLE_ID_PREFIX = 'nullify-scriptlet-table-';
  * release notes of this change.
  */
 export const DEFAULT_SHARD_COUNT = 64;
+
+/**
+ * How much one compile resolves of what multiplies, for the lists' tables
+ * together and for the user's table on a count of its own.
+ *
+ * Everything else a compile does is in proportion to the rules it is given: a
+ * host is described once, a rule's scopes and exclusions are read a fixed
+ * number of times. An entity exclusion is the exception. `~name.*` stands for
+ * a different host under every key of its rule, so a rule with many keys and
+ * many such exclusions asks for their product, in work and in table bytes,
+ * and the compile runs on the worker's only thread. Each entity exclusion
+ * resolved to a host below a key counts one against this, for the rules whose
+ * exclusions are indexed (more than `EXCLUSION_SCAN_LIMIT` of them; below
+ * that a rule's keys bound it). No rule in the shipped lists asks for any.
+ * Past it a pair that would need more is not entered: it keeps the late
+ * path, which delivers it as it always has, and `stats.exclusionCapped`
+ * counts it.
+ */
+export const MAX_ENTITY_WORK = 100_000;
+
+/**
+ * A rule with more exclusions than this has them indexed once; with fewer,
+ * each of its hosts reads the list, which costs as little and builds nothing.
+ */
+export const EXCLUSION_SCAN_LIMIT = 16;
+
+/**
+ * The longest hostname that becomes a key: what DNS allows a name. A longer
+ * one is left to the late path with the other hosts no table can carry. What
+ * that buys is that every walk up a host's labels, here and in the page, is
+ * short: a rule host of a hundred thousand labels, which a filter line can
+ * spell, cost a walk of that many steps for each of them.
+ */
+export const MAX_HOST_LENGTH = 253;
 
 const HOSTNAME = /^[a-z0-9-]+(?:\.[a-z0-9-]+)*$/;
 const IPV4 = /^\d{1,3}(?:\.\d{1,3}){3}$/;
@@ -126,6 +171,33 @@ export function contentHash(text) {
   return hex(fnv1a(text)) + hex(fnv1a(text, 0x9747b28c));
 }
 
+const NONE = Object.freeze([]);
+
+// The interior suffixes below each host that has any, by host:
+// `amazonaws.com` -> ['s3.amazonaws.com']. Built on first use, and filed under
+// every parent of each suffix, so that a host is answered with one lookup. A
+// compile asks for each of some 27,000 hosts; matching every suffix against
+// every host built twenty strings a host to find nothing, which was a fifth
+// of everything the compile allocated.
+let barrierIndex = null;
+
+function barriersBelow(host) {
+  if (barrierIndex === null) {
+    barrierIndex = new Map();
+    for (const suffix of INTERIOR_PUBLIC_SUFFIXES) {
+      for (let dot = suffix.indexOf('.'); dot !== -1; dot = suffix.indexOf('.', dot + 1)) {
+        const parent = suffix.slice(dot + 1);
+        const below = barrierIndex.get(parent);
+        if (below === undefined) barrierIndex.set(parent, [suffix]);
+        else below.push(suffix);
+      }
+    }
+    // Handed out as they are, to every caller.
+    for (const below of barrierIndex.values()) Object.freeze(below);
+  }
+  return barrierIndex.get(host) || NONE;
+}
+
 /**
  * What the compiler needs to know about a host, from the public suffix list.
  *
@@ -145,27 +217,53 @@ export function contentHash(text) {
  * the key, and `~private.*` on a rule for `localhost` keeps it off
  * `private.localhost`. Answering "none" there dropped the exclusion, and the
  * table ran the scriptlet on a host the rule protects.
+ *
+ * The walk is `ancestorDomains`'s, made here label by label: up from the host
+ * while its parent is an ordinary name. Where it stops is the registrable
+ * domain, and the parent it stopped at is the suffix. tests/sw-harness/
+ * scriptlet-tables.test.mjs compares every answer with the one the two
+ * exported walkers of psl.js give, for every host the shipped rules name.
+ *
+ * @param {string} host a hostname as a key has it: lower case, no dot at either end
+ * @returns {{exact: boolean, barriers: readonly string[], registrable: string, suffix: string|null}}
  */
-function describeHost(host) {
-  if (IPV4.test(host)) return { exact: false, barriers: [], registrable: host, suffix: null };
-  if (isPublicSuffix(host)) return { exact: true, barriers: [], registrable: host, suffix: null };
-  const barriers = INTERIOR_PUBLIC_SUFFIXES.filter((suffix) => suffix.endsWith(`.${host}`));
-  const chain = [...ancestorDomains(host)];
-  if (chain.length !== 0 && !chain[chain.length - 1].includes('.')) chain.pop();
-  if (chain.length === 0) return { exact: false, barriers, registrable: host, suffix: host };
-  const registrable = chain[chain.length - 1];
-  return { exact: false, barriers, registrable, suffix: registrable.slice(registrable.indexOf('.') + 1) };
+export function describeHost(host) {
+  if (IPV4.test(host)) return { exact: false, barriers: NONE, registrable: host, suffix: null };
+  if (isPublicSuffix(host)) return { exact: true, barriers: NONE, registrable: host, suffix: null };
+  let registrable = host;
+  let suffix = host; // what a single label is left with
+  for (;;) {
+    const dot = registrable.indexOf('.');
+    if (dot === -1) break;
+    suffix = registrable.slice(dot + 1);
+    // A parent of one label ends the walk whether the list names it or not.
+    if (!suffix.includes('.') || isPublicSuffix(suffix)) break;
+    registrable = suffix;
+  }
+  return { exact: false, barriers: barriersBelow(host), registrable, suffix };
 }
 
+/** Does `host` end in `.parent`? Asked without building that string. */
+function liesBelow(host, parent) {
+  const dot = host.length - parent.length - 1;
+  return dot >= 0 && host.charCodeAt(dot) === 46 && host.endsWith(parent);
+}
+
+/** What an indexed rule answers for a pair it cannot resolve within `MAX_ENTITY_WORK`. */
+const OVER_BOUND = Object.freeze([]);
+
 /**
- * The exclusions that can matter for a rule keyed on `host`.
+ * The exclusions that can matter for a rule keyed on `host`, read off the
+ * rule's list: what a rule with few exclusions does for each of its hosts.
  *
- * @returns {string[]|null} null when one of them covers `host` itself, so the
- *   rule never applies through this key; otherwise the excluded hosts that lie
- *   strictly below it, sorted.
+ * @returns {readonly string[]|null} null when one of them covers `host`
+ *   itself, so the rule never applies through this key; otherwise the excluded
+ *   hosts that lie strictly below it, sorted.
  */
-function exclusionsBelow(host, suffix, excludedDomains, { exactOnly = false } = {}) {
-  const below = new Set();
+function scanExclusions(host, suffix, excludedDomains, exactOnly, work) {
+  // Most rules exclude nothing, and most exclusions lie under another host.
+  let below = null;
+  work.steps += excludedDomains.length;
   for (const excluded of excludedDomains) {
     if (typeof excluded !== 'string' || excluded === '') continue;
     let literal = excluded;
@@ -175,10 +273,116 @@ function exclusionsBelow(host, suffix, excludedDomains, { exactOnly = false } = 
       if (suffix === null) continue;
       literal = `${excluded.slice(0, -1)}${suffix}`;
     }
-    if (host === literal || host.endsWith(`.${literal}`)) return null;
-    if (!exactOnly && literal.endsWith(`.${host}`)) below.add(literal);
+    if (host === literal || liesBelow(host, literal)) return null;
+    if (!exactOnly && liesBelow(literal, host)) (below ??= new Set()).add(literal);
   }
-  return [...below].sort();
+  return below === null ? NONE : [...below].sort();
+}
+
+/**
+ * `items` filed under everything each lies below: `a.b.example.com` under
+ * `b.example.com`, `example.com` and `com`. Only what can be a key is worth
+ * filing under, so the walk starts where what is left is short enough to be
+ * one, and an exclusion of any length costs a bounded number of steps.
+ */
+function fileBelow(items, work) {
+  const index = new Map();
+  for (const item of items) {
+    const from = Math.max(0, item.length - MAX_HOST_LENGTH - 1);
+    for (let dot = item.indexOf('.', from); dot !== -1; dot = item.indexOf('.', dot + 1)) {
+      work.steps += 1;
+      const parent = item.slice(dot + 1);
+      const filed = index.get(parent);
+      if (filed === undefined) index.set(parent, [item]);
+      else filed.push(item);
+    }
+  }
+  return index;
+}
+
+/**
+ * The same answers as `scanExclusions`, for a rule with a long list: the list
+ * is read once, and each host then costs a walk up its own labels and the
+ * exclusions it is actually answered with. Read off the list, a rule with a
+ * thousand hosts and a thousand exclusions is a million comparisons, and a
+ * line in My Filters can say ten times that.
+ *
+ *   - Covered: an exclusion is the host or one of its parents. Each parent is
+ *     looked up among the literal exclusions, and, cut before the suffix,
+ *     among the entity names.
+ *   - Below: the literal exclusions are filed under their own parents
+ *     (`fileBelow`), so the ones below a host are one lookup. An entity
+ *     exclusion `name.*` lies below a host when `name` lies below the host
+ *     cut before its suffix, so the names are filed the same way. Under a
+ *     host that is its own suffix (a single label the list does not name)
+ *     every one of them does.
+ *
+ * @returns {(host: string, suffix: string|null, exactOnly: boolean) => readonly string[]|null}
+ *   as `scanExclusions`, or `OVER_BOUND`
+ */
+function indexExclusions(excludedDomains, work) {
+  const literals = new Set();
+  const entities = new Set();
+  work.steps += excludedDomains.length;
+  for (const excluded of excludedDomains) {
+    if (typeof excluded !== 'string' || excluded === '') continue;
+    if (excluded.endsWith('.*')) entities.add(excluded.slice(0, -2));
+    else literals.add(excluded);
+  }
+  let literalsBelow = null;
+  let entitiesBelow = null;
+  return (host, suffix, exactOnly) => {
+    // Where the host's name ends and `.suffix` begins, when an entity can be asked about at all.
+    const nameEnd = suffix === null || entities.size === 0 ? -1 : host.length - suffix.length - 1;
+    for (let start = 0; ;) {
+      work.steps += 1;
+      if (literals.has(start === 0 ? host : host.slice(start))) return null;
+      if (start < nameEnd && entities.has(host.slice(start, nameEnd))) return null;
+      const dot = host.indexOf('.', start);
+      if (dot === -1) break;
+      start = dot + 1;
+    }
+    if (exactOnly) return NONE;
+
+    let below = null;
+    if (literals.size !== 0) {
+      literalsBelow ??= fileBelow(literals, work);
+      below = literalsBelow.get(host) ?? null;
+    }
+    if (suffix !== null && entities.size !== 0) {
+      let names;
+      if (host === suffix) names = entities;
+      else names = (entitiesBelow ??= fileBelow(entities, work)).get(host.slice(0, nameEnd));
+      const count = names === undefined ? 0 : (names.size ?? names.length);
+      if (count !== 0) {
+        // The one thing here that multiplies: see MAX_ENTITY_WORK.
+        if (count > work.room) {
+          work.room = 0;
+          return OVER_BOUND;
+        }
+        work.room -= count;
+        const all = new Set(below ?? NONE);
+        for (const name of names) all.add(`${name}.${suffix}`);
+        below = [...all];
+      }
+    }
+    if (below === null) return NONE;
+    work.steps += below.length;
+    return [...below].sort();
+  };
+}
+
+const noExclusions = () => NONE;
+
+/**
+ * The exclusions of one rule, as a question to ask for each host the rule is
+ * entered under: `(host, suffix, exactOnly)`, answered as `scanExclusions`
+ * answers, or with `OVER_BOUND`.
+ */
+function exclusionsOf(excludedDomains, work) {
+  if (excludedDomains.length === 0) return noExclusions;
+  if (excludedDomains.length > EXCLUSION_SCAN_LIMIT) return indexExclusions(excludedDomains, work);
+  return (host, suffix, exactOnly) => scanExclusions(host, suffix, excludedDomains, exactOnly, work);
 }
 
 /** One table being filled: host key -> entries, and each spec once. */
@@ -258,14 +462,25 @@ export function compileScriptletTables({
 } = {}) {
   const stats = {
     unknown: 0, untrusted: 0, genericList: 0, entityScopes: 0, unexpressible: 0,
-    excludedPairs: 0, userEntityExclusion: 0, pairs: 0,
+    excludedPairs: 0, exclusionCapped: 0, userEntityExclusion: 0, pairs: 0, steps: 0,
   };
-  const described = new Map();
+  // What each kind of table has left of MAX_ENTITY_WORK, and the steps taken
+  // for it. Apart, so that the user's table is the same whether or not the
+  // lists are compiled with it.
+  const listWork = { room: MAX_ENTITY_WORK, steps: 0 };
+  const userWork = { room: MAX_ENTITY_WORK, steps: 0 };
+  // What is known of each host met so far: null when it cannot be a key, else
+  // its description. A key becomes a match pattern, so it has to be a host
+  // Chrome can parse. One map answers both questions: a host is asked about
+  // once for every rule that names it, and described once.
+  const known = new Map();
   const describe = (host) => {
-    let info = described.get(host);
+    let info = known.get(host);
     if (info === undefined) {
-      info = describeHost(host);
-      described.set(host, info);
+      info = host.length <= MAX_HOST_LENGTH && HOSTNAME.test(host) && isMatchPatternHost(host)
+        ? describeHost(host)
+        : null;
+      known.set(host, info);
     }
     return info;
   };
@@ -283,16 +498,6 @@ export function compileScriptletTables({
   };
   const literalDomains = (rule) => (Array.isArray(rule.domains) ? rule.domains : [])
     .filter((domain) => typeof domain === 'string' && domain !== '');
-  // A key becomes a match pattern, so it has to be a host Chrome can parse.
-  const keyable = new Map();
-  const canBeKey = (host) => {
-    let answer = keyable.get(host);
-    if (answer === undefined) {
-      answer = HOSTNAME.test(host) && isMatchPatternHost(host);
-      keyable.set(host, answer);
-    }
-    return answer;
-  };
 
   // ---- list rules -----------------------------------------------------------
   const listTables = Array.from({ length: Math.max(1, shardCount) }, newTable);
@@ -304,20 +509,25 @@ export function compileScriptletTables({
       continue;
     }
     const fragment = encodeScriptletSpec(rule);
-    const excluded = Array.isArray(rule.excludedDomains) ? rule.excludedDomains : [];
+    const exclusions = exclusionsOf(Array.isArray(rule.excludedDomains) ? rule.excludedDomains : [], listWork);
+    listWork.steps += domains.length;
     for (const host of domains) {
       if (host.endsWith('.*')) {
         stats.entityScopes += 1;
         continue;
       }
-      if (!canBeKey(host)) {
+      const info = describe(host);
+      if (info === null) {
         stats.unexpressible += 1;
         continue;
       }
-      const info = describe(host);
-      const below = exclusionsBelow(host, info.suffix, excluded, { exactOnly: info.exact });
+      const below = exclusions(host, info.suffix, info.exact);
       if (below === null) {
         stats.excludedPairs += 1;
+        continue;
+      }
+      if (below === OVER_BOUND) {
+        stats.exclusionCapped += 1;
         continue;
       }
       const barred = info.barriers.length === 0 ? below : [...new Set([...below, ...info.barriers])].sort();
@@ -341,6 +551,7 @@ export function compileScriptletTables({
     }
     const fragment = encodeScriptletSpec(rule);
     const domains = literalDomains(rule);
+    userWork.steps += domains.length + excluded.length;
     if (domains.length === 0) {
       // Every exclusion, as written: the page compares strings, exactly as the
       // worker's `scopeCoversHostname` does, so a host with an underscore or
@@ -350,16 +561,19 @@ export function compileScriptletTables({
       stats.pairs += 1;
       continue;
     }
+    // No entity exclusion reaches this point, so none is resolved, and the
+    // bound is never met here.
+    const exclusions = exclusionsOf(excluded, userWork);
     for (const host of domains) {
       if (host.endsWith('.*')) {
         stats.entityScopes += 1;
         continue;
       }
-      if (!canBeKey(host)) {
+      if (describe(host) === null) {
         stats.unexpressible += 1;
         continue;
       }
-      const below = exclusionsBelow(host, null, excluded);
+      const below = exclusions(host, null, false);
       if (below === null) {
         stats.excludedPairs += 1;
         continue;
@@ -377,5 +591,6 @@ export function compileScriptletTables({
   });
   const user = finishTable(userTable, 'user');
   if (user) shards.push({ kind: 'user', ...user });
+  stats.steps = listWork.steps + userWork.steps;
   return { shards, stats };
 }

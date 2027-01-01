@@ -126,6 +126,7 @@ const { noSetInterval } = await import('../src/scriptlets/no-set-interval-if.js'
 const { noeval } = await import('../src/scriptlets/noeval.js');
 const { noEvalIf } = await import('../src/scriptlets/noeval-if.js');
 const { trustedReplaceArgument } = await import('../src/scriptlets/trusted-replace-argument.js');
+const { noWebrtc } = await import('../src/scriptlets/nowebrtc.js');
 
 // Both navigator scriptlets carry a module-level "already applied" guard, so
 // they are applied once here rather than inside a test — otherwise every later
@@ -560,6 +561,61 @@ test('trusted-replace-argument: a method named through an instance leaves the in
   } finally {
     if (savedDocument === undefined) delete globalThis.document;
     else Object.defineProperty(globalThis, 'document', savedDocument);
+  }
+});
+
+/**
+ * The same comparison for a constructor. A platform constructor has an own
+ * `prototype` and is constructible, which `assertIndistinguishable` rightly
+ * refuses for a method; everything else a page can read is held to the same
+ * standard, and the prototype must still name the function the page knows.
+ */
+function assertConstructorIndistinguishable(wrapper, native, label) {
+  assert.notEqual(wrapper, native, `${label}: the hook must actually be installed`);
+  assert.deepEqual(ownKeys(wrapper), ownKeys(native), `${label}: own property names must match the native's`);
+  assert.equal(Object.getOwnPropertySymbols(wrapper).length, Object.getOwnPropertySymbols(native).length,
+    `${label}: no own symbol may be added`);
+  assert.equal(wrapper.name, native.name, `${label}: name must be the native's`);
+  assert.equal(wrapper.length, native.length, `${label}: length must be the native's`);
+  assert.equal(String(wrapper), String(native), `${label}: source must read as the native's`);
+  assert.equal(wrapper.prototype, native.prototype, `${label}: the prototype object must be the native's`);
+  assert.equal(Object.getPrototypeOf(wrapper), Object.getPrototypeOf(native), `${label}: same [[Prototype]]`);
+  assert.equal(wrapper.prototype.constructor, wrapper,
+    `${label}: prototype.constructor must be the function the page reaches by name`);
+}
+
+test('nowebrtc: the constructor and the four methods it quiets stay shaped like the natives', () => {
+  // Method syntax throughout, like a platform interface: `length` and `name`
+  // are a method's only own properties.
+  class RTCPeerConnection {
+    close() {}
+    createDataChannel(_label) {}
+    createOffer() {}
+    setRemoteDescription(_description) {}
+    static generateCertificate(_algorithm) {}
+  }
+  const methods = ['close', 'createDataChannel', 'createOffer', 'setRemoteDescription'];
+  const nativeMethods = methods.map((m) => Object.getOwnPropertyDescriptor(RTCPeerConnection.prototype, m));
+  globalThis.RTCPeerConnection = RTCPeerConnection;
+  globalThis.webkitRTCPeerConnection = RTCPeerConnection;
+  try {
+    noWebrtc();
+
+    assertConstructorIndistinguishable(window.RTCPeerConnection, RTCPeerConnection, 'RTCPeerConnection');
+    assert.equal(window.webkitRTCPeerConnection, window.RTCPeerConnection,
+      'two names for one function must stay two names for one function');
+    methods.forEach((m, i) => {
+      const label = `RTCPeerConnection.prototype.${m}`;
+      assertIndistinguishable(RTCPeerConnection.prototype[m], nativeMethods[i].value, label);
+      assertSlotUnchanged(RTCPeerConnection.prototype, m, nativeMethods[i], label);
+    });
+
+    const pc = new window.RTCPeerConnection();
+    assert.deepEqual(Reflect.ownKeys(pc), [], 'the inert object has nothing of its own to list');
+    assert.equal(Object.getPrototypeOf(pc), RTCPeerConnection.prototype);
+  } finally {
+    delete globalThis.RTCPeerConnection;
+    delete globalThis.webkitRTCPeerConnection;
   }
 });
 

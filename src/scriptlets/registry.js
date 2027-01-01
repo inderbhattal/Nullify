@@ -26,6 +26,7 @@ import { addClass } from './add-class.js';
 import { removeClass } from './remove-class.js';
 import { noeval } from './noeval.js';
 import { noEvalIf } from './noeval-if.js';
+import { noWebrtc } from './nowebrtc.js';
 import { noSetTimeout } from './no-set-timeout-if.js';
 import { noSetInterval } from './no-set-interval-if.js';
 import { preventAddEventListener } from './prevent-add-event-listener.js';
@@ -159,6 +160,7 @@ const REGISTRY = new Map([
   ['pwo', preventWindowOpen],
   ['window.open-defuser', preventWindowOpen],
   ['disable-newtab-links', disableNewtabLinks],
+  ['nowebrtc', noWebrtc],
 
   // Trusted (privileged) variants
   ['trusted-set-constant', trustedSetConstant],

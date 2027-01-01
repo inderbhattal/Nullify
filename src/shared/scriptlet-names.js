@@ -30,7 +30,7 @@ export const KNOWN_SCRIPTLET_NAMES = new Set([
   'trusted-set-cookie', 'trusted-set-cookie-reload', 'trusted-set-local-storage-item',
   'trusted-set-session-storage-item', 'trusted-replace-node-text', 'trusted-rpnt',
   'no-window-open-if', 'nowoif', 'prevent-window-open', 'pwo', 'window.open-defuser',
-  'disable-newtab-links', 'trusted-set-constant', 'tsc', 'trusted-set',
+  'disable-newtab-links', 'nowebrtc', 'trusted-set-constant', 'tsc', 'trusted-set',
   'trusted-click-element', 'tce', 'edit-inbound-object', 'trusted-edit-inbound-object',
   'trusted-prevent-dom-bypass', 'trusted-replace-argument',
   'spoof-css', 'trusted-replace-fetch-response', 'trfr',

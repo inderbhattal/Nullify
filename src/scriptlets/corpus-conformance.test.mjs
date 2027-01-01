@@ -976,3 +976,31 @@ test('item 13 corpus [trusted-replace-argument, String.prototype.endsWith, 0, , 
     assert.equal('/models/new'.endsWith('/old'), false);
   });
 });
+
+// nowebrtc — 59 rules, every one with no argument (ouo.*, racaty.*, gtaall.com,
+// starmusiq.*, buffstreamz.com, …).
+
+test('item 13 corpus [nowebrtc]: a page cannot open a peer connection, and gets no promise to wait on', async () => {
+  let constructed = 0;
+  class RTCPeerConnection {
+    constructor() { constructed += 1; }
+    close() { return 'closed'; }
+    createDataChannel() { return { real: true }; }
+    createOffer() { return Promise.resolve('offer'); }
+    setRemoteDescription() { return Promise.resolve(); }
+  }
+  globalThis.RTCPeerConnection = RTCPeerConnection;
+  try {
+    const { run } = await freshRun();
+    run('nowebrtc', []);
+
+    // The shape of the leak test these rules are aimed at.
+    const pc = new globalThis.RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.example:3478' }] });
+    pc.onicecandidate = () => { throw new Error('a candidate reached the page'); };
+    assert.equal(pc.createDataChannel(''), undefined);
+    assert.equal(pc.createOffer(), undefined, 'no offer, so no local address is ever gathered');
+    assert.equal(constructed, 0, 'and the platform object was never built');
+  } finally {
+    delete globalThis.RTCPeerConnection;
+  }
+});

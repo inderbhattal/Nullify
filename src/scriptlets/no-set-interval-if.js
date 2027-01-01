@@ -1,5 +1,5 @@
 import {
-  RangeParser, createCallbackMatcher, patternToRegex, proxyApply,
+  argAt, RangeParser, createCallbackMatcher, patternToRegex, proxyApply,
 } from './shared-utils.js';
 
 // What a suppressed interval is asked to run instead of the page's callback.
@@ -32,7 +32,8 @@ export function noSetInterval(pattern = '', delay = '') {
   const matchesNeedle = createCallbackMatcher(re, needleNot);
   proxyApply(window, 'setInterval', (context) => {
     const { callArgs } = context;
-    if (range.test(callArgs[1]) && matchesNeedle(callArgs[0])) {
+    // A call with no callback has nothing to replace, and is not read.
+    if (callArgs.length > 0 && range.test(argAt(callArgs, 1)) && matchesNeedle(callArgs[0])) {
       callArgs[0] = noop;
     }
     return context.reflect();

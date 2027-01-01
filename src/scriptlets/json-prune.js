@@ -1,6 +1,5 @@
 import {
-  collateFetchArguments, getExtraArgs, matchObjectProperties, memoizePerInstance,
-  parsePropsToMatch, proxyApply, wrapInstanceGetter,
+  argAt, collateFetchArguments, getExtraArgs, matchObjectProperties, memoizePerInstance, parsePropsToMatch, proxyApply, wrapInstanceGetter,
 } from './shared-utils.js';
 
 /**
@@ -91,7 +90,7 @@ export function jsonPruneXhrResponse(paths, requiredPaths, ...args) {
 
   proxyApply(XHR.prototype, 'open', (context) => {
     const { thisArg, callArgs } = context;
-    const haystack = { method: callArgs[0], url: String(callArgs[1] ?? '') };
+    const haystack = { method: argAt(callArgs, 0), url: String(argAt(callArgs, 1) ?? '') };
     if (propNeedles.size === 0 || matchObjectProperties(propNeedles, haystack)) {
       targets.set(thisArg, true);
     } else {

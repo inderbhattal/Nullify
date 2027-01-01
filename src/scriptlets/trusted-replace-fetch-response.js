@@ -1,5 +1,5 @@
 import {
-  memoizePerInstance, proxyApply, toMatcher, toRegex, wrapInstanceGetter,
+  argAt, memoizePerInstance, proxyApply, toMatcher, toRegex, wrapInstanceGetter,
 } from './shared-utils.js';
 
 /**
@@ -85,7 +85,7 @@ export function trustedReplaceFetchResponse(pattern, replacement = '', propsToMa
   };
 
   proxyApply(window, 'fetch', (context) => {
-    if (!matchUrl(requestUrl(context.callArgs[0]))) return context.reflect();
+    if (!matchUrl(requestUrl(argAt(context.callArgs, 0)))) return context.reflect();
     return replace(context);
   });
 }
@@ -108,7 +108,7 @@ export function trustedReplaceXhrResponse(pattern, replacement = '', propsToMatc
   // `instanceof PageXHR`.
   proxyApply(XHR.prototype, 'open', (context) => {
     const { thisArg, callArgs } = context;
-    if (matchUrl(String(callArgs[1] ?? ''))) intercepted.set(thisArg, true);
+    if (matchUrl(String(argAt(callArgs, 1) ?? ''))) intercepted.set(thisArg, true);
     else intercepted.delete(thisArg);
     return context.reflect();
   });

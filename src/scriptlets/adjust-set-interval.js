@@ -1,5 +1,5 @@
 import {
-  createCallbackMatcher, parseTimerBoost, parseTimerDelay, patternToRegex, proxyApply,
+  argAt, createCallbackMatcher, parseTimerBoost, parseTimerDelay, patternToRegex, proxyApply,
 } from './shared-utils.js';
 
 /**
@@ -21,8 +21,9 @@ export function adjustSetInterval(needle, delay, boost) {
   const matchesNeedle = createCallbackMatcher(re);
   proxyApply(window, 'setInterval', (context) => {
     const { callArgs } = context;
-    const ms = callArgs[1];
-    if ((targetDelay === -1 || ms === targetDelay) && matchesNeedle(callArgs[0])) {
+    // A call with no delay has none to adjust, and is not read.
+    const ms = argAt(callArgs, 1);
+    if (callArgs.length > 1 && (targetDelay === -1 || ms === targetDelay) && matchesNeedle(callArgs[0])) {
       callArgs[1] = ms * mult;
     }
     return context.reflect();

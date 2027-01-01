@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { domainListsMatch, ruleMatches, outcome } from './helpers/dnr-reference.mjs';
+import * as reference from './helpers/dnr-reference.mjs';
+
+const { domainListsMatch, ruleMatches, outcome } = reference;
 
 /**
  * The reference matcher (tests/helpers/dnr-reference.mjs) stands in for
@@ -128,4 +130,119 @@ test('the longer entry decides, and the excluded one on a tie', () => {
   assert.equal(domainListsMatch('sub.a.example', undefined, ['a.example']), false);
   assert.equal(domainListsMatch('b.example', undefined, ['a.example']), true);
   assert.equal(domainListsMatch('b.example', ['a.example'], undefined), false);
+});
+
+// ---------------------------------------------------------------------------
+// Rules that are level. Two redirects of one priority that match the same
+// request: the documentation says their order is not standardised. Chrome has
+// one all the same, and it is what a user gets, so the matcher follows it
+// (the sources are named in the helper). It used to take the first rule of
+// the array, which is the opposite of Chromium in the case that matters: a
+// rule with no `urlFilter` against one with.
+// ---------------------------------------------------------------------------
+
+const redirectTo = (id, file, condition, priority = 2) => ({
+  id, priority, condition, action: { type: 'redirect', redirect: { extensionPath: `/${file}` } },
+});
+const answer = (rules, url, extra = {}) => outcome(rules, { url, type: 'script', initiator: 'https://site.example/', ...extra });
+const to = (file) => `redirect ${JSON.stringify({ extensionPath: `/${file}` })}`;
+
+test('level rules in one ruleset: a rule with no urlFilter beats a rule with one', () => {
+  // Chromium asks its "fallback" list last, and the later of two level rules wins.
+  const filed = redirectTo(1, 'shim.js', { urlFilter: '||static.tracker.example/js/tracker.js', resourceTypes: ['script'] });
+  const fallback = redirectTo(2, 'noop.js', { requestDomains: ['tracker.example'], initiatorDomains: ['site.example'], resourceTypes: ['script'] });
+  const url = 'https://static.tracker.example/js/tracker.js';
+  assert.equal(answer([filed, fallback], url), to('noop.js'));
+  assert.equal(answer([fallback, filed], url), to('noop.js'), 'whichever is written first');
+  // A pattern too short to have a five-character piece is on that list too.
+  const short = redirectTo(3, 'short.js', { urlFilter: '/js/', resourceTypes: ['script'] });
+  assert.equal(answer([filed, short], url), to('short.js'));
+  // Where only one of them matches there is nothing to choose.
+  assert.equal(answer([filed, fallback], url, { initiator: 'https://other.example/' }), to('shim.js'));
+});
+
+test('level rules in one ruleset: of two filed rules, the one whose piece comes later in the URL', () => {
+  const pixel = redirectTo(1, 'pixel.js', { urlFilter: '/pixel/' });
+  const track = redirectTo(2, 'track.js', { urlFilter: 'track' });
+  for (const rules of [[pixel, track], [track, pixel]]) {
+    assert.equal(answer(rules, 'https://x.example/pixel/track.js'), to('track.js'));
+    assert.equal(answer(rules, 'https://x.example/track/pixel/a.js'), to('pixel.js'));
+  }
+  // A host comes before a path, so a rule filed under its host loses to one filed under a path.
+  const host = redirectTo(3, 'host.js', { urlFilter: '||cdn.example^' });
+  const path = redirectTo(4, 'path.js', { urlFilter: '/lib/ads.js' });
+  assert.equal(answer([path, host], 'https://cdn.example/lib/ads.js'), to('path.js'));
+  assert.equal(answer([host, path], 'https://cdn.example/lib/ads.js'), to('path.js'));
+});
+
+test('a rule is filed under the first piece of its pattern whose list is empty', () => {
+  // Both patterns start with `/adsx`. The first rule added takes that piece;
+  // the second goes one character on, to `adsx/`, which comes later in a URL.
+  // So which of the two wins depends on the order they are written in.
+  const one = redirectTo(1, 'one.js', { urlFilter: '/adsx/' });
+  const two = redirectTo(2, 'two.js', { urlFilter: '/adsx/two' });
+  const url = 'https://h.example/adsx/two';
+  assert.equal(answer([one, two], url), to('two.js'));
+  assert.equal(answer([two, one], url), to('one.js'));
+  // `*` and `^` cut a pattern: no piece crosses them.
+  const cut = redirectTo(3, 'cut.js', { urlFilter: '/ab*cd^ef/' });
+  assert.equal(answer([one, cut], 'https://h.example/adsx/ab-cd/ef/'), to('cut.js'), 'no piece of five: the fallback list');
+});
+
+test('level rules in different rulesets: the later ruleset of the manifest wins', () => {
+  const early = redirectTo(7, 'early.js', { requestDomains: ['ads.example'] });
+  const late = redirectTo(3, 'late.js', { urlFilter: '||ads.example/lib.js' });
+  const url = 'https://ads.example/lib.js';
+  assert.equal(answer(reference.inManifestOrder([[early], [late]]), url), to('late.js'));
+  assert.equal(answer(reference.inManifestOrder([[late], [early]]), url), to('early.js'));
+  // In one ruleset the fallback rule would have won: the ruleset is asked first.
+  assert.equal(answer([late, early], url), to('early.js'));
+});
+
+test('level rules: a regexFilter rule against any other, the greater rule id', () => {
+  const regex = (id) => redirectTo(id, 'regex.js', { regexFilter: '^https://ads\\.example/lib' });
+  const plain = (id) => redirectTo(id, 'plain.js', { urlFilter: '||ads.example/lib.js' });
+  const url = 'https://ads.example/lib.js';
+  assert.equal(answer([regex(1), plain(2)], url), to('plain.js'));
+  assert.equal(answer([regex(5), plain(2)], url), to('regex.js'));
+  assert.equal(answer([plain(2), regex(5)], url), to('regex.js'));
+});
+
+test('two level rules on one list that act differently: the matcher refuses to choose', () => {
+  // Filed under the same piece, both on the fallback list, or both regex:
+  // Chromium sorts such a list by priority with a sort that is not stable.
+  const url = 'https://ads.example/lib.js';
+  const fallbackA = redirectTo(1, 'a.js', { requestDomains: ['ads.example'] });
+  const fallbackB = redirectTo(2, 'b.js', { requestDomains: ['example'] });
+  assert.throws(() => answer([fallbackA, fallbackB], url), /are level .* order nothing specifies/);
+  const regexA = redirectTo(3, 'a.js', { regexFilter: 'lib\\.js$' });
+  const regexB = redirectTo(4, 'b.js', { regexFilter: '^https://ads' });
+  assert.throws(() => answer([regexA, regexB], url), /order nothing specifies/);
+  // Level rules that do the same thing are no question at all.
+  const twin = redirectTo(9, 'a.js', { requestDomains: ['example'] });
+  assert.equal(answer([fallbackA, twin], url), to('a.js'));
+  const blocks = [1, 2].map((id) => ({ id, priority: 1, condition: { requestDomains: ['ads.example'] }, action: { type: 'block' } }));
+  assert.equal(answer(blocks, url), 'block');
+  // And a level rule that another list decides against is not in it: the
+  // fallback list wins before the filed rules are compared with each other.
+  const filedA = redirectTo(5, 'x.js', { urlFilter: '||ads.example/lib.js' });
+  const filedB = redirectTo(6, 'y.js', { urlFilter: '||ads.example/lib.js|' });
+  assert.equal(answer([filedA, filedB, fallbackA], url), to('a.js'));
+});
+
+test('didn\'t re-break: priority, then the kind of action, still come before any of that', () => {
+  const url = 'https://ads.example/lib.js';
+  const fallback = redirectTo(1, 'noop.js', { requestDomains: ['ads.example'] });
+  const block = { id: 2, priority: 2, condition: { urlFilter: '||ads.example/lib.js' }, action: { type: 'block' } };
+  const allow = { id: 3, priority: 2, condition: { urlFilter: '||ads.example/lib.js' }, action: { type: 'allow' } };
+  // At one priority: allow, then block, then redirect, wherever they are filed and whatever ruleset they are in.
+  assert.equal(answer([fallback, block], url), 'block');
+  assert.equal(answer(reference.inManifestOrder([[block], [fallback]]), url), 'block');
+  assert.equal(answer([fallback, block, allow], url), 'pass');
+  // A higher priority wins against a later ruleset.
+  const strong = redirectTo(4, 'strong.js', { urlFilter: '||ads.example/lib.js' }, 3);
+  assert.equal(answer(reference.inManifestOrder([[strong], [fallback]]), url), to('strong.js'));
+  assert.deepEqual(reference.levelRules([fallback, block, strong], { url, type: 'script' }).map((rule) => rule.id), [4]);
+  const level = reference.levelRules([redirectTo(8, 'a.js', { urlFilter: '||ads.example^' }), fallback], { url, type: 'script' });
+  assert.deepEqual(level.map((rule) => rule.id), [1, 8], 'the deciding rule first');
 });

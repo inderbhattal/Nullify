@@ -22,6 +22,13 @@
  *   - `domainType`, `requestMethods` / `excludedRequestMethods`.
  *   - The rule with the highest priority decides; at equal priority
  *     allow, allowAllRequests, block, upgradeScheme, redirect, in that order.
+ *   - Two rules that are still level (two redirects of one priority, say):
+ *     the documentation says the order is not standardised and "can change
+ *     between runs or browser versions". Chrome does have one, and tests
+ *     that ask what the shipped rules do must get Chrome's answer, so it is
+ *     followed here; see `chromiumChoice`. Where even Chromium's code leaves
+ *     it open and the two rules would do different things, `decidingRule`
+ *     throws instead of choosing.
  *
  * Left out on purpose: `modifyHeaders` (several such rules apply at once),
  * response-header conditions, tab ids, and what `allowAllRequests` does to the
@@ -177,18 +184,198 @@ export function ruleMatches(rule, request) {
   return true;
 }
 
-/** The rule that decides what happens to `request`, or null when none matches. */
+// ---------------------------------------------------------------------------
+// Rules that are level: same priority, same kind of action
+// ---------------------------------------------------------------------------
+//
+// Read from Chromium's sources (main, January 2027); none of it is documented,
+// and the documentation warns that it may change:
+//
+//   - Across rulesets the greater ruleset id wins, then the greater rule id
+//     (`operator>` on `RequestAction`, which compares index priority, ruleset
+//     id, rule id: extensions/browser/api/declarative_net_request/
+//     request_action.cc). Static rulesets are numbered from 1 in the order of
+//     the manifest (dnr_manifest_handler.cc), the dynamic ruleset is 0 and
+//     the session ruleset -1 (extensions/common/api/declarative_net_request/
+//     constants.h). So a later ruleset of the manifest beats an earlier one,
+//     and any static ruleset beats the dynamic rules.
+//   - Inside one ruleset, rules with a `regexFilter` are matched apart from
+//     the rest. Each side names one rule, and of those two the greater rule
+//     id wins (`RulesetMatcher::GetAction`, ruleset_matcher.cc).
+//   - The rest are filed in an index under ONE five-character piece of their
+//     pattern: when a rule is added, the first piece with an empty list, or
+//     else the piece with the shortest list (`GetMostDistinctiveNGram`,
+//     components/url_pattern_index/url_pattern_index.cc; `*` and `^` cut a
+//     pattern into runs, and a piece does not cross a cut). A rule with no
+//     such piece, which includes every rule without a `urlFilter`, goes on a
+//     "fallback" list.
+//   - A request's URL is walked five characters at a time; for each piece the
+//     list filed under it yields its first matching rule, and between that
+//     and the best so far the LATER one wins when they are level
+//     (`get_max_priority_rule` returns `rhs` unless `lhs` is strictly
+//     greater). The fallback list is asked last. So a fallback rule beats
+//     every filed rule it is level with, and of two filed rules the one
+//     whose piece comes later in the URL.
+//   - Two level rules on ONE list (filed under the same piece, both fallback,
+//     or both regex) are in the order `std::sort` by priority left them in,
+//     which is not a stable sort. Nothing says which is first.
+
+const NGRAM = 5;
+const places = new WeakMap(); // rule → { set, layout } once it came through `inManifestOrder`
+const layouts = new WeakMap(); // a ruleset's array of rules → how Chromium files them
+
+/** The five-character pieces of `text`, in order; `cut` says which characters end a run. */
+function* piecesOf(text, cut = null) {
+  let run = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (cut !== null && cut.includes(text[i])) { run = 0; continue; }
+    run += 1;
+    if (run >= NGRAM) yield text.slice(i - NGRAM + 1, i + 1);
+  }
+}
+
+/** Which index a rule is filed in: rules of different indexes never share a list. */
+const indexOf = (rule) => (rule.action.type === 'allowAllRequests' || rule.action.type === 'modifyHeaders' ? rule.action.type : 'request');
+
+/**
+ * Where Chromium files each rule of one ruleset: `rule → piece`, null for the
+ * fallback list. Built the way the index is, one rule after another.
+ */
+function layoutOf(rules) {
+  let layout = layouts.get(rules);
+  if (layout) return layout;
+  layout = new Map();
+  const sizes = new Map();
+  for (const [position, rule] of rules.entries()) {
+    const entry = { position, piece: null };
+    layout.set(rule, entry);
+    if (rule.condition?.regexFilter !== undefined) continue;
+    // The pattern as it is stored: without its anchors, in lower case.
+    const pattern = (rule.condition?.urlFilter ?? '').replace(/^\|\|?/, '').replace(/\|$/, '').toLowerCase();
+    let fewest = Infinity;
+    for (const piece of piecesOf(pattern, '*^')) {
+      const key = `${indexOf(rule)} ${piece}`;
+      const size = sizes.get(key) ?? 0;
+      if (size < fewest) {
+        fewest = size;
+        entry.piece = piece;
+        if (size === 0) break;
+      }
+    }
+    if (entry.piece !== null) {
+      const key = `${indexOf(rule)} ${entry.piece}`;
+      sizes.set(key, (sizes.get(key) ?? 0) + 1);
+    }
+  }
+  layouts.set(rules, layout);
+  return layout;
+}
+
+/**
+ * The rules of several rulesets as one list, each remembering its ruleset.
+ * Pass them in the order the manifest declares them (the dynamic rules, if
+ * any, first: their id is below every static one).
+ *
+ * @param {object[][]} rulesets
+ * @returns {object[]}
+ */
+export function inManifestOrder(rulesets) {
+  const all = [];
+  for (const [set, rules] of rulesets.entries()) {
+    const layout = layoutOf(rules);
+    for (const rule of rules) {
+      places.set(rule, { set, layout });
+      all.push(rule);
+    }
+  }
+  return all;
+}
+
+const sameAction = (a, b) => JSON.stringify(a.action) === JSON.stringify(b.action);
+
+/**
+ * Of rules that all match a request and are level, the one Chromium acts on.
+ *
+ * @param {object[]} level  the matching rules of the highest priority and kind
+ * @param {object[]} rules  the list they were found in
+ * @param {string} url
+ * @returns {{ rule: object, open: object[] }}  `open` are the rules Chromium
+ *   might act on instead, for all its code says (see the last point above)
+ */
+function chromiumChoice(level, rules, url) {
+  const placeOf = (rule) => places.get(rule) ?? { set: 0, layout: layoutOf(rules) };
+  const lastSet = Math.max(...level.map((rule) => placeOf(rule).set));
+  const inSet = level.filter((rule) => placeOf(rule).set === lastSet);
+  const { layout } = placeOf(inSet[0]);
+  const byPosition = (a, b) => layout.get(a).position - layout.get(b).position;
+
+  const regexes = inSet.filter((rule) => rule.condition?.regexFilter !== undefined).sort(byPosition);
+  const others = inSet.filter((rule) => rule.condition?.regexFilter === undefined).sort(byPosition);
+  const fallback = others.filter((rule) => layout.get(rule).piece === null);
+  let list = fallback;
+  if (fallback.length === 0 && others.length > 0) {
+    // The list whose piece the walk over the URL reaches last.
+    const spec = specOf(url).toLowerCase();
+    const reached = (rule) => spec.lastIndexOf(layout.get(rule).piece);
+    const last = Math.max(...others.map(reached));
+    const piece = layout.get(others.find((rule) => reached(rule) === last)).piece;
+    list = others.filter((rule) => layout.get(rule).piece === piece);
+  }
+  // One rule from each side; between the two, the greater rule id. Each side
+  // names its first rule here, and might name any other rule of its list.
+  const between = (one, other) => (one && other ? (one.id > other.id ? one : other) : (one ?? other));
+  const rule = between(list[0] ?? null, regexes[0] ?? null);
+  const possible = new Set();
+  for (const one of list.length > 0 ? list : [null]) {
+    for (const other of regexes.length > 0 ? regexes : [null]) possible.add(between(one, other));
+  }
+  possible.delete(rule);
+  return { rule, open: [...possible] };
+}
+
+/**
+ * The rule that decides what happens to `request`, or null when none matches.
+ *
+ * `rules` is one ruleset in file order, or several through `inManifestOrder`.
+ * Throws when the choice between two level rules that act differently is one
+ * Chromium's code leaves to the order of an unstable sort.
+ */
 export function decidingRule(rules, request) {
-  let winner = null;
+  let level = [];
+  let best = null;
   for (const rule of rules) {
     const rank = ACTION_ORDER.indexOf(rule.action.type);
     if (rank === -1) throw new Error(`dnr-reference: action ${rule.action.type} is not modelled`);
     if (!ruleMatches(rule, request)) continue;
     const priority = rule.priority ?? 1;
-    if (winner === null || priority > winner.priority
-      || (priority === winner.priority && rank < winner.rank)) winner = { rule, priority, rank };
+    const order = best === null ? 1 : (priority - best.priority || best.rank - rank);
+    if (order > 0) {
+      best = { priority, rank };
+      level = [rule];
+    } else if (order === 0) {
+      level.push(rule);
+    }
   }
-  return winner === null ? null : winner.rule;
+  if (level.length <= 1) return level[0] ?? null;
+  const { rule, open } = chromiumChoice(level, rules, typeof request === 'string' ? request : request.url);
+  const differing = open.filter((other) => !sameAction(other, rule));
+  if (differing.length > 0) {
+    throw new Error(`dnr-reference: rules #${rule.id} and #${differing.map((other) => other.id).join(', #')} are level for ${request.url} `
+      + 'and on one list of Chromium\'s index, in an order nothing specifies; they act differently');
+  }
+  return rule;
+}
+
+/**
+ * Every rule that is level with the deciding one for `request`, the deciding
+ * one first: what a test looks at to say that a tie exists at all.
+ */
+export function levelRules(rules, request) {
+  const deciding = decidingRule(rules, request);
+  if (deciding === null) return [];
+  const priority = deciding.priority ?? 1;
+  return [deciding, ...rules.filter((rule) => rule !== deciding && rule.action.type === deciding.action.type
+    && (rule.priority ?? 1) === priority && ruleMatches(rule, request))];
 }
 
 /**

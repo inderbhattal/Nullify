@@ -55,6 +55,7 @@ import { trustedClickElement } from './trusted-click-element.js';
 import { editInboundObject, trustedEditInboundObject } from './edit-inbound-object.js';
 import { trustedPreventDomBypass } from './trusted-prevent-dom-bypass.js';
 import { trustedReplaceArgument } from './trusted-replace-argument.js';
+import { trustedSuppressNativeMethod } from './trusted-suppress-native-method.js';
 import { m3uPrune } from './m3u-prune.js';
 import { hideWindowError } from './hide-window-error.js';
 import { fingerprintNoise } from './fingerprint-noise.js';
@@ -174,6 +175,7 @@ const REGISTRY = new Map([
   ['trusted-edit-inbound-object', trustedEditInboundObject],
   ['trusted-prevent-dom-bypass', trustedPreventDomBypass],
   ['trusted-replace-argument', trustedReplaceArgument],
+  ['trusted-suppress-native-method', trustedSuppressNativeMethod],
 
   // Anti-adblock / CSS spoofing
   ['spoof-css', spoofCss],
@@ -215,7 +217,7 @@ const TRUSTED_SCRIPTLETS = new Set([
   'trusted-set-constant', 'tsc', 'trusted-set',
   'trusted-click-element', 'tce',
   'trusted-edit-inbound-object', 'trusted-prevent-dom-bypass',
-  'trusted-replace-argument',
+  'trusted-replace-argument', 'trusted-suppress-native-method',
   'trusted-replace-fetch-response', 'trfr', 'trusted-rpfr',
   'trusted-replace-xhr-response', 'trxr',
   'trusted-set-cookie', 'trusted-set-cookie-reload',

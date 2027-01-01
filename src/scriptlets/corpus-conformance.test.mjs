@@ -1004,3 +1004,112 @@ test('item 13 corpus [nowebrtc]: a page cannot open a peer connection, and gets 
     delete globalThis.RTCPeerConnection;
   }
 });
+
+// trusted-suppress-native-method — 24 rules. Each case is a shipped argument list.
+
+test('item 13 corpus [trusted-suppress-native-method, eval, "/chp_?ad/"]', async () => {
+  // tfly.link
+  await restoringSlots([[globalThis, 'eval']], async () => {
+    const { run } = await freshRun();
+    run('trusted-suppress-native-method', ['eval', '"/chp_?ad/"']);
+    assert.equal(globalThis.eval('"chp_ad loader"'), undefined);
+    assert.equal(globalThis.eval('2 + 2'), 4);
+  });
+});
+
+test('item 13 corpus [trusted-suppress-native-method, Element.prototype.setAttribute, "data-sdk", abort]', async () => {
+  // cinema.com.my
+  const set = [];
+  globalThis.Element = class Element { setAttribute(name, value) { set.push([name, value]); } };
+  try {
+    const { run } = await freshRun();
+    run('trusted-suppress-native-method', ['Element.prototype.setAttribute', '"data-sdk"', 'abort']);
+    const el = new globalThis.Element();
+    assert.throws(() => el.setAttribute('data-sdk', 'adsbox'), ReferenceError, 'the script that tags its SDK is stopped');
+    el.setAttribute('class', 'hero');
+    assert.deepEqual(set, [['class', 'hero']]);
+  } finally {
+    delete globalThis.Element;
+  }
+});
+
+test('item 13 corpus [trusted-suppress-native-method, Function.prototype.constructor, "debugger", abort]', async () => {
+  // embasic.pro,dlions.pro, and three more
+  await restoringSlots([[Function.prototype, 'constructor'], [globalThis, 'Function']], async () => {
+    const { run } = await freshRun();
+    run('trusted-suppress-native-method', ['Function.prototype.constructor', '"debugger"', 'abort']);
+    // The anti-debugging loop these rules are aimed at.
+    assert.throws(() => (function () {}).constructor('debugger')(), ReferenceError);
+    assert.throws(() => [].constructor.constructor('debugger')(), ReferenceError);
+    assert.equal((function () {}).constructor('return "fine"')(), 'fine');
+  });
+});
+
+test('item 13 corpus [trusted-suppress-native-method, RegExp.prototype.test, "contact@foxteller.com", abort]', async () => {
+  await restoringSlots([[RegExp.prototype, 'test']], async () => {
+    const { run } = await freshRun();
+    run('trusted-suppress-native-method', ['RegExp.prototype.test', '"contact@foxteller.com"', 'abort']);
+    assert.throws(() => /@/.test('write to contact@foxteller.com'), ReferenceError);
+    assert.equal(/@/.test('someone@example.com'), true);
+  });
+});
+
+test('item 13 corpus [trusted-suppress-native-method, Storage.prototype.setItem, searchCount]: an unquoted word matches every call', async () => {
+  const stored = [];
+  globalThis.Storage = class Storage { setItem(key, value) { stored.push([key, value]); } };
+  try {
+    const { run } = await freshRun();
+    run('trusted-suppress-native-method', ['Storage.prototype.setItem', 'searchCount']);
+    const storage = new globalThis.Storage();
+    assert.equal(storage.setItem('searchCount', '4'), undefined);
+    assert.equal(storage.setItem('theme', 'dark'), undefined);
+    assert.deepEqual(stored, [], 'as the rule is written, and as uBO reads it, no item is ever stored');
+  } finally {
+    delete globalThis.Storage;
+  }
+});
+
+test('item 13 corpus [trusted-suppress-native-method, HTMLScriptElement.prototype.setAttribute, "data-cfasync", abort]', async () => {
+  // bebasbokep.online. As on the platform, `setAttribute` is
+  // Element.prototype's: the rule names a prototype that only inherits it.
+  class Element { setAttribute(name) { return `set ${name}`; } }
+  class HTMLElement extends Element {}
+  class HTMLScriptElement extends HTMLElement {}
+  const names = ['Element', 'HTMLElement', 'HTMLScriptElement'];
+  const saved = names.map((name) => Object.getOwnPropertyDescriptor(globalThis, name));
+  Object.assign(globalThis, { Element, HTMLElement, HTMLScriptElement });
+  try {
+    const { run } = await freshRun();
+    run('trusted-suppress-native-method', ['HTMLScriptElement.prototype.setAttribute', '"data-cfasync"', 'abort']);
+    assert.throws(() => new HTMLScriptElement().setAttribute('data-cfasync', 'false'), ReferenceError);
+    assert.equal(new HTMLScriptElement().setAttribute('src', 'a.js'), 'set src');
+    assert.equal(new HTMLElement().setAttribute('data-cfasync', 'false'), 'set data-cfasync', 'only a script element is meant');
+  } finally {
+    names.forEach((name, i) => {
+      if (saved[i] === undefined) delete globalThis[name];
+      else Object.defineProperty(globalThis, name, saved[i]);
+    });
+  }
+});
+
+test('item 13 corpus [trusted-suppress-native-method, HTMLElement.prototype.querySelectorAll, "/.*\\[[^imns].+\\].*/"]', async () => {
+  // japscan.*. `querySelectorAll` is Element.prototype's as well.
+  class Element { querySelectorAll(selector) { return `all ${selector}`; } }
+  class HTMLElement extends Element {}
+  class SVGElement extends Element {}
+  const names = ['Element', 'HTMLElement', 'SVGElement'];
+  const saved = names.map((name) => Object.getOwnPropertyDescriptor(globalThis, name));
+  Object.assign(globalThis, { Element, HTMLElement, SVGElement });
+  try {
+    const { run } = await freshRun();
+    run('trusted-suppress-native-method', ['HTMLElement.prototype.querySelectorAll', '"/.*\\[[^imns].+\\].*/"']);
+    assert.equal(new HTMLElement().querySelectorAll('[data-reader]'), undefined);
+    assert.equal(new HTMLElement().querySelectorAll('div.page'), 'all div.page');
+    assert.equal(new SVGElement().querySelectorAll('[data-reader]'), 'all [data-reader]', 'an element that is not an HTMLElement is not meant');
+  } finally {
+    names.forEach((name, i) => {
+      if (saved[i] === undefined) delete globalThis[name];
+      else Object.defineProperty(globalThis, name, saved[i]);
+    });
+  }
+});

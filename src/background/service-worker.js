@@ -5094,7 +5094,7 @@ const TRUSTED_ONLY_SCRIPTLETS = new Set([
   'trusted-set-constant', 'tsc', 'trusted-set',
   'trusted-click-element', 'tce',
   'trusted-edit-inbound-object', 'trusted-prevent-dom-bypass',
-  'trusted-replace-argument',
+  'trusted-replace-argument', 'trusted-suppress-native-method',
   'trusted-replace-fetch-response', 'trfr', 'trusted-rpfr',
   'trusted-replace-xhr-response', 'trxr',
   'trusted-set-cookie', 'trusted-set-cookie-reload',

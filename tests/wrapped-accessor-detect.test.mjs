@@ -127,6 +127,7 @@ const { noeval } = await import('../src/scriptlets/noeval.js');
 const { noEvalIf } = await import('../src/scriptlets/noeval-if.js');
 const { trustedReplaceArgument } = await import('../src/scriptlets/trusted-replace-argument.js');
 const { noWebrtc } = await import('../src/scriptlets/nowebrtc.js');
+const { trustedSuppressNativeMethod } = await import('../src/scriptlets/trusted-suppress-native-method.js');
 
 // Both navigator scriptlets carry a module-level "already applied" guard, so
 // they are applied once here rather than inside a test — otherwise every later
@@ -616,6 +617,80 @@ test('nowebrtc: the constructor and the four methods it quiets stay shaped like 
   } finally {
     delete globalThis.RTCPeerConnection;
     delete globalThis.webkitRTCPeerConnection;
+  }
+});
+
+test('trusted-suppress-native-method: a suppressed method and a suppressed constructor stay shaped like the natives', () => {
+  const slots = [[JSON, 'parse'], [RegExp.prototype, 'test'], [Function.prototype, 'constructor'], [globalThis, 'Function']];
+  const natives = slots.map(([owner, prop]) => Object.getOwnPropertyDescriptor(owner, prop));
+  const NativeFunction = Function;
+  const otherFunctionConstructors = [
+    (async () => {}).constructor,
+    (function* () { yield 0; }).constructor,
+    (async function* () { yield 0; }).constructor,
+  ];
+  try {
+    trustedSuppressNativeMethod('JSON.parse', '"never-matches-anything"');
+    trustedSuppressNativeMethod('RegExp.prototype.test', '"never-matches-anything"', 'abort');
+    trustedSuppressNativeMethod('Function.prototype.constructor', '"never-matches-anything"', 'abort');
+
+    for (const i of [0, 1]) {
+      const [owner, prop] = slots[i];
+      assertIndistinguishable(owner[prop], natives[i].value, `${prop} (suppressed)`);
+      assertSlotUnchanged(owner, prop, natives[i], `${prop} (suppressed)`);
+    }
+
+    // The one constructor a rule can name by the word `constructor`. A page
+    // comparing the property with the global must still find one function.
+    assertConstructorIndistinguishable(globalThis.Function, NativeFunction, 'Function');
+    assert.equal(Function.prototype.constructor, globalThis.Function);
+    assertSlotUnchanged(Function.prototype, 'constructor', natives[2], 'Function.prototype.constructor');
+    assertSlotUnchanged(globalThis, 'Function', natives[3], 'window.Function');
+    assert.equal((() => {}) instanceof globalThis.Function, true);
+    assert.equal(new globalThis.Function('return 1')(), 1);
+    assert.deepEqual(JSON.parse('[1]'), [1]);
+    // The three other function constructors inherit from Function. Left
+    // alone, the native one would be a getPrototypeOf away from any of them.
+    for (const other of otherFunctionConstructors) {
+      assert.equal(Object.getPrototypeOf(other), globalThis.Function,
+        `${other.name} must inherit from the Function a page can name`);
+    }
+  } finally {
+    slots.forEach(([owner, prop], i) => Object.defineProperty(owner, prop, natives[i]));
+    for (const other of otherFunctionConstructors) Object.setPrototypeOf(other, NativeFunction);
+  }
+});
+
+test('trusted-suppress-native-method: a method named through a prototype that only inherits it leaves that prototype as it was', () => {
+  // Two shipped rules say `HTMLScriptElement.prototype.setAttribute` and
+  // `HTMLElement.prototype.querySelectorAll`; both methods are
+  // Element.prototype's. A copy on the prototype the rule names is something
+  // `hasOwnProperty` shows and no browser has.
+  class Element {
+    setAttribute(_name, _value) {}
+  }
+  class HTMLElement extends Element {}
+  class HTMLScriptElement extends HTMLElement {}
+  const nativeDesc = Object.getOwnPropertyDescriptor(Element.prototype, 'setAttribute');
+  const names = ['Element', 'HTMLElement', 'HTMLScriptElement'];
+  const saved = names.map((name) => Object.getOwnPropertyDescriptor(globalThis, name));
+  Object.assign(globalThis, { Element, HTMLElement, HTMLScriptElement });
+  try {
+    trustedSuppressNativeMethod('HTMLScriptElement.prototype.setAttribute', '"never-matches-anything"', 'abort');
+
+    assert.deepEqual(Reflect.ownKeys(HTMLScriptElement.prototype), ['constructor']);
+    assert.deepEqual(Reflect.ownKeys(HTMLElement.prototype), ['constructor']);
+    assert.equal(HTMLScriptElement.prototype.setAttribute, Element.prototype.setAttribute,
+      'the inheriting prototype\'s method is still the one it inherits');
+    assert.notEqual(Element.prototype.setAttribute, nativeDesc.value, 'the hook must actually be installed');
+    assertIndistinguishable(Element.prototype.setAttribute, nativeDesc.value, 'Element.prototype.setAttribute');
+    assertSlotUnchanged(Element.prototype, 'setAttribute', nativeDesc, 'Element.prototype.setAttribute');
+    assert.equal(new HTMLScriptElement().setAttribute('src', 'a.js'), undefined);
+  } finally {
+    names.forEach((name, i) => {
+      if (saved[i] === undefined) delete globalThis[name];
+      else Object.defineProperty(globalThis, name, saved[i]);
+    });
   }
 });
 

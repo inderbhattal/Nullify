@@ -33,7 +33,7 @@ export const KNOWN_SCRIPTLET_NAMES = new Set([
   'disable-newtab-links', 'nowebrtc', 'trusted-set-constant', 'tsc', 'trusted-set',
   'trusted-click-element', 'tce', 'edit-inbound-object', 'trusted-edit-inbound-object',
   'trusted-prevent-dom-bypass', 'trusted-replace-argument',
-  'spoof-css', 'trusted-replace-fetch-response', 'trfr',
+  'trusted-suppress-native-method', 'spoof-css', 'trusted-replace-fetch-response', 'trfr',
   'trusted-rpfr', 'trusted-replace-xhr-response', 'trxr', 'hide-window-error', 'hwe',
   'fingerprint-noise', 'fpn', 'battery-spoof', 'bs', 'bot-stealth', 'stealth',
   'persona-spoof',

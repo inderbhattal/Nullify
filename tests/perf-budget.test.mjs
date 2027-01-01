@@ -700,7 +700,7 @@ const NEEDS_DIST = HAVE_DIST ? false : 'dist/ has not been built (npm run build:
 // margin stays room for what comes next and is not spent on what is known.
 const BUNDLE_BUDGETS = {
   'service-worker.js': { recorded: 220382, margin: 8192 },
-  'content.js': { recorded: 55216, margin: 4096 },
+  'content.js': { recorded: 55225, margin: 4096 },
   'popup.js': { recorded: 5896, margin: 1024 },
   'options.js': { recorded: 23835, margin: 2048 },
   'youtube-shield.js': { recorded: 11145, margin: 1024 },

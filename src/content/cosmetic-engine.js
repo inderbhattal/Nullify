@@ -69,6 +69,9 @@ const OTHERS_MAX_ELEMENTS = 5000;
  */
 const ACTION_OPS = new Set(['remove-attr', 'remove-class', 'remove', 'others']);
 
+// `:style(` in a rule's text, in whatever case it was written.
+const STYLE_OP_REGEX = /:style\(/i;
+
 // How far up from a mutation the observer marks ancestors as cache-dirty, so
 // that container-evaluated operators reading downward are re-evaluated (§3.3).
 // Bounded: framework cards nest a handful of levels above the mutated node,
@@ -662,8 +665,10 @@ export class CosmeticEngine {
   _runPlanOnElement(el, remainingPlan, fullSelector, sink = null) {
     if (remainingPlan.length === 0) {
       if (sink) { sink.push(el); return; }
-      // Don't hide if the rule ended with a style application
-      if (fullSelector.includes(':style(')) return;
+      // Don't hide if the rule ended with a style application. The operator's
+      // name is read in any case everywhere else (PROC_OP_REGEX, the
+      // planners), so it is here: `p:STYLE(…)` must not restyle and then hide.
+      if (STYLE_OP_REGEX.test(fullSelector)) return;
       
       this._hideElement(el, fullSelector);
       return;

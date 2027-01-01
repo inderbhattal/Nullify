@@ -609,6 +609,29 @@ test(':style() on <body> is refused only when the declaration blanks the page (�
   assert.equal(written.display, undefined);
 });
 
+test(':STYLE() in capitals restyles and does not hide, as :style() does', () => {
+  const written = {};
+  const p = domEl({ tagName: 'P', style: { setProperty: (prop, value) => { written[prop] = value; } } });
+  installDom({ queryResults: { p: [p] } });
+  const e = engine();
+  e.init({ generic: [], domainSpecific: ['p:STYLE(color: red)', 'p:Style(margin: 0)'], exceptions: [] }, true);
+
+  assert.deepEqual(written, { color: 'red', margin: '0' }, 'precondition: the operator is read whatever its case');
+  // Prior code: whether a rule had ended in a restyle was asked of its text,
+  // and in lower case only. `p:STYLE(…)` restyled the element and then hid it.
+  assert.equal(e._hideQueue.has(p), false);
+  assert.equal(e._hiddenCount, 0);
+  e.stopObserver();
+
+  // Didn't re-break: a rule without the operator still hides.
+  const ad = domEl({ textContent: 'Ad' });
+  installDom({ queryResults: { div: [ad] } });
+  const hides = engine();
+  hides.init({ generic: [], domainSpecific: ['div:has-text(Ad)'], exceptions: [] }, true);
+  assert.equal(hides._hideQueue.has(ad), true);
+  hides.stopObserver();
+});
+
 // ---------------------------------------------------------------------------
 // §5.15 — `_recordCacheAccess` was the dominant cost of a procedural run:
 // indexOf + splice on a 500-entry array, once per element per operator step.

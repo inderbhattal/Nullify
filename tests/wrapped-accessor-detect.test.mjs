@@ -125,6 +125,7 @@ const { noSetTimeout } = await import('../src/scriptlets/no-set-timeout-if.js');
 const { noSetInterval } = await import('../src/scriptlets/no-set-interval-if.js');
 const { noeval } = await import('../src/scriptlets/noeval.js');
 const { noEvalIf } = await import('../src/scriptlets/noeval-if.js');
+const { trustedReplaceArgument } = await import('../src/scriptlets/trusted-replace-argument.js');
 
 // Both navigator scriptlets carry a module-level "already applied" guard, so
 // they are applied once here rather than inside a test — otherwise every later
@@ -505,6 +506,60 @@ test('noeval-if: eval stays shaped like the native, and an unmatched call is the
     assert.equal(wrapped('"adblock"'), undefined, 'and one that matches is not');
   } finally {
     Object.defineProperty(globalThis, 'eval', nativeDesc);
+  }
+});
+
+test('trusted-replace-argument: a method a rule names stays shaped like the native', () => {
+  // One target on a namespace object and two on prototypes, which is where the
+  // shipped rules sit; two rules stacked on one of them.
+  const slots = [[JSON, 'stringify'], [String.prototype, 'includes'], [RegExp.prototype, 'test']];
+  const natives = slots.map(([owner, prop]) => Object.getOwnPropertyDescriptor(owner, prop));
+  try {
+    trustedReplaceArgument('JSON.stringify', '0', 'json:"x"', 'condition', 'never-matches-anything');
+    trustedReplaceArgument('String.prototype.includes', '0', '', 'condition', '/^never-matches$/');
+    trustedReplaceArgument('RegExp.prototype.test', '0', 'json:"a"', 'condition', '/^never-matches$/');
+    trustedReplaceArgument('RegExp.prototype.test', '0', 'repl:/x/y/', 'condition', 'never-matches-either');
+
+    slots.forEach(([owner, prop], i) => {
+      const label = `${prop} (rule-named)`;
+      const wrapped = owner[prop];
+      assert.notEqual(wrapped, natives[i].value, `${label}: the hook must actually be installed`);
+      assertIndistinguishable(wrapped, natives[i].value, label);
+      assert.match(String(wrapped), /\[native code\]/, `${label}: must print as native code`);
+      assertSlotUnchanged(owner, prop, natives[i], label);
+    });
+    assert.equal(JSON.stringify({ a: 1 }), '{"a":1}', 'and an unmatched call is the native call');
+    assert.equal('abc'.includes('b'), true);
+    assert.equal(/b/.test('abc'), true);
+  } finally {
+    slots.forEach(([owner, prop], i) => Object.defineProperty(owner, prop, natives[i]));
+  }
+});
+
+test('trusted-replace-argument: a method named through an instance leaves the instance as it was', () => {
+  // A third of the shipped rules say `document.getElementById`,
+  // `document.querySelector` and the like. The method lives on the prototype;
+  // a copy on `document` itself is something `Object.keys(document)` shows and
+  // no browser has.
+  class Document {
+    getElementById(_id) { return null; }
+  }
+  const nativeDesc = Object.getOwnPropertyDescriptor(Document.prototype, 'getElementById');
+  const savedDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  globalThis.document = new Document();
+  try {
+    trustedReplaceArgument('document.getElementById', '0', 'json:"x"', 'condition', '/^never-matches$/');
+
+    assert.deepEqual(Reflect.ownKeys(document), [], 'no own property appears on the instance');
+    assert.equal(document.getElementById, Document.prototype.getElementById,
+      'the instance\'s method is still the prototype\'s');
+    assert.notEqual(Document.prototype.getElementById, nativeDesc.value, 'the hook must actually be installed');
+    assertIndistinguishable(Document.prototype.getElementById, nativeDesc.value, 'Document.prototype.getElementById');
+    assertSlotUnchanged(Document.prototype, 'getElementById', nativeDesc, 'Document.prototype.getElementById');
+    assert.equal(document.getElementById('main'), null);
+  } finally {
+    if (savedDocument === undefined) delete globalThis.document;
+    else Object.defineProperty(globalThis, 'document', savedDocument);
   }
 });
 

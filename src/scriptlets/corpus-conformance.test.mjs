@@ -902,3 +902,77 @@ test('item 13 corpus: prevent-eval-if is the same scriptlet under uBO\'s other n
     assert.equal(globalThis.eval('"ads"'), undefined);
   });
 });
+
+// trusted-replace-argument — 80 rules. Each case is a shipped argument list.
+
+test('item 13 corpus [trusted-replace-argument, String.prototype.indexOf, 0, json:"x", condition, /^w$/]', async () => {
+  // plattformj.ch
+  await restoringSlots([[String.prototype, 'indexOf']], async () => {
+    const { run } = await freshRun();
+    run('trusted-replace-argument', ['String.prototype.indexOf', '0', 'json:"x"', 'condition', '/^w$/']);
+    assert.equal('awb'.indexOf('w'), -1, 'the page looked for "w" and was made to look for "x"');
+    assert.equal('awb'.indexOf('b'), 2, 'any other search is untouched');
+  });
+});
+
+test('item 13 corpus [trusted-replace-argument, eval, 0, repl:/"popactive":true/"popactive":false/]', async () => {
+  // llanfairpwllgwyngy.com
+  await restoringSlots([[globalThis, 'eval']], async () => {
+    const { run } = await freshRun();
+    run('trusted-replace-argument', ['eval', '0', 'repl:/"popactive":true/"popactive":false/']);
+    assert.deepEqual(globalThis.eval('({"popactive":true,"other":true})'), { popactive: false, other: true });
+  });
+});
+
+test('item 13 corpus [trusted-replace-argument, navigator.registerProtocolHandler, 0, noopFunc, condition, mailto]', async () => {
+  // mail.yahoo.com
+  const seen = [];
+  const navigatorDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  // As on the platform: the method is Navigator.prototype's, not the object's.
+  class Navigator { registerProtocolHandler(scheme, url) { seen.push([typeof scheme, url]); } }
+  Object.defineProperty(globalThis, 'navigator', { configurable: true, value: new Navigator() });
+  try {
+    const { run } = await freshRun();
+    run('trusted-replace-argument', ['navigator.registerProtocolHandler', '0', 'noopFunc', 'condition', 'mailto']);
+    navigator.registerProtocolHandler('mailto', 'https://mail.example/?to=%s');
+    navigator.registerProtocolHandler('web+custom', 'https://mail.example/?c=%s');
+    assert.deepEqual(seen, [['function', 'https://mail.example/?to=%s'], ['string', 'https://mail.example/?c=%s']]);
+    assert.deepEqual(Reflect.ownKeys(navigator), [], 'and `navigator` itself gains nothing');
+  } finally {
+    if (navigatorDesc === undefined) delete globalThis.navigator;
+    else Object.defineProperty(globalThis, 'navigator', navigatorDesc);
+  }
+});
+
+test('item 13 corpus [trusted-replace-argument, Headers.prototype.get, 0, json:"content-type", condition, cache-control]', async () => {
+  // omuzaani.me
+  await restoringSlots([[Headers.prototype, 'get']], async () => {
+    const { run } = await freshRun();
+    run('trusted-replace-argument', ['Headers.prototype.get', '0', 'json:"content-type"', 'condition', 'cache-control']);
+    const headers = new Headers({ 'cache-control': 'no-store', 'content-type': 'text/html', etag: 'x' });
+    assert.equal(headers.get('cache-control'), 'text/html', 'the page asked for one header and read another');
+    assert.equal(headers.get('etag'), 'x');
+  });
+});
+
+test('item 13 corpus [trusted-replace-argument, Object.defineProperty, 1, json:"_adsEnabled", condition, _adsDisabled]', async () => {
+  // damndelicious.net
+  await restoringSlots([[Object, 'defineProperty']], async () => {
+    const { run } = await freshRun();
+    run('trusted-replace-argument', ['Object.defineProperty', '1', 'json:"_adsEnabled"', 'condition', '_adsDisabled']);
+    const target = {};
+    Object.defineProperty(target, '_adsDisabled', { value: true, enumerable: true });
+    Object.defineProperty(target, 'other', { value: 1, enumerable: true });
+    assert.deepEqual(Object.keys(target), ['_adsEnabled', 'other']);
+  });
+});
+
+test('item 13 corpus [trusted-replace-argument, String.prototype.endsWith, 0, , condition, /edit]: an empty replacement', async () => {
+  // civitai.com,civitai.red
+  await restoringSlots([[String.prototype, 'endsWith']], async () => {
+    const { run } = await freshRun();
+    run('trusted-replace-argument', ['String.prototype.endsWith', '0', '', 'condition', '/edit']);
+    assert.equal('/models/new'.endsWith('/edit'), true, 'asked about "/edit", answered about the empty string');
+    assert.equal('/models/new'.endsWith('/old'), false);
+  });
+});

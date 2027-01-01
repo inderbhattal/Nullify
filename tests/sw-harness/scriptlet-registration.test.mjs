@@ -578,23 +578,80 @@ test('tables, API absent: no call, the pair is registered all the same, and the 
   assert.deepEqual(ctx.errors, [], 'a user who has not allowed user scripts is not an error');
 });
 
-test('tables, API refusing: asked once per worker life, then again at the next start', async () => {
+test('tables, calls that are refused: each sync asks again, and the one that is answered carries on', async () => {
+  // A call that rejects is not the namespace being absent. It used to end
+  // table maintenance for the whole worker life on the first rejection.
   const chrome = makeChromeStub({ userScripts: 'refusing' });
-  const first = setupTables({ chrome });
-  await first.registration.syncTables();
-  await rulesChanged(first.registration);
-  await first.registration.syncTables();
+  const { registration, ctx } = setupTables({ chrome });
+  await registration.syncTables();
+  await rulesChanged(registration);
+  await registration.syncTables();
 
-  assert.deepEqual(userScriptCalls(chrome), ['getScripts'], 'one refusal is enough for this life');
-  assert.deepEqual(first.registration.tableStatus(), { available: false, tables: 0 });
-  assert.deepEqual(first.ctx.errors, []);
+  assert.deepEqual(userScriptCalls(chrome), ['getScripts', 'getScripts', 'getScripts'], 'one small read per sync');
+  assert.deepEqual(registration.tableStatus(), { available: false, tables: 0 });
+  assert.deepEqual(ctx.errors, []);
 
-  // The user turns the toggle on. The next worker start finds out.
+  // It answers again, in the same worker life.
   chrome._userScripts._refusing = false;
-  const second = setupTables({ chrome });
-  await second.registration.syncTables();
+  await registration.syncTables();
   assert.deepEqual(tableIds(chrome), [LIST_0.id, LIST_1.id, USER.id].sort());
-  assert.deepEqual(second.registration.tableStatus(), { available: true, tables: 3 });
+  assert.deepEqual(registration.tableStatus(), { available: true, tables: 3 });
+});
+
+test('tables, one read that fails does not keep a deleted rule running for the rest of the worker life', async () => {
+  const chrome = makeChromeStub();
+  const { registration, ctx } = setupTables({ chrome });
+  await registration.syncTables();
+
+  const getScripts = chrome.userScripts.getScripts;
+  let failures = 1;
+  chrome.userScripts.getScripts = async (filter) => {
+    if (failures-- > 0) throw new Error('transient');
+    return getScripts(filter);
+  };
+  // The user deletes a rule of their own. The sync that follows cannot read.
+  const USER_2 = shard('user', 'd'.repeat(16), 'mine.example');
+  ctx.tables = [LIST_0, LIST_1, USER_2];
+  await rulesChanged(registration, { userOnly: true });
+  assert.ok(tableIds(chrome).includes(USER.id), 'the old table is still there');
+  assert.equal(registration.tableStatus().available, false);
+
+  // Anything that syncs again in this worker life makes it good.
+  await registration.syncTables();
+  assert.deepEqual(tableIds(chrome), [LIST_0.id, LIST_1.id, USER_2.id].sort());
+  assert.equal(registration.tableStatus().available, true);
+  assert.deepEqual(ctx.errors, []);
+});
+
+test('tables, a removal that is refused once is tried again at the next sync', async () => {
+  const chrome = makeChromeStub();
+  await setupTables({ chrome }).registration.syncTables();
+
+  const unregister = chrome.userScripts.unregister;
+  let failures = 1;
+  chrome.userScripts.unregister = async (filter) => {
+    if (failures-- > 0) throw new Error('transient');
+    return unregister(filter);
+  };
+  const off = setupTables({ chrome, state: 'off' });
+  await off.registration.syncTables();
+  assert.equal(tableIds(chrome).length, 3, 'not removed yet');
+  await off.registration.syncTables();
+  assert.equal(chrome._userScripts._registered.size, 0, 'the same worker life removes them');
+  assert.equal(recordOn(chrome).value, null);
+});
+
+test('tables, a namespace that is absent is still asked once per worker life only', async () => {
+  const chrome = makeChromeStub({ userScripts: 'absent' });
+  const { registration } = setupTables({ chrome });
+  await registration.syncTables();
+  // The toggle is switched on while the worker lives: the extension must be
+  // started again for the namespace to appear, so this life does not look.
+  chrome.userScripts = chrome._userScripts;
+  await rulesChanged(registration);
+  await registration.syncTables();
+  assert.deepEqual(userScriptCalls(chrome), []);
+  assert.deepEqual(registration.tableStatus(), { available: false, tables: 0 });
 });
 
 test('tables, flag switched off: every table and the record are removed, once', async () => {

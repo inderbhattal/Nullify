@@ -211,6 +211,9 @@ export function createScriptletRegistration({
   // What this worker life knows about the tables, for the options page.
   // `available`: null until asked, then whether `chrome.userScripts` answered.
   const tableStatus = { available: null, tables: 0 };
+  // Latched only when the namespace itself is absent, or throws when read:
+  // that does not change while a worker lives. A call that is rejected is not
+  // latched; the next sync asks again.
   let tablesUnavailable = false;
   let tablesRemoved = false;
   // Is the pair registered, as far as this worker life has seen? null: not known.
@@ -492,7 +495,7 @@ export function createScriptletRegistration({
     const leftovers = state === 'off' || Boolean(onRecord?.tables);
     if (!wanted && !leftovers) return;
 
-    if (tablesUnavailable) return; // asked once per worker life
+    if (tablesUnavailable) return; // no namespace in this worker life
 
     // Read with care: before Chrome 138 the namespace itself throws when it is
     // touched without Developer mode. That is the same as its absence.
@@ -519,7 +522,7 @@ export function createScriptletRegistration({
         tableStatus.available = true;
         tableStatus.tables = 0;
       } catch {
-        tablesUnavailable = true;
+        // Refused this time. Not latched: the next sync tries again.
         tableStatus.available = false;
         return;
       }
@@ -534,9 +537,11 @@ export function createScriptletRegistration({
     try {
       stamp = await readStamp(api);
     } catch {
-      // Present but refusing: the "Allow User Scripts" toggle (or, before
-      // Chrome 138, Developer mode) is off.
-      tablesUnavailable = true;
+      // The namespace is there and this call was refused. That is not its
+      // absence, and it may be the one call that ever fails, so nothing is
+      // latched: the next sync, or the next change to the rules, asks again.
+      // (Latching here left the tables registered and unmaintained for the
+      // rest of the worker life, a deleted rule still running from them.)
       tableStatus.available = false;
       return;
     }

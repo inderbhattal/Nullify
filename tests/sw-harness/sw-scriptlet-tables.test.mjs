@@ -241,16 +241,24 @@ test('flag on, user scripts not allowed: no table, no error, and the late path c
   stop(second);
 });
 
-test('flag on, the API refusing (toggle off before Chrome 138): asked once, nothing registered', async () => {
+test('flag on, the API refusing its calls: nothing registered, and each sync asks once more', async () => {
   const chrome = makeChromeStub({ userScripts: 'refusing' });
   const loaded = await start({ stub: chrome, seed: { ...FLAG_ON, userScriptletRules: [USER_RULE] } });
   await loaded.hooks.allowSite('news.example');
   await loaded.hooks.rebuildScriptletTables();
   await loaded.hooks.whenScriptletRegistrationSettled();
 
-  assert.deepEqual(callNames(chrome), ['getScripts']);
+  // Start-up, the allowlist change, the rules change: one small read each. A
+  // rejected call is not latched: it may be the only one that ever fails.
+  assert.deepEqual(callNames(chrome), ['getScripts', 'getScripts', 'getScripts']);
   assert.equal(chrome._userScripts._registered.size, 0);
   assert.doesNotMatch(JSON.stringify(loaded.hooks.errorReport), /scriptlet:registration/);
+
+  // It answers again: the same worker life registers the tables.
+  chrome._userScripts._refusing = false;
+  await loaded.hooks.rebuildScriptletTables({ userOnly: true });
+  await loaded.hooks.whenScriptletRegistrationSettled();
+  assert.equal(tableIds(chrome, 'user').length, 1);
   stop(loaded);
 });
 

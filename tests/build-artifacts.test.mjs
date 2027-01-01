@@ -695,6 +695,20 @@ test('5.16: the release build validates the compiled rulesets after compiling th
   assert.ok(validateIdx > compileIdx, 'the compiled-ruleset test must run after build:rules');
 });
 
+test('the release build checks the scriptlet tables against the worker on the shipped index', () => {
+  // The parity test over the real index is the main guard of the scriptlet
+  // tables, and it needs rules/, which only this job has: in test.yml it is
+  // skipped. It must run after the rules are compiled and before the ZIP.
+  const workflow = fs.readFileSync(path.join(ROOT, '.github', 'workflows', 'build.yml'), 'utf8');
+  const compileIdx = workflow.search(/run:\s*npm run build:rules\b/);
+  const parityIdx = workflow.search(/run:\s*node --test tests\/sw-harness\/sw-scriptlet-table-parity\.test\.mjs\b/);
+  const zipIdx = workflow.search(/name:\s*Package extension ZIP/);
+  assert.notEqual(parityIdx, -1, 'build.yml must run tests/sw-harness/sw-scriptlet-table-parity.test.mjs');
+  assert.ok(parityIdx > compileIdx, 'after build:rules: the test reads rules/filter-sources.json');
+  assert.ok(zipIdx > parityIdx, 'and before anything is packaged');
+  assert.ok(fs.existsSync(path.join(ROOT, 'tests', 'sw-harness', 'sw-scriptlet-table-parity.test.mjs')));
+});
+
 // ---------------------------------------------------------------------------
 // §5.17 — docs drift. Every number the README states about the code is
 // measured here from the code that backs it, so the next drift fails the

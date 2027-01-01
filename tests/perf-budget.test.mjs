@@ -510,11 +510,17 @@ const NEEDS_DIST = HAVE_DIST ? false : 'dist/ has not been built (npm run build:
 // The margin is room for ordinary growth; what it is there
 // to catch is a module dragged into a bundle whole (the public-suffix table is
 // 84 KB, the element picker 72 KB).
+//
+// content.js, popup.js and options.js were 137,717, 90,137 and 107,318 bytes
+// while each carried that table. They ask the worker for its answers now
+// (src/shared/suffix-answers.js), and tests/bundle-contents.test.mjs says which
+// modules they may be built from. The two pages' margins came down with them:
+// 4 KB of room on a 6 KB bundle is no ceiling.
 const BUNDLE_BUDGETS = {
   'service-worker.js': { recorded: 210549, margin: 8192 },
   'content.js': { recorded: 55216, margin: 4096 },
-  'popup.js': { recorded: 90384, margin: 4096 },
-  'options.js': { recorded: 107596, margin: 4096 },
+  'popup.js': { recorded: 5896, margin: 1024 },
+  'options.js': { recorded: 23335, margin: 2048 },
   'youtube-shield.js': { recorded: 11145, margin: 1024 },
   'scriptlets-world.js': { recorded: 71347, margin: 4096 },
   'scriptlets-main.js': { recorded: 73773, margin: 4096 },

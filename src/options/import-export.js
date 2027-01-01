@@ -21,10 +21,13 @@
  * hostnames is a valid blocklist, and only the header tells the two apart.
  *
  * DOM-free and chrome-free, like status-format.js, so the tests drive it
- * directly (`import-export.test.mjs`).
+ * directly (`import-export.test.mjs`). It is also free of the public-suffix
+ * table, which a site's name needs for one question (may a leading `www.` be
+ * dropped?): the answer is an argument, and the options page gets it from the
+ * worker (`readAllowlistImport` in allowlist-names.js).
  */
 
-import { normalizeHostname } from '../shared/hostname.js';
+import { hostnameOf, withoutWww } from '../shared/hostname-core.js';
 
 const FILTERS_TITLE = '! Title: My Filters';
 const ALLOWLIST_TITLE = '# Title: Allowlist';
@@ -37,7 +40,7 @@ const FILTERS_TITLE_LINE = /^!\s*Title:\s*My Filters$/i;
 const ALLOWLIST_TITLE_LINE = /^#\s*Title:\s*Allowlist$/i;
 // Lines My Filters' export adds above the user's own text.
 const FILTERS_HEADER_LINE = /^!\s*(?:Title|Exported):/i;
-// normalizeHostname's own test for "already has a scheme".
+// hostnameOf's own test for "already has a scheme".
 const URL_WITH_SCHEME = /^[a-z][a-z0-9+.-]*:\/\//i;
 // The URL parser drops tabs and newlines anywhere and C0 controls at the ends,
 // so `ads.example<TAB>.com` would parse as ads.example.com.
@@ -107,8 +110,11 @@ export function parseFiltersImport(text) {
  * than widen it to the whole site: a host with a path can be a block rule.
  * A bare hostname still passes, and only the file's header can say whether it
  * was meant as a site to trust or as a block rule.
+ *
+ * The site is named as `normalizeHostname` (src/shared/hostname.js) names it,
+ * with the table's answer taken from `isPublicSuffix`.
  */
-function siteHost(entry) {
+function siteHost(entry, isPublicSuffix) {
   if (SPACE_OR_CONTROL.test(entry)) return '';
   let url;
   try {
@@ -117,7 +123,7 @@ function siteHost(entry) {
     return '';
   }
   if (url.username || url.password || url.pathname !== '/' || url.search || url.hash) return '';
-  const host = normalizeHostname(entry);
+  const host = withoutWww(hostnameOf(entry), isPublicSuffix);
   return HOSTNAME_CHARS.test(host) ? host : '';
 }
 
@@ -129,8 +135,15 @@ function siteHost(entry) {
  *   `{domains}`                         the sites, normalized and deduplicated.
  * Lines starting with `!` or `#` are comments, and so is a `#` after
  * whitespace at the end of a line.
+ *
+ * `isPublicSuffix` is asked about what follows `www.` in a line that is a
+ * site, once for each such line, and about nothing else; which hosts it is
+ * asked about does not depend on what it answers.
+ *
+ * @param {string} text
+ * @param {(host: string) => boolean} isPublicSuffix the public-suffix table's answer
  */
-export function parseAllowlistImport(text) {
+export function parseAllowlistImport(text, isPublicSuffix) {
   if (detectExportKind(text) === 'filters') return { refused: 'filters' };
   const domains = new Set();
   const lines = [];
@@ -138,7 +151,7 @@ export function parseAllowlistImport(text) {
     const line = raw.trim();
     if (!line || line.startsWith('!') || line.startsWith('#')) continue;
     const commentAt = line.search(TRAILING_COMMENT_START);
-    const host = siteHost(commentAt === -1 ? line : line.slice(0, commentAt).trimEnd());
+    const host = siteHost(commentAt === -1 ? line : line.slice(0, commentAt).trimEnd(), isPublicSuffix);
     if (host) {
       domains.add(host);
     } else {

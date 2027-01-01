@@ -4,7 +4,8 @@
 
 import './popup.css';
 import { FILTER_LIST_NAMES } from '../shared/filter-list-names.js';
-import { normalizeHostname } from '../shared/hostname.js';
+import { normalizeHostnameAsked } from '../shared/hostname-asked.js';
+import { hostnameOf } from '../shared/hostname-core.js';
 import { formatStatCount } from './format-count.js';
 
 const $ = (id) => document.getElementById(id);
@@ -52,22 +53,49 @@ function showPopupStatus(msg) {
   }, 3000);
 }
 
+/**
+ * The site of the tab at `url` as the allowlist names it: its host, without a
+ * leading `www.` unless what follows the label is a public suffix. '' for a
+ * tab with no host.
+ *
+ * This is `normalizeHostname` (src/shared/hostname.js) with the public-suffix
+ * table's answer asked of the worker: the table is 84 KB of source, and was
+ * 94 % of this page's script for that one question. A host with no `www.`
+ * label asks nothing.
+ *
+ * If the worker does not answer, the label stays. Every message that carries
+ * the name is normalized again by the worker, which has the table, so the
+ * site is looked up and allowlisted as it would have been; only the name
+ * shown here is the longer one.
+ */
+async function siteOf(url) {
+  let host;
+  try {
+    host = new URL(url).hostname;
+  } catch {
+    return '';
+  }
+  try {
+    return await normalizeHostnameAsked(host);
+  } catch {
+    return hostnameOf(host);
+  }
+}
+
 async function init() {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   currentTab = tab;
 
-  try {
-    const url = new URL(tab.url);
-    currentHostname = normalizeHostname(url.hostname);
-  } catch {
-    currentHostname = '';
-  }
-
-  $('siteUrl').textContent = currentHostname || 'This page';
+  // Beside the other loads, not before them: only the site's status needs
+  // the name, and the counters should not wait a round trip for it.
+  const named = siteOf(tab?.url).then((site) => {
+    currentHostname = site;
+    $('siteUrl').textContent = currentHostname || 'This page';
+  });
 
   await Promise.all([
     loadTabStats(),
-    loadSiteStatus(),
+    named.then(loadSiteStatus),
     loadFilterLists(),
     loadSettings(),
   ]);

@@ -7021,10 +7021,11 @@ const EXCEPTIONS = new Set(SUFFIX_EXCEPTION_DATA.trim().split('\n'));
 /**
  * The full table is built on first use, not at module load.
  *
- * §4.12: every bundle imports this module — the content script reaches it
- * through `normalizeHostname` — but the content script only consults the PSL
- * when a hostname actually starts with `www.`, which most do not. Deferring
- * the Set keeps the per-page cost of the bigger table at zero on those pages.
+ * §4.12: written when every bundle imported this module, the content script
+ * in every frame among them, and most pages never asked the table anything.
+ * Only the worker's bundle has it now (tests/bundle-contents.test.mjs); the
+ * others ask the worker (src/shared/suffix-answers.js). Deferring the Set
+ * still keeps it out of the worker's own module evaluation.
  */
 let publicSuffixSet = null;
 

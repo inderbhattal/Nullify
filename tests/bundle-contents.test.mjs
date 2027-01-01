@@ -1,23 +1,24 @@
 /**
- * What the content script's bundle is made of.
+ * What the page-side bundles are made of.
  *
- * dist/content.js is loaded in every frame of every site. Until this test it
- * carried the public-suffix table (src/shared/psl.js, 84 KB of source): to
- * lower-case a hostname, and for an element picker most frames never open.
- * The table was 61 % of the bundle.
+ * dist/content.js is loaded in every frame of every site, dist/popup.js on
+ * every click on the toolbar button. Until this test each carried the
+ * public-suffix table (src/shared/psl.js, 84 KB of source): the content
+ * script to lower-case a hostname and for an element picker most frames never
+ * open, the popup and the options page to ask it about one host now and then.
+ * The table was 61 % of the content script and 94 % of the popup.
  *
- * The content script names its host with src/shared/hostname-core.js now, and
- * the picker asks the worker for the table's answers
+ * Only the worker needs it. The others name a host with
+ * src/shared/hostname-core.js and ask the worker for the table's answers
  * (src/shared/suffix-answers.js). What keeps it that way is one import: any
  * module that takes `normalizeHostname` from hostname.js brings the table back
  * whole, and nothing fails for it. So the bundles are built here, the way a
  * release builds them but into a directory of their own, and checked two ways:
- * which modules webpack put in the content script, and whether its emitted
- * text holds the table's data.
+ * which modules webpack put in each, and whether the emitted text holds the
+ * table's data.
  *
  * tests/perf-budget.test.mjs puts a ceiling on the bytes of each bundle in
- * dist/. This file says what must not be in this one, and runs without a
- * dist/.
+ * dist/. This file says what must not be in them, and runs without a dist/.
  */
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -118,31 +119,64 @@ test('the content script is built from these modules, and the public-suffix tabl
   ]);
 });
 
-test('the content script is built without the table, and without the module that imports it', async () => {
+test('the popup is built from these modules', async () => {
+  const { popup } = await bundles();
+  assert.deepEqual(popup.modules, [
+    'src/popup/format-count.js',
+    'src/popup/popup.js',
+    'src/shared/filter-list-names.js',
+    'src/shared/hostname-asked.js',
+    'src/shared/hostname-core.js',
+    'src/shared/suffix-answers.js',
+  ]);
+});
+
+test('the options page is built from these modules', async () => {
+  const { options } = await bundles();
+  assert.deepEqual(options.modules, [
+    'src/options/allowlist-names.js',
+    'src/options/import-export.js',
+    'src/options/messaging.js',
+    'src/options/options.js',
+    'src/options/status-format.js',
+    'src/shared/filter-list-names.js',
+    'src/shared/hostname-asked.js',
+    'src/shared/hostname-core.js',
+    'src/shared/suffix-answers.js',
+  ]);
+});
+
+test('only the worker\'s bundle is built with the table, or with the module that imports it', async () => {
   const all = await bundles();
-  for (const module of [TABLE, TABLE_USER]) {
-    assert.ok(!all.content.modules.includes(module),
-      `${TABLE} is 84 KB of source. A bundle gets all of it by importing ${TABLE_USER}; `
-      + 'src/shared/hostname-core.js names a host without it, and src/shared/suffix-answers.js asks the worker for its answers.');
-  }
+  const carriers = Object.entries(all)
+    .filter(([, { modules }]) => modules.includes(TABLE) || modules.includes(TABLE_USER))
+    .map(([name]) => name);
+  assert.deepEqual(carriers, ['service-worker'],
+    `${TABLE} is 84 KB of source. A bundle gets all of it by importing ${TABLE_USER}; `
+    + 'src/shared/hostname-core.js names a host without it, and src/shared/suffix-answers.js asks the worker for its answers.');
   assert.ok(all['service-worker'].modules.includes(TABLE) && all['service-worker'].modules.includes(TABLE_USER),
     'the worker does carry it: it is the one that answers');
 });
 
-test('the emitted content script holds none of the table\'s data', async () => {
+test('no emitted bundle but the worker\'s holds the table\'s data', async () => {
   // The same claim on the text that ships, whatever the module graph says: a
   // copy of the list pasted into another module would pass the test above.
   const all = await bundles();
   const probes = tableProbes();
   const inWorker = probes.filter((probe) => all['service-worker'].text.includes(probe));
   assert.equal(inWorker.length, probes.length, 'the probes can see the table where it is: all of them are in the worker bundle');
-  assert.deepEqual(probes.filter((probe) => all.content.text.includes(probe)), [], 'content.js holds public-suffix data');
+  for (const [name, { text }] of Object.entries(all)) {
+    if (name === 'service-worker' || text === null) continue;
+    assert.deepEqual(probes.filter((probe) => text.includes(probe)), [], `${name}.js holds public-suffix data`);
+  }
 });
 
-test('the content script is a fraction of what it was', async () => {
+test('the three bundles that lost the table are a fraction of what they were', async () => {
   // Not the budget (tests/perf-budget.test.mjs has the bytes): a floor under
-  // the claim, from the size with the table in, 137,717.
+  // the claim, from the sizes with the table in. 137,717, 90,137 and 107,318.
   const all = await bundles();
-  const bytes = Buffer.byteLength(all.content.text);
-  assert.ok(bytes < 70000, `content.js is ${bytes} bytes`);
+  const bytes = (name) => Buffer.byteLength(all[name].text);
+  assert.ok(bytes('content') < 70000, `content.js is ${bytes('content')} bytes`);
+  assert.ok(bytes('popup') < 12000, `popup.js is ${bytes('popup')} bytes`);
+  assert.ok(bytes('options') < 32000, `options.js is ${bytes('options')} bytes`);
 });

@@ -15,15 +15,23 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { normalizeAllowlist } from '../shared/hostname.js';
+import { normalizeAllowlist, normalizeHostname } from '../shared/hostname.js';
+import { isPublicSuffix } from '../shared/psl.js';
+import { SUFFIX_QUESTION_MAX_HOSTS, answerSuffixQuestion, askSuffixes, withSuffixAnswers } from '../shared/suffix-answers.js';
 
 const {
   allowlistExportText,
   detectExportKind,
   filtersExportText,
-  parseAllowlistImport,
+  parseAllowlistImport: parseAllowlistImportWith,
   parseFiltersImport,
 } = await import('./import-export.js');
+
+// The allowlist parser is handed the public-suffix table's answers: the
+// options page has no table and gets them from the worker (the last section
+// of this file). Everything above that section is about the parsing, and has
+// the table itself.
+const parseAllowlistImport = (text) => parseAllowlistImportWith(text, isPublicSuffix);
 
 const NOW = new Date('2026-10-06T12:00:00.000Z');
 
@@ -206,4 +214,75 @@ test('detectExportKind reads only the opening comment block, and its first title
   assert.equal(detectExportKind('! saved on the laptop\n! Title: My Filters'), 'filters');
   // A filter export that already holds an imported allowlist is a filter export.
   assert.equal(detectExportKind(filtersExportText(OLD_ALLOWLIST_EXPORT, NOW)), 'filters');
+});
+
+// ---------------------------------------------------------------------------
+// The public-suffix table's answers, passed in
+// ---------------------------------------------------------------------------
+// A line's site is `normalizeHostname(line)`: a leading `www.` goes unless
+// what follows is a public suffix. The options page used to import the table
+// (84 KB of source) for that; now the parser takes the answer as an argument
+// and the page asks the worker.
+
+const WWW_FILE = [
+  '# Title: Allowlist', '# Exported: 2026-04-22T10:00:00.000Z', '#',
+  'www.example.com', 'example.com', 'WWW.BBC.co.uk', 'www.co.uk', 'www.ck', 'www.any.ck', 'www.www.example.org',
+  'https://www.shop.example/', 'www.github.io  # a suffix that is a site', 'plain.example', 'www.com', '',
+].join('\n');
+
+/** An `ask` through both ends of the worker's message. */
+function worker() {
+  const messages = [];
+  const send = async (message) => {
+    messages.push(message);
+    return JSON.parse(JSON.stringify(answerSuffixQuestion(JSON.parse(JSON.stringify(message.payload)), isPublicSuffix)));
+  };
+  return { ask: (hosts) => askSuffixes(hosts, send), messages };
+}
+
+test('a line\'s site is what normalizeHostname makes of it, given the table\'s answers', () => {
+  const lines = WWW_FILE.split('\n').filter((line) => line && !line.startsWith('#')).map((line) => line.replace(/\s+#.*$/, ''));
+  assert.deepEqual(parseAllowlistImport(WWW_FILE), { domains: [...new Set(lines.map((line) => normalizeHostname(line)))] });
+  // `any.ck` is a suffix too (`*.ck`), so its `www.` stays as `co.uk`'s does.
+  assert.deepEqual(parseAllowlistImport(WWW_FILE).domains, ['example.com', 'bbc.co.uk', 'www.co.uk', 'www.ck', 'www.any.ck',
+    'www.example.org', 'shop.example', 'www.github.io', 'plain.example', 'www.com']);
+});
+
+test('the parser asks about what follows www. in a line that is a site, and about nothing else', () => {
+  const asked = [];
+  parseAllowlistImportWith(WWW_FILE, (host) => { asked.push(host); return false; });
+  // Not about `ck` or `com`: `www.ck` and `www.com` are a label and a TLD,
+  // and there the label is the name.
+  assert.deepEqual(asked, ['example.com', 'bbc.co.uk', 'co.uk', 'any.ck', 'www.example.org', 'shop.example', 'github.io']);
+  // A file that is refused, or has no www. line, asks nothing at all.
+  const never = () => { throw new Error('the table was asked'); };
+  assert.deepEqual(parseAllowlistImportWith(OLD_FILTERS_EXPORT, never), { refused: 'filters' });
+  assert.deepEqual(parseAllowlistImportWith(OLD_ALLOWLIST_EXPORT, never), { domains: ['example.com', 'bank.example.org'] });
+  assert.equal(parseAllowlistImportWith('www.example.com##.ad\nwww.example.com/path\n', never).refused, 'not-sites');
+});
+
+test('the answer decides the www. label, and only that', () => {
+  assert.deepEqual(parseAllowlistImportWith('www.example.com\nexample.com', () => false), { domains: ['example.com'] });
+  assert.deepEqual(parseAllowlistImportWith('www.example.com\nexample.com', () => true), { domains: ['www.example.com', 'example.com'] });
+});
+
+test('read with the worker\'s answers, a file is what it is with the table: one question for the whole file', async () => {
+  const misdirected = '||ads.example.com^\nshop.example.com##.ad-banner\nwww.example.com';
+  for (const text of [WWW_FILE, OLD_ALLOWLIST_EXPORT, OLD_FILTERS_EXPORT, misdirected, '', 'www.co.uk\nwww.co.uk\nco.uk']) {
+    const { ask, messages } = worker();
+    const viaWorker = await withSuffixAnswers((isSuffix) => parseAllowlistImportWith(text, isSuffix), ask);
+    assert.deepEqual(viaWorker, parseAllowlistImport(text), JSON.stringify(text.slice(0, 40)));
+    assert.ok(messages.length <= 1, `${messages.length} messages`);
+  }
+});
+
+test('a file with more www. lines than one question carries is still read whole', async () => {
+  const lines = Array.from({ length: 2 * SUFFIX_QUESTION_MAX_HOSTS + 300 }, (_, i) => `www.site-${i}.${i % 4 === 0 ? 'co.uk' : 'example'}`);
+  lines.push('www.co.uk', 'www.github.io', 'www.ck');
+  const text = lines.join('\n');
+  const { ask, messages } = worker();
+  const viaWorker = await withSuffixAnswers((isSuffix) => parseAllowlistImportWith(text, isSuffix), ask);
+  assert.deepEqual(viaWorker, parseAllowlistImport(text));
+  assert.equal(viaWorker.domains.length, lines.length);
+  assert.equal(messages.length, 3);
 });

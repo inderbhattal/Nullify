@@ -5,11 +5,10 @@
 import './options.css';
 
 import { FILTER_LIST_DESCRIPTIONS, FILTER_LIST_NAMES } from '../shared/filter-list-names.js';
-import { normalizeAllowlist, normalizeHostname } from '../shared/hostname.js';
+import { readAllowlistImport, shownAllowlist, typedSite } from './allowlist-names.js';
 import {
   allowlistExportText,
   filtersExportText,
-  parseAllowlistImport,
   parseFiltersImport,
 } from './import-export.js';
 import { call, MAX_USER_FILTERS_BYTES, utf8ByteLength } from './messaging.js';
@@ -421,7 +420,15 @@ async function initAllowlist() {
   await renderAllowlist();
 
   $('btnAddAllowlist').addEventListener('click', async () => {
-    const domain = normalizeHostname($('allowlistInput').value);
+    // The site the entry names. A `www.` entry takes one question to the
+    // worker (allowlist-names.js); if that fails nothing has been sent.
+    let domain;
+    try {
+      domain = await typedSite($('allowlistInput').value);
+    } catch (err) {
+      showAllowlistStatus(`✗ Could not check the entry, so nothing was added: ${err?.message || err}`, 'error');
+      return;
+    }
 
     if (!domain) {
       showAllowlistStatus('Enter a valid hostname or URL', 'error');
@@ -485,7 +492,7 @@ async function initAllowlist() {
         // A My Filters export, or any file with a line that is not a site, is
         // refused whole: `shop.example##.ad` used to allowlist shop.example,
         // and a filter file's bare hostnames are block rules (import-export.js).
-        const parsed = parseAllowlistImport(text);
+        const parsed = await readAllowlistImport(text);
         if (parsed.refused) {
           const refusal = parsed.refused === 'not-sites'
             ? describeNonSiteLines(file.name, parsed.lines)
@@ -513,7 +520,7 @@ async function initAllowlist() {
         // The SW merges against its authoritative state; a read-then-replace
         // here could wipe the allowlist if the read raced a SW restart.
         const res = await call('ADD_ALLOWLIST_DOMAINS', { domains: imported });
-        const merged = normalizeAllowlist(res?.allowlist || []);
+        const merged = await shownAllowlist(res?.allowlist || []);
         const addedCount = Math.max(0, merged.length - current.length);
 
         await renderAllowlist(merged);
@@ -538,14 +545,14 @@ async function initAllowlist() {
 // Throws on failure — callers must not treat "could not read" as "empty".
 async function fetchAllowlist() {
   const resp = await call('GET_ALLOWLIST');
-  return normalizeAllowlist(Array.isArray(resp) ? resp : []);
+  return shownAllowlist(Array.isArray(resp) ? resp : []);
 }
 
 async function renderAllowlist(allowlistOverride) {
   let allowlist;
   try {
     allowlist = Array.isArray(allowlistOverride)
-      ? normalizeAllowlist(allowlistOverride)
+      ? await shownAllowlist(allowlistOverride)
       : await fetchAllowlist();
   } catch (err) {
     // Keep whatever is currently rendered rather than showing a false empty.

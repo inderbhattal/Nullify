@@ -1,17 +1,22 @@
 /**
- * scriptlet-channel.js — `windowMayBePrepared`: could another window of this
- * origin have reached into this one before our document_start scripts ran?
+ * left-to-worker.js — which documents the document-start path does not serve.
  *
- * The document-start channel stands on "no page script has run here yet". A
- * same-origin window that already exists — a parent, a sibling frame, an
- * opener — can make that false, so every party of the channel asks this
- * before it says a word, and stays silent when the answer is yes.
+ * `leftToWorker`: every party of the channel asks it before it says a word,
+ * and stays silent when the answer is yes. The path serves top-level documents
+ * only; a frame, a prerendering document and a window another same-origin
+ * window could have prepared are left to the worker's own injection.
+ *
+ * `windowMayBePrepared`: could another window of this origin have reached
+ * into this one before our document_start scripts ran? The channel stands on
+ * "no page script has run here yet", and a same-origin window that already
+ * exists — an opener, and for a frame a parent or a sibling — can make that
+ * false.
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { otherWindow } from '../../tests/helpers/fake-worlds.mjs';
-import { windowMayBePrepared } from './scriptlet-channel.js';
+import { leftToWorker, windowMayBePrepared } from './left-to-worker.js';
 
 const same = (...children) => otherWindow({ sameOrigin: true, children });
 const cross = (...children) => otherWindow({ sameOrigin: false, children });
@@ -128,4 +133,65 @@ test('only what a cross-origin window lets anyone read is touched on another win
   assert.equal(windowMayBePrepared(me), false);
   const allowed = new Set(['location', 'length', '0', '1', '2']);
   assert.deepEqual([...touched].filter((key) => !allowed.has(key)), [], 'nothing else is read off another window');
+});
+
+// ---------------------------------------------------------------------------
+// leftToWorker: top-level documents only
+// ---------------------------------------------------------------------------
+
+test('a top-level document that nobody opened is served', () => {
+  const win = self();
+  win.document = {};
+  assert.equal(leftToWorker(win), false);
+});
+
+test('a frame is left to the worker, without a look at any other window', () => {
+  // Whatever stands around it: nothing but its own `top` is read, and that
+  // only to see that it is another window.
+  const untouchable = new Proxy({}, {
+    get() { throw new Error('another window was touched'); },
+    has() { throw new Error('another window was touched'); },
+    ownKeys() { throw new Error('another window was touched'); },
+  });
+  const win = { length: 0, document: {} };
+  for (const key of ['parent', 'opener']) {
+    Object.defineProperty(win, key, { get() { throw new Error(`${key} was read`); } });
+  }
+  win.top = untouchable;
+  assert.equal(leftToWorker(win), true);
+});
+
+test('a frame is left to the worker even alone among windows it cannot read', () => {
+  const win = self();
+  win.document = {};
+  under(win, cross(win));
+  assert.equal(windowMayBePrepared(win), false, 'nobody could have prepared it');
+  assert.equal(leftToWorker(win), true, 'and still: frames are not served in this release');
+});
+
+test('a document that is being prerendered is left to the worker', () => {
+  const win = self();
+  win.document = { prerendering: true };
+  assert.equal(leftToWorker(win), true);
+  win.document = { prerendering: false };
+  assert.equal(leftToWorker(win), false);
+});
+
+test('a top-level window with an opener it can read is left to the worker; with one it cannot, it is served', () => {
+  const opened = self();
+  opened.document = {};
+  opened.opener = same();
+  assert.equal(leftToWorker(opened), true);
+  opened.opener = cross();
+  assert.equal(leftToWorker(opened), false);
+});
+
+test('a world that will not say where it sits, or has no window at all, is left to the worker', () => {
+  const win = self();
+  Object.defineProperty(win, 'top', { get() { throw new Error('no'); } });
+  assert.equal(leftToWorker(win), true);
+  assert.equal(leftToWorker({}), true);
+  const noDocument = self();
+  Object.defineProperty(noDocument, 'document', { get() { throw new Error('no'); } });
+  assert.equal(leftToWorker(noDocument), true);
 });

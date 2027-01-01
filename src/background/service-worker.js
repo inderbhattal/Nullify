@@ -281,7 +281,8 @@ let docStartRecordKnown = false;
 let docStartHandsOverThisLife = false;
 
 /**
- * `docStartScriptlets` — which way does a frame get its scriptlets?
+ * `docStartScriptlets` — which way does a top-level document get its
+ * scriptlets? (A frame is always injected: see GET_INIT_DATA.)
  *
  * true: in the GET_INIT_DATA reply, for the registered boot to run, with
  * SCRIPTLETS_UNDELIVERED as the fallback. false: the worker injects them
@@ -5586,12 +5587,20 @@ async function handleMessage(message, sender) {
 
       const isTopFrame = (sender.frameId || 0) === 0;
 
-      // `docStartScriptlets` — with the flag on the specs travel in this reply
-      // and the content script hands them to the registered boot: no
-      // executeScript, and the reply no longer waits behind five of them. The
-      // same holds while a boot may still be registered although the flag is
-      // not on (`docStartHandsOver`).
-      const docStart = await docStartHandsOver();
+      // `docStartScriptlets` — with the flag on the specs of a top-level
+      // document travel in this reply and the content script hands them to
+      // the registered boot: no executeScript, and the reply no longer waits
+      // behind five of them. The same holds while a boot may still be
+      // registered although the flag is not on (`docStartHandsOver`).
+      //
+      // Top-level documents only. The pair and the tables are registered with
+      // `allFrames: false`, and each of them does nothing in a frame even
+      // where a registration says otherwise (src/shared/left-to-worker.js). So
+      // a frame holds no boot that could have run anything: it is injected
+      // right here, exactly as without the flag, its reply carries no
+      // `scriptlets` field, and nothing is asked about what is registered on
+      // its account.
+      const docStart = isTopFrame && (await docStartHandsOver());
       let handedOver = '';
 
       if (!isAllowed && sender.tab?.id) {
@@ -5869,7 +5878,9 @@ async function handleMessage(message, sender) {
       // `payload.ran` is what the frame's boot says it had already run from
       // tables. Those specs are left out, by their encoded form; the list can
       // take specs away from the injection and can add nothing to it.
-      if (!sender.tab?.id || !(await docStartHandsOver())) return { ok: false };
+      // Top-level documents only: a frame was injected when it asked, and has
+      // no relay whose delivery could have failed.
+      if (!sender.tab?.id || (sender.frameId || 0) !== 0 || !(await docStartHandsOver())) return { ok: false };
       const ranEarly = earlyRunFromReport(payload);
       // Not known what ran: inject nothing rather than run a spec twice.
       if (ranEarly === null) return { ok: true };

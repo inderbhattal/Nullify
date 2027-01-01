@@ -15,8 +15,8 @@ import assert from 'node:assert/strict';
 import { makeDocument, makeWorld, otherWindow, settle } from '../../tests/helpers/fake-worlds.mjs';
 import {
   GREETING, ROLE_BOOT, ROLE_RELAY, ROLE_TABLE, earlyNoticeName, partnerName,
-  windowMayBePrepared as realmMayBePrepared,
 } from '../shared/scriptlet-channel.js';
+import { leftToWorker as realmMayBePrepared } from '../shared/left-to-worker.js';
 import { startBoot } from './boot-channel.js';
 
 globalThis.window = globalThis;
@@ -417,7 +417,7 @@ test('a window another same-origin window could have prepared gets no channel at
   for (const [what, around, declined] of [
     ['a top window that nobody opened', {}, false],
     ['a frame under a same-origin top', { top: sameOriginWindow(), parent: sameOriginWindow() }, true],
-    ['a frame whose top and parent are cross-origin', { top: crossOriginWindow(), parent: crossOriginWindow() }, false],
+    ['a frame whose top and parent are cross-origin', { top: crossOriginWindow(), parent: crossOriginWindow() }, true],
     ['a same-origin parent below a cross-origin top', { top: crossOriginWindow(), parent: sameOriginWindow() }, true],
     ['a window with a same-origin opener', { opener: sameOriginWindow() }, true],
     ['a window with a cross-origin opener', { opener: crossOriginWindow() }, false],
@@ -462,7 +462,7 @@ test('a window that will not say where it sits is treated as prepared', () => {
   const world = makeWorld(makeDocument());
   Object.defineProperty(world, 'top', { get() { throw new Error('no'); } });
   assert.equal(realmMayBePrepared(world), true);
-  assert.equal(realmMayBePrepared({}), false, 'a world with no window tree at all is a test harness, not a frame');
+  assert.equal(realmMayBePrepared({}), true, 'and so is a world with no window at all');
 });
 
 test('an unreadable table delivery is ignored, and a table\'s second delivery too', () => {

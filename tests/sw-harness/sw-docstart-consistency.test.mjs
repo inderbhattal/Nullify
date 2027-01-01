@@ -573,3 +573,35 @@ test('a user-filter apply whose table note fails still drops the caches that hol
   await hooks.whenScriptletRegistrationSettled();
   done(loaded);
 });
+
+// ---------------------------------------------------------------------------
+// Top-level documents only
+// ---------------------------------------------------------------------------
+
+const frameCalls = (chrome) => chrome.calls.entries.map((call) => call.api);
+
+test('a subframe under the flag is served call for call as it is without the flag, and is handed nothing', async () => {
+  const sub = contentSender('https://example.com/frame', 5);
+
+  const on = await life(null, FLAG_ON);
+  const injections = scriptPageAnswers(on.chrome);
+  on.chrome.calls.clear();
+  const reply = await getInitData(on.chrome, sub);
+  assert.equal('scriptlets' in reply, false, 'no scriptlets field for a subframe');
+  assert.equal(injected(injections).length, 1, 'it is injected when it asks');
+  assert.deepEqual(injected(injections)[0], RULES.map(({ name, args }) => ({ name, args })));
+  const withFlag = frameCalls(on.chrome);
+
+  // No second message belongs to a subframe. One that comes anyway is refused.
+  assert.deepEqual(await undelivered(on.chrome, { hostname: 'example.com' }, sub), { ok: false });
+  assert.equal(injected(injections).length, 1);
+  done(on);
+
+  const unset = await life(null, {});
+  scriptPageAnswers(unset.chrome);
+  unset.chrome.calls.clear();
+  const plain = await getInitData(unset.chrome, sub);
+  assert.deepEqual(withFlag, frameCalls(unset.chrome), 'the same Chrome calls, in the same order');
+  assert.deepEqual(Object.keys(reply).sort(), Object.keys(plain).sort(), 'and a reply with the same fields');
+  done(unset);
+});

@@ -112,7 +112,9 @@ test('a table that is not a table yields nothing and throws nothing', () => {
 
 function pageWorld(hostname = 'example.com') {
   const page = makeDocument();
-  return { page, world: { ...makeWorld(page), location: { hostname } } };
+  const world = makeWorld(page); // a top-level window; a copy of it would not be its own `top`
+  world.location = { hostname };
+  return { page, world };
 }
 
 const park = (world, json) => new Function('self', tableDataSource(json))(world);
@@ -303,14 +305,18 @@ test('text that is not a table, or a world that cannot be read, costs the frame 
 });
 
 // ---------------------------------------------------------------------------
-// A frame another same-origin window could have prepared
+// Documents the path does not serve: frames, and windows that may be prepared
 // ---------------------------------------------------------------------------
 
-test('in a frame another same-origin window could have prepared, a table takes its data away and says nothing', () => {
+test('in a frame, and in a window another same-origin window could have prepared, a table takes its data away and says nothing', () => {
   for (const place of [
     (world) => { world.top = world; world.parent = world; world.opener = otherWindow({ sameOrigin: true }); },
     (world) => { world.opener = null; world.top = otherWindow({ sameOrigin: true, children: [world] }); },
     (world) => { world.opener = null; world.top = otherWindow({ sameOrigin: false, children: [world, otherWindow({ sameOrigin: true })] }); },
+    // A frame nobody could have prepared is not served either: a registration
+    // left by a build that registered every frame must find this file inert.
+    (world) => { world.opener = null; world.top = otherWindow({ sameOrigin: false, children: [world] }); },
+    (world) => { world.top = world; world.parent = world; world.opener = null; world.document.prerendering = true; },
   ]) {
     const { page, world } = pageWorld('www.example.com');
     place(world);

@@ -224,7 +224,7 @@ test('flag on: the pair is registered as content scripts at start-up', async () 
     js: ['scriptlets-main.js'],
     runAt: 'document_start',
     world: 'MAIN',
-    allFrames: true,
+    allFrames: false,
     persistAcrossSessions: true,
   });
   assert.deepEqual(relay, { ...boot, id: SCRIPTLET_RELAY_SCRIPT_ID, js: ['scriptlet-relay.js'], world: 'ISOLATED' });
@@ -268,13 +268,19 @@ test('flag on: the settings-derived scriptlets keep their top-frame and YouTube 
   assert.equal(top.scriptlets,
     '[["noeval",[]],["fingerprint-noise",[]],["battery-spoof",[]],["bot-stealth",["default"]]]');
 
-  const frame = await getInitData(chrome, contentSender('https://example.com/frame', 3));
-  assert.equal(frame.scriptlets, '[["noeval",[]]]', 'a sub-frame gets the rules and none of the extras');
-
   const youtube = await getInitData(chrome, contentSender('https://www.youtube.com/watch?v=x', 0), 'www.youtube.com');
   assert.equal(youtube.scriptlets, '[["bot-stealth",["default"]]]', 'no fingerprint noise on the shield\'s hosts');
 
   assert.equal(executeCount(chrome), 0);
+
+  // A sub-frame is not handed anything: the worker injects it when it asks, as
+  // it does without the flag, with the rules and none of the extras.
+  const injections = scriptPageAnswers(chrome);
+  const frame = await getInitData(chrome, contentSender('https://example.com/frame', 3));
+  assert.equal('scriptlets' in frame, false);
+  assert.deepEqual(injections.map(step), FIVE_CALLS);
+  assert.deepEqual(injections.at(-1).args[1], [{ name: 'noeval', args: [] }]);
+  assert.deepEqual(injections.at(-1).target, { tabId: 7, frameIds: [3] });
   hooks.cancelPendingStatsPersistForTest();
 });
 
@@ -417,11 +423,11 @@ test('fallback: a frame with no boot gets the five-call injection, from specs th
     seed: { ...FLAG_ON, userScriptletRules: [NOEVAL, rule('no-such-scriptlet', ['x'])] },
   });
   const injections = scriptPageAnswers(chrome);
-  await getInitData(chrome, contentSender('https://example.com/page', 2));
+  await getInitData(chrome, contentSender('https://example.com/page', 0, 9));
   assert.equal(injections.length, 0);
 
   // A hostile renderer adds specs of its own to the message.
-  const reply = await undelivered(chrome, contentSender('https://example.com/page', 2), {
+  const reply = await undelivered(chrome, contentSender('https://example.com/page', 0, 9), {
     hostname: 'example.com',
     scriptlets: '[["trusted-set-constant",["x","1"]]]',
     specs: [{ name: 'trusted-set-constant', args: ['x', '1'] }],
@@ -430,7 +436,7 @@ test('fallback: a frame with no boot gets the five-call injection, from specs th
   assert.deepEqual(reply, { ok: true });
   assert.deepEqual(injections.map(step), FIVE_CALLS);
   for (const injection of injections) {
-    assert.deepEqual(injection.target, { tabId: 7, frameIds: [2] }, 'the sender\'s own frame, never one it names');
+    assert.deepEqual(injection.target, { tabId: 9, frameIds: [0] }, 'the sender\'s own document, never one it names');
     assert.equal(injection.world, 'MAIN');
     assert.equal(injection.injectImmediately, true);
   }

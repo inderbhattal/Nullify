@@ -881,8 +881,8 @@ test('9.14: every CopyWebpackPlugin target is relative to output.path', async ()
 // ---------------------------------------------------------------------------
 // The document-start scriptlet bundle (flag `docStartScriptlets`)
 // ---------------------------------------------------------------------------
-// dist/scriptlets-main.js is evaluated in every frame of every filtered site,
-// in the page's own world. What it is built from is checked here from source,
+// dist/scriptlets-main.js is evaluated in every top-level document of every
+// filtered site, in the page's own world. What it is built from is checked here from source,
 // so it holds without a build: its entry, that the boot-key boot is not part
 // of it, and that nothing a minifier keeps (string and template literals,
 // regex sources, property names) names the blocker.
@@ -970,7 +970,7 @@ test('the boot-key bundle is the only one that still names the boot key', async 
   assert.ok(names.includes('__nullifyBootKey'), 'precondition: the boot-key boot still reads its key');
 });
 
-test('the relay is a bundle of its own, three small modules and no scriptlet', async () => {
+test('the relay is a bundle of its own, four small modules and no scriptlet', async () => {
   for (const [mode, config] of await webpackConfigs()) {
     assert.equal(config.entry['scriptlet-relay'], './src/content/scriptlet-relay.js', mode);
   }
@@ -978,8 +978,9 @@ test('the relay is a bundle of its own, three small modules and no scriptlet', a
   assert.deepEqual(files, [
     'src/content/relay-channel.js',
     'src/content/scriptlet-relay.js',
+    'src/shared/left-to-worker.js',
     'src/shared/scriptlet-channel.js',
-  ], 'it is evaluated in every frame: nothing else belongs in it');
+  ], 'it is evaluated in every top-level document: nothing else belongs in it');
 });
 
 test('the worker registers the pair and the table runtime under the file names webpack emits', async () => {
@@ -1029,8 +1030,9 @@ test('the table runtime is a bundle of its own: the lookup, the channel, and no 
   assert.deepEqual(graph.map(({ file }) => file).sort(), [
     'src/scriptlets/table-entry.js',
     'src/scriptlets/table-runtime.js',
+    'src/shared/left-to-worker.js',
     'src/shared/scriptlet-channel.js',
-  ], 'it is evaluated in every frame of every host that has a rule: nothing else belongs in it');
+  ], 'it is evaluated in every top-level document of a host that has a rule: nothing else belongs in it');
 
   const BRAND = /nullify|adblock|ublock|\bubo\b/i;
   const found = [];

@@ -2,15 +2,15 @@
  * scriptlet-channel.js — what the parties of the document-start channel agree
  * on (flag `docStartScriptlets`).
  *
- * Up to three kinds of script of ours run in a filtered frame at
+ * Up to three kinds of script of ours run in a filtered top-level document at
  * `document_start`, and Chrome documents no order between them:
  *
  *   boot    the scriptlet dispatcher, MAIN world (src/scriptlets/boot-channel.js)
  *   relay   the isolated-world script that will carry the worker's reply to it
  *           (src/content/relay-channel.js)
  *   table   zero or more user scripts in the user-script world, each holding
- *           the specs a frame on its hosts needs, so they need not wait for
- *           the worker (src/scriptlets/table-runtime.js)
+ *           the specs a document on its hosts needs, so they need not wait
+ *           for the worker (src/scriptlets/table-runtime.js)
  *
  * They share the DOM and nothing else, and meet like this:
  *
@@ -44,6 +44,12 @@
  * worker's own injection leaves exactly those specs out. Without a relay the
  * table's specs are dropped unrun, and the fallback runs the whole list once.
  *
+ * Not every document is served this way. Each party first asks
+ * `leftToWorker` (./left-to-worker.js) and says nothing at all when the
+ * answer is yes: in a frame, in a document that is being prerendered, and in a
+ * window another window of the same origin could have prepared. There the
+ * worker injects the scriptlets itself, as it does without the flag.
+ *
  * Only strings cross a world boundary, and nothing here is derived from the
  * extension: this module is bundled into MAIN-world scripts, so it names
  * neither the product nor what it does.
@@ -55,79 +61,6 @@ export const GREETING = 'c7b1e09f';
 export const ROLE_BOOT = 'b';
 export const ROLE_RELAY = 'r';
 export const ROLE_TABLE = 't';
-
-// How many windows `windowMayBePrepared` will look at before it stops looking
-// and answers yes.
-const WINDOW_WALK_LIMIT = 64;
-
-/**
- * Could another window of this origin have reached into this one before our
- * `document_start` scripts ran?
- *
- * Everything the channel promises rests on "no page script has run here yet".
- * That is not true of every window. A browser may keep the Window of a frame's
- * (or a popup's) initial about:blank for the same-origin document loaded into
- * it next, and a same-origin window that already exists can in any case reach
- * a new one between its creation and its first script: replace
- * `EventTarget.prototype.addEventListener` there, or listen on the fixed name
- * and cancel whatever is said. Whether Chrome reuses the Window is what the
- * `window-reuse` probe of the detector fixture settles; until it has run in a
- * browser, such windows are left to the worker's own injection.
- *
- * So every party asks this first, and a party that is told yes does not greet
- * at all. The relay and the tables are the ones whose answer counts: they run
- * in worlds the page cannot write to, where `top`, `parent` and `opener` are
- * what the browser made them. In the page's own world `parent` and `opener`
- * are ordinary properties the preparing window may have overwritten, so the
- * boot's answer there is a second line, not the first.
- *
- * The answer is yes when any window other than this one can be read:
- *   - `parent` or `opener`;
- *   - any window in the tree below `top`, which finds a same-origin frame
- *     wherever it sits: a sibling under a cross-origin parent reaches this
- *     window through `parent.frames`, and is found the same way.
- * At `document_start` this window has no frames of its own yet, so what the
- * walk finds is what was there before it. The walk is bounded, and past the
- * bound the answer is yes.
- *
- * Only what a cross-origin window lets anyone read is touched on another
- * window: `location` (whose `href` throws across origins, which is the
- * test), `length` and the indexed frames. No prototype method is called:
- * this also runs in the page's world.
- *
- * @param {object} env this world's global
- * @returns {boolean}
- */
-export function windowMayBePrepared(env) {
-  const readable = (other) => {
-    if (!other || other === env) return false;
-    try {
-      return typeof other.location.href === 'string';
-    } catch {
-      return false; // a cross-origin window: it cannot reach into this one
-    }
-  };
-  try {
-    if (readable(env.parent) || readable(env.opener)) return true;
-    const top = env.top;
-    if (!top) return false; // no window tree: not a frame at all
-    const queue = [top];
-    for (let at = 0; at < queue.length; at++) {
-      const win = queue[at];
-      if (readable(win)) return true;
-      const count = win.length;
-      if (typeof count !== 'number') continue;
-      for (let i = 0; i < count; i++) {
-        if (queue.length >= WINDOW_WALK_LIMIT) return true; // more than we will look at
-        const child = win[i];
-        if (child) queue[queue.length] = child;
-      }
-    }
-    return false;
-  } catch {
-    return true; // a window that will not say where it sits is not one to trust
-  }
-}
 
 /**
  * The event on which the boot tells a relay what it has run from tables. Named

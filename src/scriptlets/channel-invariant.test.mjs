@@ -76,7 +76,8 @@ async function play({
   const page = makeDocument();
   current = { page, counts: new Map() };
   const main = makeWorld(page); // the boot's world: the page's own
-  const user = { ...makeWorld(page), location: { hostname: HOST } }; // the tables': the user-script world
+  const user = makeWorld(page); // the tables': the user-script world
+  user.location = { hostname: HOST };
   const isolated = makeWorld(page); // the relay's
   // Where this window sits among others, as each world sees it.
   if (around) around({ main, user, isolated, page });
@@ -308,6 +309,33 @@ test('a prepared window, even one the page hides from its own world: everything 
         }
         assert.ok(!page.listenedTypes().includes(GREETING), `still listening on the fixed name: ${where}`);
       }
+    }
+  }
+});
+
+// ---------------------------------------------------------------------------
+// A frame
+// ---------------------------------------------------------------------------
+
+test('a frame: no party says a word, and the worker runs everything once', async () => {
+  // Whatever is registered there (an earlier build registered every frame),
+  // each of the three files finds that it is not in a top-level window.
+  const around = ({ main, user, isolated }) => {
+    for (const world of [main, user, isolated]) {
+      world.top = otherWindow({ sameOrigin: false, children: [world] });
+    }
+  };
+  for (const parties of subsets(['B', 'R', 'T1', 'T2'])) {
+    for (const order of permutations(parties)) {
+      const where = order.join(' ') || '(nothing)';
+      const { counts, early, taken, page } = await play({ order, around });
+      assert.equal(taken, false, where);
+      assert.equal(early.size, 0, where);
+      for (const spec of FULL) {
+        assert.equal(counts.get(label(spec)) || 0, 1, `${label(spec)} ran ${counts.get(label(spec)) || 0} times: ${where}`);
+      }
+      assert.equal(page.dispatched.length, 0, `something was said in a frame: ${where}`);
+      assert.deepEqual(page.listenedTypes(), [], where);
     }
   }
 });

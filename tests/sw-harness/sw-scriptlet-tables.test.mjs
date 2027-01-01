@@ -96,7 +96,7 @@ test('flag on: the index and the user\'s rules are registered as tables, off the
     assert.equal(typeof script.js[0].code, 'string');
     assert.equal(script.world, 'USER_SCRIPT', 'a table never enters the page\'s own world');
     assert.equal(script.runAt, 'document_start');
-    assert.equal(script.allFrames, true);
+    assert.equal(script.allFrames, false, 'top-level documents only');
     assert.deepEqual(script.excludeMatches, SHIELD, 'the shield\'s hosts keep the late path');
   }
 

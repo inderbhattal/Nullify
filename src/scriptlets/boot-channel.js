@@ -10,13 +10,14 @@
  *     `EventTarget.prototype.removeEventListener` or the `detail` getter is
  *     neither obeyed nor handed one of our objects.
  *   - "Before a page script exists" is not true of every window. Another
- *     window of the same origin — a parent frame, a sibling, an opener — may
- *     have reached into this one before it loaded, and then nothing captured
- *     here can be trusted (`windowMayBePrepared`, in scriptlet-channel.js).
- *     The relay and the tables decide that, from worlds the page cannot write
- *     to, and stay silent in such a window: the frame is then served by the
- *     worker's own injection, as every frame was before this path existed.
- *     The boot asks the same question and declines too, as a second line: in
+ *     window of the same origin may have reached into this one before it
+ *     loaded, and then nothing captured here can be trusted. So the path
+ *     serves top-level documents only, and not one whose opener could have
+ *     prepared it (`leftToWorker`, in src/shared/left-to-worker.js). The
+ *     relay and the tables decide that, from worlds the page cannot write to,
+ *     and stay silent elsewhere: such a document is served by the worker's
+ *     own injection, as every document was before this path existed. The
+ *     boot asks the same question and declines too, as a second line: in
  *     this world the answer can have been tampered with.
  *   - It adds no property to the global and no node or attribute to the DOM.
  *   - It listens on the fixed name only until the document's first DOM
@@ -43,8 +44,8 @@
 
 import {
   GREETING, ROLE_BOOT, ROLE_RELAY, ROLE_TABLE, earlyNoticeName, partnerName, randomChannelName,
-  windowMayBePrepared,
 } from '../shared/scriptlet-channel.js';
+import { leftToWorker } from '../shared/left-to-worker.js';
 
 // Language natives, taken from this realm as the bundle loads.
 const ReflectApply = Reflect.apply;
@@ -72,7 +73,7 @@ export function startBoot(env, run) {
   try {
     doc = env.document;
     if (!doc) return;
-    if (windowMayBePrepared(env)) return;
+    if (leftToWorker(env)) return;
     const targetProto = env.EventTarget.prototype;
     addListener = targetProto.addEventListener;
     removeListener = targetProto.removeEventListener;

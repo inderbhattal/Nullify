@@ -88,7 +88,7 @@ test('flag on: both scripts are registered in one call, as a pair', async () => 
     js: ['dist/scriptlets-main.js'],
     runAt: 'document_start',
     world: 'MAIN',
-    allFrames: true,
+    allFrames: false, // top-level documents only: the worker injects every frame itself
     persistAcrossSessions: true,
   });
   assert.deepEqual(relay, { ...boot, id: SCRIPTLET_RELAY_SCRIPT_ID, js: ['dist/scriptlet-relay.js'], world: 'ISOLATED' });
@@ -435,8 +435,8 @@ test('tables, first sync: everything is compiled and registered, with a record o
     js: [{ code: LIST_0.code }, { file: 'dist/scriptlet-table.js' }, { code: TABLE_CLEANUP_SOURCE }],
     runAt: 'document_start',
     world: 'USER_SCRIPT',
-    allFrames: true,
-  }, 'in the user-script world: a table never enters the page\'s realm');
+    allFrames: false,
+  }, 'in the user-script world: a table never enters the page\'s realm; and in top-level documents only');
 
   const stamp = chrome._userScripts._registered.get(SCRIPTLET_TABLE_STAMP_ID);
   assert.deepEqual(stamp.matches, ['*://stamp.invalid/*'], 'a host that cannot exist: the record never runs');
@@ -1164,4 +1164,64 @@ test('a change to the rules that cannot be put on record is not swallowed, and i
   assert.deepEqual(second.ctx.loads, ['all']);
   assert.deepEqual(tableIds(chrome), [LIST_0.id, LIST_1B.id, USER.id].sort());
   assert.equal(stampOf(chrome).src, store.value.src);
+});
+
+// ---------------------------------------------------------------------------
+// Top-level documents only: what an earlier build registered for every frame
+// ---------------------------------------------------------------------------
+
+test('a pair registered for every frame is replaced, both scripts together, on the first sync', async () => {
+  const chrome = makeChromeStub();
+  const { registration } = setup({ chrome });
+  await chrome.scripting.registerContentScripts(
+    registration._buildRegistrations().map((script) => ({ ...script, allFrames: true }))
+  );
+  recordOn(chrome).value = { pair: true };
+  chrome.calls.clear();
+
+  await registration.sync();
+  assert.deepEqual(scriptingCalls(chrome),
+    ['getRegisteredContentScripts', 'unregisterContentScripts', 'registerContentScripts']);
+  for (const script of registered(chrome)) assert.equal(script.allFrames, false, script.id);
+
+  chrome.calls.clear();
+  await setup({ chrome }).registration.sync();
+  assert.deepEqual(scriptingCalls(chrome), ['getRegisteredContentScripts'], 'and then it is the steady state');
+});
+
+test('tables registered for every frame are replaced whole on the first sync, though rules and exclusions are as their stamp says', async () => {
+  const chrome = makeChromeStub();
+  await setupTables({ chrome }).registration.syncTables();
+  // As an earlier build left them: in every frame, under a stamp that does not
+  // say which frames its tables run in.
+  for (const id of tableIds(chrome)) chrome._userScripts._registered.get(id).allFrames = true;
+  const { frames, ...asItWas } = stampOf(chrome);
+  assert.equal(frames, 'top');
+  chrome._userScripts._registered.get(SCRIPTLET_TABLE_STAMP_ID).js = [{ code: `/*${JSON.stringify(asItWas)}*/` }];
+  chrome.calls.clear();
+
+  const second = setupTables({ chrome });
+  await second.registration.syncTables();
+  assert.deepEqual(userScriptCalls(chrome), ['getScripts', 'unregister', 'register', 'register']);
+  for (const id of tableIds(chrome)) assert.equal(chrome._userScripts._registered.get(id).allFrames, false, id);
+  assert.equal(stampOf(chrome).frames, 'top');
+  assert.deepEqual(second.ctx.errors, []);
+
+  chrome.calls.clear();
+  await setupTables({ chrome }).registration.syncTables();
+  assert.deepEqual(userScriptCalls(chrome), ['getScripts'], 'and then it is the steady state');
+});
+
+test('tables removed because they could not be kept right say which frames too: no second attempt on that account', async () => {
+  const chrome = makeChromeStub();
+  const first = setupTables({ chrome });
+  first.ctx.failLoad = new Error('IndexedDB is gone');
+  await first.registration.syncTables();
+  assert.equal(stampOf(chrome).dropped, true);
+  assert.equal(stampOf(chrome).frames, 'top');
+
+  chrome.calls.clear();
+  const second = setupTables({ chrome });
+  await second.registration.syncTables();
+  assert.deepEqual(userScriptCalls(chrome), ['getScripts']);
 });

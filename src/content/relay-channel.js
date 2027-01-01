@@ -26,26 +26,28 @@
 
 import {
   EARLY_RUN_MAX_CHARS, EARLY_RUN_MAX_ENTRIES, GREETING, RELAY_HOOK, ROLE_BOOT, ROLE_RELAY,
-  earlyNoticeName, partnerName, randomChannelName, windowMayBePrepared,
+  earlyNoticeName, partnerName, randomChannelName,
 } from '../shared/scriptlet-channel.js';
+import { leftToWorker } from '../shared/left-to-worker.js';
 
 /**
  * Greet the boot and wait for it within `document_start`.
  *
  * @param {object} env This world's global.
- * @returns {{ deliver: (payload: string) => boolean, ranEarly: () => string[]|null }}
+ * @returns {{ deliver: (payload: string) => boolean, ranEarly: () => string[]|null }|null}
+ *   null: this is not a document the path serves, and there is no relay in it
  */
 export function startRelay(env) {
-  // A window another same-origin window could have prepared: whatever answers
-  // a greeting there may be the page, which could then take the delivery and
-  // leave the frame with no scriptlet at all. Say nothing. Nothing is ever
-  // "taken", so the content script always asks the worker to inject, and no
-  // table reaches a boot here either (they decline the same way), so nothing
-  // can have run early. This world is the one to ask: the page cannot rewrite
+  // Not a document this path serves (left-to-worker.js): a frame, a document
+  // that is being prerendered, or a window another same-origin window could
+  // have prepared, where whatever answers a greeting may be the page, which
+  // could then take the delivery and leave the document with no scriptlet at
+  // all. There is no relay here: nothing is said, nothing is listened for and
+  // no hook is left. No table reaches a boot here either (they ask the same
+  // question), so nothing can have run early, and the worker injects such a
+  // document itself. This world is the one to ask: the page cannot rewrite
   // `top`, `parent` or `opener` in it.
-  if (windowMayBePrepared(env)) {
-    return { deliver: () => false, ranEarly: () => [] };
-  }
+  if (leftToWorker(env)) return null;
   const doc = env.document;
   const own = randomChannelName(env.crypto);
   const noticeName = earlyNoticeName(own);
@@ -149,7 +151,9 @@ export function startRelay(env) {
  * called. It answers `true` when a boot took the specs, and otherwise
  * `{ ran }`: what a boot had already run from tables (null if that is not
  * known). The page's world cannot see it. If the relay cannot start, no hook
- * is left, and the content script reports the specs undelivered.
+ * is left, and the content script reports the specs undelivered. In a document
+ * the path does not serve there is no relay and no hook either: the worker
+ * injects it without being asked twice.
  *
  * @param {object} env This world's global.
  */
@@ -160,6 +164,7 @@ export function installRelayHook(env) {
   } catch {
     return;
   }
+  if (relay === null) return;
   Object.defineProperty(env, RELAY_HOOK, {
     configurable: true,
     enumerable: false,

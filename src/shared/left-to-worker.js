@@ -1,0 +1,129 @@
+/**
+ * left-to-worker.js — which documents the document-start path does not serve
+ * (flag `docStartScriptlets`).
+ *
+ * Every script of ours that runs at `document_start` asks `leftToWorker`
+ * before it does anything else, and does nothing more when the answer is yes:
+ * no greeting, no listener, no delivery. Such a document gets its scriptlets
+ * from the worker's own injection, at the time and in the way every document
+ * does without the flag.
+ *
+ * The module is bundled into MAIN-world scripts, so it names neither the
+ * product nor what it does, and all it does is read properties.
+ */
+
+// How many windows `windowMayBePrepared` will look at before it stops looking
+// and answers yes.
+const WINDOW_WALK_LIMIT = 64;
+
+/**
+ * Is this document left to the worker's own injection?
+ *
+ * The document-start path serves top-level documents only, in this release:
+ *
+ *   - A frame is left to the worker. Its window can be reached before a
+ *     `document_start` script runs in it by its parent, by a sibling, by any
+ *     window of its origin that holds a handle to it, in more ways than can
+ *     be told from inside; and a frame that is declined after the fact gets
+ *     its scriptlets later under the flag than without it. So a frame is not
+ *     asked anything. Nothing but this window's own `top` is read to tell:
+ *     a page cannot redefine `top`, not even in its own world.
+ *   - A document that is being prerendered is left to the worker. The worker
+ *     tells a frame from a top-level document by the frame id Chrome gives
+ *     it, and Chrome is documented to give a prerendered document another id
+ *     than the top-level one until it is activated. The two sides have to
+ *     agree, or the worker would inject beside a boot that has already run.
+ *     Declining here agrees with the worker whichever id it sees, because the
+ *     content script says so as well.
+ *   - A top-level window that another window of its origin could have
+ *     prepared is left to the worker (`windowMayBePrepared`, below).
+ *
+ * The relay and the tables are the ones whose answer counts: they run in
+ * worlds a page cannot write to. The content script, in the relay's world,
+ * asks the same question, so the worker and the page never disagree about
+ * which way a document is served.
+ *
+ * @param {object} env this world's global
+ * @returns {boolean}
+ */
+export function leftToWorker(env) {
+  try {
+    if (env.top !== env) return true;
+    const doc = env.document;
+    if (!doc || doc.prerendering === true) return true;
+  } catch {
+    return true; // a world that will not say where it sits is not one to serve
+  }
+  return windowMayBePrepared(env);
+}
+
+/**
+ * Could another window of this origin have reached into this one before our
+ * `document_start` scripts ran?
+ *
+ * Everything the channel promises rests on "no page script has run here yet".
+ * That is not true of every window. A browser may keep the Window of a frame's
+ * (or a popup's) initial about:blank for the same-origin document loaded into
+ * it next, and a same-origin window that already exists can in any case reach
+ * a new one between its creation and its first script: replace
+ * `EventTarget.prototype.addEventListener` there, or listen on the fixed name
+ * and cancel whatever is said. Whether Chrome reuses the Window is what the
+ * `window-reuse` probe of the detector fixture settles; until it has run in a
+ * browser, such windows are left to the worker's own injection.
+ *
+ * So every party asks this first (through `leftToWorker`), and a party that
+ * is told yes does not greet at all. The relay and the tables are the ones
+ * whose answer counts: they run in worlds the page cannot write to, where
+ * `top`, `parent` and `opener` are what the browser made them. In the
+ * page's own world `parent` and `opener` are ordinary properties the
+ * preparing window may have overwritten, so the boot's answer there is a
+ * second line, not the first.
+ *
+ * The answer is yes when any window other than this one can be read:
+ *   - `parent` or `opener`;
+ *   - any window in the tree below `top`, which finds a same-origin frame
+ *     wherever it sits: a sibling under a cross-origin parent reaches this
+ *     window through `parent.frames`, and is found the same way.
+ * For the top-level documents this path serves, that comes down to an opener
+ * that can be read: at `document_start` such a window has no frames yet. The
+ * walk is kept whole, so that the answer is right for any window it is asked
+ * about. It is bounded, and past the bound the answer is yes.
+ *
+ * Only what a cross-origin window lets anyone read is touched on another
+ * window: `location` (whose `href` throws across origins, which is the
+ * test), `length` and the indexed frames. No prototype method is called:
+ * this also runs in the page's world.
+ *
+ * @param {object} env this world's global
+ * @returns {boolean}
+ */
+export function windowMayBePrepared(env) {
+  const readable = (other) => {
+    if (!other || other === env) return false;
+    try {
+      return typeof other.location.href === 'string';
+    } catch {
+      return false; // a cross-origin window: it cannot reach into this one
+    }
+  };
+  try {
+    if (readable(env.parent) || readable(env.opener)) return true;
+    const top = env.top;
+    if (!top) return false; // no window tree: not a frame at all
+    const queue = [top];
+    for (let at = 0; at < queue.length; at++) {
+      const win = queue[at];
+      if (readable(win)) return true;
+      const count = win.length;
+      if (typeof count !== 'number') continue;
+      for (let i = 0; i < count; i++) {
+        if (queue.length >= WINDOW_WALK_LIMIT) return true; // more than we will look at
+        const child = win[i];
+        if (child) queue[queue.length] = child;
+      }
+    }
+    return false;
+  } catch {
+    return true; // a window that will not say where it sits is not one to trust
+  }
+}

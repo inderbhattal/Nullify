@@ -375,6 +375,16 @@ for (const [what, place] of [
     world.opener = null;
     world.top = otherWindow({ sameOrigin: true, children: [otherWindow({ sameOrigin: false, children: [world] })] });
   }],
+  // Frames are not served at all in this release, so not even this one: the
+  // worker injects every frame itself, as it does without the flag.
+  ['a cross-origin parent and nothing else around it', (world) => {
+    world.opener = null;
+    world.top = otherWindow({ sameOrigin: false, children: [world] });
+  }],
+  ['a document that is being prerendered', (world) => {
+    world.top = world; world.parent = world; world.opener = null;
+    world.document.prerendering = true;
+  }],
 ]) {
   test(`with ${what} the relay never greets, so a forged boot can take nothing and the worker always injects`, () => {
     const page = makeDocument();
@@ -382,26 +392,22 @@ for (const [what, place] of [
     const world = makeWorld(page);
     place(world);
 
-    const relay = startRelay(world);
+    assert.equal(startRelay(world), null, 'there is no relay in such a document');
     assert.equal(page.dispatched.length, 0, 'no greeting to cancel, and no name to read');
     assert.deepEqual(page.listenedTypes(), [], 'and no listener of ours on the document');
     assert.equal(page.observerCount(), 0);
-
-    assert.equal(relay.deliver(PAYLOAD), false, 'never "taken": the content script reports the specs undelivered');
-    assert.deepEqual(relay.ranEarly(), [], 'and nothing can have run early: no table reached a boot here either');
     assert.deepEqual(forged, { greetings: [], deliveries: [] });
 
     const hooked = makeWorld(page);
     place(hooked);
     installRelayHook(hooked);
-    assert.deepEqual(hooked[RELAY_HOOK](PAYLOAD), { ran: [] }, 'the hook is there, and says so');
+    assert.equal(RELAY_HOOK in hooked, false, 'and no hook: the worker injects such a document when it first asks');
   });
 }
 
-test('a third-party frame alone in its parent, and a top window, still get their relay', () => {
+test('a top-level document still gets its relay, whoever opened it from another origin', () => {
   for (const place of [
     (world) => { world.top = world; world.parent = world; world.opener = null; },
-    (world) => { world.opener = null; world.top = otherWindow({ sameOrigin: false, children: [world] }); },
     (world) => { world.top = world; world.parent = world; world.opener = otherWindow({ sameOrigin: false }); },
   ]) {
     const page = makeDocument();

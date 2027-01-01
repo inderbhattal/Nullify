@@ -135,7 +135,13 @@ export function makeWorld(page) {
     CustomEvent: WorldCustomEvent,
     MutationObserver: page.MutationObserver,
     crypto: globalThis.crypto,
+    opener: null,
+    length: 0,
   };
+  // A top-level window that nobody opened, until a test places it elsewhere:
+  // the document-start path serves no other kind.
+  world.top = world;
+  world.parent = world;
   return world;
 }
 

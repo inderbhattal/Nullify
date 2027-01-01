@@ -57,11 +57,12 @@ function injectStyle(id, cssText, append = false) {
 }
 
 /**
- * `docStartScriptlets` — pass this frame's scriptlet specs to the
+ * `docStartScriptlets` — pass this document's scriptlet specs to the
  * document-start boot.
  *
- * With the flag on, the worker's reply carries the specs as one string and
- * injects nothing. A second isolated-world script, registered only while the
+ * With the flag on, the worker's reply to a top-level document carries the
+ * specs as one string and injects nothing. (A frame's reply has no such
+ * field: the worker has injected the frame already, as without the flag.) A second isolated-world script, registered only while the
  * flag is on (scriptlet-relay.js), has already met the MAIN-world boot and
  * left a one-shot hook in this world; the string goes through it untouched.
  * If there is no hook, or no boot took the string, the worker is told and

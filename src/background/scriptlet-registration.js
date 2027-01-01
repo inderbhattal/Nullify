@@ -11,19 +11,23 @@
  *   - `scriptlets-main.js`  the scriptlet boot, MAIN world
  *   - `scriptlet-relay.js`  its relay, isolated world
  *
- * Both run at `document_start` in every http(s) frame the allowlist does not
- * cover; the relay passes the page's specs from the GET_INIT_DATA reply to the
- * boot (src/shared/scriptlet-channel.js). A frame the pair did not reach — a
- * registration still in flight, an update that cleared it — is covered by the
- * worker's fallback, so a registration that is late or missing costs speed,
- * never a scriptlet.
+ * Both run at `document_start` in every top-level http(s) document the
+ * allowlist does not cover; the relay passes the page's specs from the
+ * GET_INIT_DATA reply to the boot (src/shared/scriptlet-channel.js). Frames
+ * are not registered for (`allFrames: false`): the worker injects a frame
+ * itself when its content script asks, exactly as it does without the flag
+ * (src/shared/left-to-worker.js says why). A document the pair did not reach —
+ * a registration still in flight, an update that cleared it — is covered by
+ * the worker's fallback, so a registration that is late or missing costs
+ * speed, never a scriptlet.
  *
  * THE TABLES, through `chrome.userScripts`, when the user has allowed user
  * scripts: one registration per table the compiler produced
  * (./scriptlet-tables.js), in the user-script world, each matching the hosts
  * it has rules for and made of three sources — the table's data,
- * `scriptlet-table.js`, and a cleanup. They hand the boot a frame's specs at
- * `document_start`, ahead of the worker's reply. They are an accelerator:
+ * `scriptlet-table.js`, and a cleanup. They hand the boot a top-level
+ * document's specs at `document_start`, ahead of the worker's reply, and are
+ * not registered for frames either. They are an accelerator:
  * without them, or with the API unavailable, the pair alone does what it did.
  * So whenever a table cannot be kept right — its rules cannot be compiled, its
  * exclusions cannot be applied — it is removed, never left as it was.
@@ -111,6 +115,10 @@ const MATCHES = ['*://*/*'];
 // `.invalid` is reserved (RFC 2606): no document will ever match it.
 const STAMP_MATCHES = ['*://stamp.invalid/*'];
 const USER_TABLE_ID_PREFIX = `${TABLE_ID_PREFIX}user-`;
+// Which frames the tables are registered for, as their stamp says it. A stamp
+// that says anything else, or nothing (a build that registered every frame),
+// describes tables of another shape: they are replaced whole.
+const TABLE_FRAMES = 'top';
 
 // What `isValidAllowlistDomain` admits, restated: a match pattern Chrome cannot
 // parse makes it reject the whole registration, so nothing unexpected may be
@@ -273,7 +281,9 @@ export function createScriptletRegistration({
       matches: [...MATCHES],
       excludeMatches: allowlistExcludeMatches(getAllowlist()),
       runAt: 'document_start',
-      allFrames: true,
+      // Top-level documents only. `sameShape` compares this, so a pair that a
+      // build registered for every frame is replaced on the first sync.
+      allFrames: false,
       persistAcrossSessions: true,
     };
     return [
@@ -400,11 +410,11 @@ export function createScriptletRegistration({
       js: [{ code: shard.code }, { file: runtimeAssetPath(TABLE_FILE) }, { code: TABLE_CLEANUP_SOURCE }],
       runAt: 'document_start',
       world: TABLE_WORLD,
-      allFrames: true,
+      allFrames: false,
     };
   }
 
-  /** The record of what is registered: `{ ids, x, src?, usr?, dropped? }`, or null when there is none. */
+  /** The record of what is registered: `{ ids, x, frames, src?, usr?, dropped? }`, or null when there is none. */
   async function readStamp(api) {
     const found = await api.getScripts({ ids: [SCRIPTLET_TABLE_STAMP_ID] });
     const code = found?.[0]?.js?.[0]?.code;
@@ -417,7 +427,7 @@ export function createScriptletRegistration({
   }
 
   async function writeStamp(api, stamp, { exists }) {
-    const js = [{ code: `/*${JSON.stringify(stamp)}*/` }];
+    const js = [{ code: `/*${JSON.stringify({ ...stamp, frames: TABLE_FRAMES })}*/` }];
     if (exists) {
       await api.update([{ id: SCRIPTLET_TABLE_STAMP_ID, js }]);
     } else {
@@ -563,6 +573,9 @@ export function createScriptletRegistration({
     // registered, not even its stamp, so it is replaced whole whatever the
     // tokens say.
     const unvouched = store.get()?.redo === true;
+    // Registered for other frames than these (`TABLE_FRAMES`): not a change
+    // to the rules, so no token has moved, and still not what is wanted.
+    const otherFrames = stamp !== null && stamp.frames !== TABLE_FRAMES;
 
     /**
      * Fail closed. A table that cannot be kept right — rules that will not
@@ -590,7 +603,7 @@ export function createScriptletRegistration({
       throw err;
     };
 
-    if (stamp !== null && listCurrent && userCurrent && !retry && !unvouched) {
+    if (stamp !== null && listCurrent && userCurrent && !retry && !unvouched && !otherFrames) {
       if (stamp.x === x) return; // the steady state: one small read, no write
       try {
         if (stamp.ids.length > 0) {
@@ -615,7 +628,7 @@ export function createScriptletRegistration({
 
     // Only the user's table, if only the user's rules have moved and the rest
     // is known to be current.
-    const onlyUser = stamp !== null && listCurrent && !userCurrent && stamp.dropped !== true && !unvouched;
+    const onlyUser = stamp !== null && listCurrent && !userCurrent && stamp.dropped !== true && !unvouched && !otherFrames;
     let shards;
     try {
       shards = await loadTables({ userOnly: onlyUser });
@@ -638,7 +651,7 @@ export function createScriptletRegistration({
       }
     };
 
-    if (stamp === null || unvouched) {
+    if (stamp === null || unvouched || otherFrames) {
       await replaceAll();
       return;
     }

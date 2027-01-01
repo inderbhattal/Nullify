@@ -2897,6 +2897,44 @@ const DNR_LIMITS = {
   GUARANTEED_MINIMUM_ENABLED: 30000,
 };
 
+/**
+ * What the build says about Chrome's static-rule allowance.
+ *
+ * An extension is guaranteed GUARANTEED_MINIMUM_STATIC_RULES enabled rules.
+ * Past that it draws on a pool shared with every other extension, and a
+ * ruleset that does not fit is not enabled. Whether the lists fit is decided
+ * by the lists and moves with every refresh, so it is not an assertion
+ * anywhere: it is printed, with the margin, every time the rules are built.
+ *
+ * @param {{ enabledSum: number, totalSum: number }} counts rules in the
+ *   rulesets the manifest enables, and in all of them
+ * @returns {{ lines: string[], warnings: string[] }}
+ */
+function describeStaticRuleBudget({ enabledSum, totalSum }) {
+  const guaranteed = DNR_LIMITS.GUARANTEED_MINIMUM_ENABLED;
+  const margin = (count) => (count <= guaranteed ? `${guaranteed - count} to spare` : `${count - guaranteed} over`);
+  const lines = [
+    `     ─ against the ${guaranteed} static rules Chrome guarantees an extension — `
+    + `enabled by default: ${enabledSum} (${margin(enabledSum)}), every ruleset: ${totalSum} (${margin(totalSum)})`,
+  ];
+  const warnings = [];
+  if (enabledSum > guaranteed) {
+    warnings.push(
+      `enabled-by-default sum (${enabledSum}) exceeds GUARANTEED_MINIMUM_STATIC_RULES (${guaranteed}). ` +
+      `On a constrained Chrome profile (no global pool headroom), some rulesets may be silently dropped. ` +
+      `Run chrome.declarativeNetRequest.getAvailableStaticRuleCount() in the SW inspector to confirm headroom on target machines.`
+    );
+  }
+  if (totalSum > guaranteed) {
+    warnings.push(
+      `every ruleset together (${totalSum}) exceeds GUARANTEED_MINIMUM_STATIC_RULES (${guaranteed}). ` +
+      `With every list switched on, ${totalSum - guaranteed} rules come out of the pool Chrome shares between extensions; ` +
+      `when that pool has no room the service worker leaves the lowest-priority rulesets off.`
+    );
+  }
+  return { lines, warnings };
+}
+
 function verifyDnrBudget(rulesDirOverride = null) {
   const manifestPath = path.resolve(__dirname, '../manifest.json');
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
@@ -2913,8 +2951,8 @@ function verifyDnrBudget(rulesDirOverride = null) {
   // chrome.declarativeNetRequest.getAvailableStaticRuleCount()), which on
   // current Chrome is high enough that extensions routinely ship enabled-sum
   // well above the guaranteed minimum without issue.
-  const warnings = [];
   let enabledSum = 0;
+  let totalSum = 0;
   let enabledRegexSum = 0;
   const lines = [];
 
@@ -2945,6 +2983,7 @@ function verifyDnrBudget(rulesDirOverride = null) {
         `  - ${entry.id}: ${regexCount} regex rules > ${DNR_LIMITS.REGEX_RULES_PER_RULESET} per-ruleset cap`
       );
     }
+    totalSum += rules.length;
     if (entry.enabled) {
       enabledSum += rules.length;
       enabledRegexSum += regexCount;
@@ -2952,17 +2991,13 @@ function verifyDnrBudget(rulesDirOverride = null) {
     lines.push(`     ${entry.enabled ? '●' : '○'} ${entry.id.padEnd(24)} ${String(rules.length).padStart(6)} rules / ${String(regexCount).padStart(4)} regex`);
   }
 
-  if (enabledSum > DNR_LIMITS.GUARANTEED_MINIMUM_ENABLED) {
-    warnings.push(
-      `enabled-by-default sum (${enabledSum}) exceeds GUARANTEED_MINIMUM_STATIC_RULES (${DNR_LIMITS.GUARANTEED_MINIMUM_ENABLED}). ` +
-      `On a constrained Chrome profile (no global pool headroom), some rulesets may be silently dropped. ` +
-      `Run chrome.declarativeNetRequest.getAvailableStaticRuleCount() in the SW inspector to confirm headroom on target machines.`
-    );
-  }
+  const budget = describeStaticRuleBudget({ enabledSum, totalSum });
+  const warnings = budget.warnings;
 
   log('\n📊 DNR rule budget:');
   for (const line of lines) log(line);
   log(`     ─ enabled-by-default total: ${enabledSum} rules / ${enabledRegexSum} regex (per-ruleset caps: ${DNR_LIMITS.RULES_PER_RULESET} / ${DNR_LIMITS.REGEX_RULES_PER_RULESET})`);
+  for (const line of budget.lines) log(line);
 
   if (hardViolations.length > 0) {
     throw new Error(
@@ -2974,6 +3009,22 @@ function verifyDnrBudget(rulesDirOverride = null) {
   log('✅ DNR per-ruleset budget verified');
 }
 
+/**
+ * A ruleset file: one rule to a line, nothing between the tokens.
+ *
+ * Chrome parses every enabled ruleset when the extension is installed or
+ * updated, and these files are most of the package. Indented, a third of
+ * their bytes were spaces. A line per rule keeps them readable enough to grep
+ * and to diff, which one long line would not be.
+ *
+ * @param {object[]} rules
+ * @returns {string}
+ */
+function serializeRuleset(rules) {
+  if (rules.length === 0) return '[]\n';
+  return `[\n${rules.map((rule) => JSON.stringify(rule)).join(',\n')}\n]\n`;
+}
+
 function writeBuildOutputs({ rulesetOutputs, cosmeticRules, scriptletRules, filterSources }, outDir = RULES_DIR) {
   fs.mkdirSync(outDir, { recursive: true });
 
@@ -2983,7 +3034,7 @@ function writeBuildOutputs({ rulesetOutputs, cosmeticRules, scriptletRules, filt
   const rulesetCounts = {};
   for (const [filename, rules] of Object.entries(rulesetOutputs)) {
     const outPath = path.join(outDir, filename);
-    fs.writeFileSync(outPath, JSON.stringify(rules, null, 2));
+    fs.writeFileSync(outPath, serializeRuleset(rules));
     log(`✅ ${filename} — ${rules.length} DNR rules written`);
     const rulesetId = filename.replace(/\.json$/, '');
     rulesetCounts[rulesetId] = rules.length;
@@ -3614,7 +3665,10 @@ async function buildFromVendoredLists(stagingDir) {
         try {
           sourceBundle = parseFilterSourceWithRust(text);
         } catch (err) {
-          console.warn(`   ⚠️  Rust parse_filter_source failed for ${list.id} (${err.message}); using JS fallback.`);
+          // The WASM side throws a JSON string, not an Error, when it refuses
+          // its input (`input_too_large` past 16 MiB): say what it said.
+          const reason = err instanceof Error ? err.message : String(err);
+          console.warn(`   ⚠️  Rust parse_filter_source failed for ${list.id} (${reason}); using JS fallback.`);
         }
       }
       if (!sourceBundle) sourceBundle = buildSourceBundleFallback(parsed);
@@ -3749,6 +3803,8 @@ export {
   resolveRedirectRuleCandidates,
   reportUnshippedRedirectRules,
   sliceIntoShards,
+  describeStaticRuleBudget,
+  serializeRuleset,
   MAX_INLINE_REDIRECT_BYTES,
   RANKED_REDIRECT_STEP,
   buildSourceBundleFallback,

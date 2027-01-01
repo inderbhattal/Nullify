@@ -20,6 +20,11 @@
  * The page posts its result to /report; the last one per variant is printed
  * here and kept at /results.json, so a run can be read without the page.
  *
+ * `stubs/<file>` hands out the clips and images from web_accessible_resources/
+ * — the files a `$redirect=` rule answers a media or image request with — so
+ * the page can play them as a site's player would. Scripts are not served
+ * from there: a script stand-in has to come from the blocker under test.
+ *
  * Loopback only, by construction: it binds 127.0.0.1 and ::1 and refuses any
  * request whose Host is not a loopback name, so nothing on the network — and
  * no page using DNS rebinding — can reach it. That does not keep out a page
@@ -33,7 +38,11 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-const FIXTURE_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../tests/fixtures/detectors');
+import { REDIRECT_RESOURCE_DIR, redirectResourceFiles, resolveRedirectResource } from '../src/shared/redirect-resources.js';
+
+const REPO_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const FIXTURE_DIR = path.join(REPO_DIR, 'tests/fixtures/detectors');
+const STAND_IN_DIR = path.join(REPO_DIR, REDIRECT_RESOURCE_DIR);
 
 export const DEFAULT_PORT = 8787;
 /** `*.localhost` resolves to loopback in Chrome with no hosts-file entry. */
@@ -49,6 +58,13 @@ export const AD_SCRIPT_ORIGINS = Object.freeze([
   'https://imasdk.googleapis.com',
   'https://www.google-analytics.com',
 ]);
+
+/** The stand-ins served at `stubs/<file>`: clips and images, file → content type. */
+export const STAND_IN_MEDIA_TYPES = new Map(
+  redirectResourceFiles()
+    .map((file) => [file, resolveRedirectResource(file).mime])
+    .filter(([, mime]) => /^(?:audio|video|image)\//.test(mime)),
+);
 
 const CONTENT_TYPES = Object.freeze({
   '.css': 'text/css; charset=utf-8',
@@ -112,6 +128,8 @@ export function contentSecurityPolicy(nonce) {
     `script-src 'self' 'nonce-${nonce}' ${AD_SCRIPT_ORIGINS.join(' ')}`,
     "style-src 'self'",
     "img-src 'self'",
+    // The stand-in clips the page plays come from this server (`stubs/`).
+    "media-src 'self'",
     // example.com is the probes' "is there a network at all" control request.
     "connect-src 'self' https://example.com",
     "base-uri 'none'",
@@ -203,6 +221,19 @@ export function createDetectorHandler({ log = () => {} } = {}) {
     return send(res, 200, { 'Content-Type': type }, body);
   }
 
+  /** One stand-in clip or image, by its exact name in the resource table. */
+  function serveStandIn(res, name) {
+    const type = STAND_IN_MEDIA_TYPES.get(name);
+    if (!type) return sendText(res, 404, 'Not found');
+    let body;
+    try {
+      body = fs.readFileSync(path.join(STAND_IN_DIR, name));
+    } catch {
+      return sendText(res, 404, 'Not found');
+    }
+    return send(res, 200, { 'Content-Type': type }, body);
+  }
+
   function receiveReport(req, res, variant) {
     const chunks = [];
     let size = 0;
@@ -266,6 +297,7 @@ export function createDetectorHandler({ log = () => {} } = {}) {
     if (rel === 'results.json') {
       return send(res, 200, { 'Content-Type': 'application/json; charset=utf-8' }, JSON.stringify(lastReports, null, 2));
     }
+    if (rel.startsWith('stubs/')) return serveStandIn(res, rel.slice('stubs/'.length));
     return serveFile(res, rel);
   };
 }

@@ -38,12 +38,15 @@ import {
   AD_SCRIPTS,
   BAIT_SCRIPTS,
   MARKERS,
+  STAND_IN_MEDIA,
   TRAP_KEYS,
+  WEB_ACCESSIBLE_CANDIDATES,
   classifyProbeFetch,
   compareCallable,
   describeCallable,
   diffNames,
   earlyTraps,
+  findExtensionFrames,
   findExtensionIds,
   isNativeSource,
   looksInjected,
@@ -54,11 +57,16 @@ import {
   probeHeadScriptRace,
   probeNativeShape,
   probeStackTraces,
+  probeStandInMedia,
+  probeStandInUrl,
   probeTimerIds,
   probeWebAccessible,
   runAll,
+  standInMediaVerdict,
   summarize,
+  watchCalls,
 } from './fixtures/detectors/probes.mjs';
+import { REDIRECT_RESOURCE_DIR, redirectResourceFiles, resolveRedirectResource } from '../src/shared/redirect-resources.js';
 import { loadServiceWorker } from './sw-harness/sw-loader.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -82,6 +90,7 @@ function request(port, {
       res.on('end', () => resolve({
         status: res.statusCode,
         headers: res.headers,
+        body: Buffer.concat(chunks),
         text: Buffer.concat(chunks).toString('utf8'),
       }));
     });
@@ -187,6 +196,47 @@ test('the strict policy allows what the probes load and nothing a stub could hid
   // resource is not. Neither scheme, and no unsafe keyword, may be allowed.
   assert.doesNotMatch(csp, /data:|blob:|unsafe-inline|unsafe-eval|\*/);
   assert.match(directive('connect-src'), /'self'/);
+  // The stand-in clips and images the page plays come from this server.
+  assert.equal(directive('media-src'), "media-src 'self'");
+  assert.equal(directive('img-src'), "img-src 'self'");
+});
+
+test('the stand-in clips and images are served as the files a redirect would answer with', async () => {
+  await withServer(async ({ port }) => {
+    // Every clip and image in the resource table, byte for byte, under the
+    // type the table gives it — on both variants, whose pages ask relatively.
+    const media = redirectResourceFiles().filter((file) => /^(audio|video|image)\//.test(resolveRedirectResource(file).mime));
+    assert.deepEqual(media.sort(), STAND_IN_MEDIA.map((item) => item.file).sort(),
+      'the probe plays every clip and image the table has, and nothing it does not');
+    for (const file of media) {
+      const onDisk = fs.readFileSync(path.join(ROOT, REDIRECT_RESOURCE_DIR, file));
+      for (const prefix of ['', '/csp']) {
+        const res = await request(port, { pathname: `${prefix}/stubs/${file}` });
+        assert.equal(res.status, 200, `${prefix}/stubs/${file}`);
+        assert.equal(res.headers['content-type'], resolveRedirectResource(file).mime, file);
+        assert.equal(res.headers['x-content-type-options'], 'nosniff', file);
+        assert.ok(res.body.equals(onDisk), `${file} is not the file in ${REDIRECT_RESOURCE_DIR}/`);
+      }
+    }
+
+    // Nothing else in that folder: a script stand-in has to come from the
+    // blocker, or the ad-script probe would be measuring this server.
+    for (const pathname of [
+      '/stubs/noop.js',
+      '/stubs/google-ima.js',
+      '/stubs/noop.html',
+      '/stubs/README.md',
+      '/stubs/',
+      '/stubs',
+      '/stubs/nope.mp3',
+      '/stubs/../manifest.json',
+      '/stubs/%2e%2e/manifest.json',
+      '/stubs/sub/1x1.gif',
+      '/stubs/1x1.gif/extra',
+    ]) {
+      assert.equal((await request(port, { pathname })).status, 404, pathname);
+    }
+  });
 });
 
 test('static files are served from the fixture, and only from the fixture', async () => {
@@ -571,7 +621,7 @@ test('the inline head script sees a trap that was already there, and leaves eval
  * on what a content blocker does to it: ad and bait scripts fail to load,
  * bait elements are hidden, hooks are in place.
  */
-function fakePage({ blocker }) {
+function fakePage({ blocker, brokenClip = null }) {
   const early = {
     t0: 3,
     sync: { 'set-constant': false, 'abort-on-property-read': false, noeval: false },
@@ -582,7 +632,38 @@ function fakePage({ blocker }) {
     htmlAttributes: ['lang', 'data-variant'],
     natives: { setTimeout, setInterval, clearInterval, fetch: null },
   };
-  const makeElement = (tag) => ({
+  /** A clip or an image: setting `src` is what starts it, as in a browser. */
+  const makeMedia = (tag) => {
+    const el = { tagName: tag.toUpperCase(), muted: false, error: null, duration: NaN, naturalWidth: 0, naturalHeight: 0 };
+    let played = false;
+    el.play = () => {
+      played = true;
+      return el.error ? Promise.reject(Object.assign(new Error('no'), { name: 'NotSupportedError' })) : Promise.resolve();
+    };
+    el.pause = () => {};
+    el.removeAttribute = () => {};
+    Object.defineProperty(el, 'src', {
+      set(url) {
+        const file = String(url).split('/').pop();
+        const expected = STAND_IN_MEDIA.find((item) => item.file === file);
+        if (file === brokenClip) el.error = { code: 4, message: 'DEMUXER_ERROR_COULD_NOT_OPEN' };
+        queueMicrotask(() => {
+          if (el.error) return el.onerror && el.onerror();
+          if (tag === 'img') {
+            el.naturalWidth = expected.width;
+            el.naturalHeight = expected.height;
+            return el.onload && el.onload();
+          }
+          el.duration = expected.seconds * 1.04;
+          if (el.onloadedmetadata) el.onloadedmetadata();
+          if (el.oncanplaythrough) el.oncanplaythrough();
+          return queueMicrotask(() => { if (played && el.onended) el.onended(); });
+        });
+      },
+    });
+    return el;
+  };
+  const makeElement = (tag) => (['audio', 'video', 'img'].includes(tag) ? makeMedia(tag) : {
     tagName: tag.toUpperCase(),
     className: '',
     id: '',
@@ -592,12 +673,20 @@ function fakePage({ blocker }) {
     offsetParent: {},
     getAttribute: () => null,
   });
+  // The one ad script a list redirects on any site; the rest are only blocked.
+  const ADSENSE = AD_SCRIPTS.find((ad) => ad.key === 'adsbygoogle').url;
   const attach = (el) => {
     el.isConnected = true;
     if (el.tagName !== 'SCRIPT') return el;
     const src = String(el.src);
     const isAdOrBait = /^https:\/\/|\/?bait\//.test(src);
     queueMicrotask(() => {
+      if (blocker && src === ADSENSE) {
+        // The stand-in: it defines the API, and looks for slots as it loads.
+        win.adsbygoogle = { loaded: true, push() {} };
+        doc.querySelectorAll('ins.adsbygoogle');
+        return el.onload && el.onload();
+      }
       if (blocker && isAdOrBait) return el.onerror && el.onerror();
       const bait = /bait\/(.+)$/.exec(src);
       if (bait) early.bait[bait[1]] = true;
@@ -663,6 +752,7 @@ function fakePage({ blocker }) {
 const EVERY_PROBE = [
   'filters-active', 'head-script-race', 'native-shape', 'cross-realm-tostring', 'timer-id',
   'new-globals', 'stack-trace-url', 'web-accessible-files', 'bait-elements', 'bait-scripts', 'ad-scripts',
+  'stand-in-url', 'stand-in-media',
 ];
 
 test('a full run on an untouched page finds nothing to report', async () => {
@@ -671,11 +761,12 @@ test('a full run on an untouched page finds nothing to report', async () => {
   const byId = Object.fromEntries(report.probes.map((probe) => [probe.id, probe]));
 
   assert.equal(report.summary.detected, 0, JSON.stringify(report.probes.filter((p) => p.status === 'detected'), null, 1));
-  for (const id of ['native-shape', 'cross-realm-tostring', 'new-globals', 'web-accessible-files', 'bait-elements', 'bait-scripts', 'ad-scripts']) {
+  for (const id of ['native-shape', 'cross-realm-tostring', 'new-globals', 'web-accessible-files', 'bait-elements', 'bait-scripts', 'ad-scripts', 'stand-in-media']) {
     assert.equal(byId[id].status, 'pass', `${id}: ${byId[id].summary}`);
   }
-  // Nothing is hooked, so the rule-driven probes have nothing to measure.
-  for (const id of ['head-script-race', 'timer-id', 'stack-trace-url']) {
+  // Nothing is hooked, so the rule-driven probes have nothing to measure —
+  // and this stand-in page's ad scripts call nothing the probe watches.
+  for (const id of ['head-script-race', 'timer-id', 'stack-trace-url', 'stand-in-url']) {
     assert.equal(byId[id].status, 'skipped', `${id}: ${byId[id].summary}`);
   }
   assert.equal(byId['filters-active'].status, 'info');
@@ -705,8 +796,29 @@ test('a full run on a page a blocker has worked on reports each tell, by probe',
   assert.equal(byId['bait-elements'].status, 'detected');
   assert.equal(byId['bait-scripts'].status, 'detected');
   assert.equal(byId['bait-scripts'].details.userNetworkRuleActive, true);
+  // AdSense is answered by a stand-in and passes for the library; the other
+  // three are blocked outright, which is what still gives the page away.
   assert.equal(byId['ad-scripts'].status, 'detected');
-  assert.deepEqual(report.summary, { detected: 7, pass: 3, skipped: 0, info: 1 });
+  assert.equal(byId['ad-scripts'].summary, 'gpt: script error; ima: script error; analytics: script error');
+  assert.deepEqual(byId['ad-scripts'].details.scripts.adsbygoogle,
+    { url: AD_SCRIPTS[0].url, event: 'load', api: 'adsbygoogle.loaded', apiPresent: true });
+  // The stand-in called a watched function, from a URL that names nobody here
+  // (this is Node; in a browser its frame is the extension's).
+  assert.equal(byId['stand-in-url'].status, 'pass', byId['stand-in-url'].summary);
+  assert.deepEqual(byId['stand-in-url'].details.answered, ['adsbygoogle']);
+  assert.ok(byId['stand-in-url'].details.callsSeen >= 1);
+  assert.equal(byId['stand-in-media'].status, 'pass', byId['stand-in-media'].summary);
+  assert.deepEqual(report.summary, { detected: 7, pass: 5, skipped: 0, info: 1 });
+});
+
+test('a stand-in clip that will not play is reported as a clip a player would see fail', async () => {
+  const report = await runAll(fakePage({ blocker: false, brokenClip: 'noop-1s.mp4' }));
+  const media = report.probes.find((probe) => probe.id === 'stand-in-media');
+  assert.equal(media.status, 'detected');
+  assert.match(media.summary, /^1 of 5 stand-ins failed: noop-1s\.mp4 — media error 4 \(DEMUXER_ERROR_COULD_NOT_OPEN\)/);
+  assert.equal(media.details.files['noop-1s.mp4'].verdict, 'failed');
+  assert.equal(media.details.files['noop-0.1s.mp3'].verdict, 'ok');
+  assert.equal(media.details.files['32x32.png'].width, 32);
 });
 
 // ---------------------------------------------------------------------------
@@ -942,6 +1054,159 @@ test('the stack-trace probe feeds the ids it finds to the web-accessible probe',
   Object.defineProperty(quiet, MARKERS.aopr, { get() { throw new ReferenceError('k3j2h1'); } });
   assert.equal(probeStackTraces({ win: quiet, variant: 'strict-csp' }).status, 'pass');
   assert.equal(probeStackTraces({ win: {}, variant: 'strict-csp' }).status, 'skipped');
+});
+
+test('a stand-in is judged against what its name promises', () => {
+  const clip = STAND_IN_MEDIA.find((item) => item.file === 'noop-1s.mp4');
+  const short = STAND_IN_MEDIA.find((item) => item.file === 'noop-0.1s.mp3');
+  const pixel = STAND_IN_MEDIA.find((item) => item.file === '1x1.gif');
+  const played = { metadata: true, duration: 0.9927, canPlay: true, play: 'started', ended: true, error: null };
+
+  assert.deepEqual(standInMediaVerdict(clip, played), { verdict: 'ok', note: 'played to the end, 0.993 s' });
+  assert.equal(standInMediaVerdict(short, { ...played, duration: 0.104 }).verdict, 'ok');
+  // Each way a player would see it fail.
+  assert.deepEqual(standInMediaVerdict(clip, { ...played, ended: false, error: '4 (DEMUXER_ERROR)' }),
+    { verdict: 'failed', note: 'media error 4 (DEMUXER_ERROR)' });
+  assert.match(standInMediaVerdict(clip, { ...played, metadata: false, duration: null, canPlay: false, ended: false }).note,
+    /^no metadata/);
+  assert.match(standInMediaVerdict(clip, { ...played, duration: 30 }).note, /^duration 30 s, expected about 1 s/);
+  assert.match(standInMediaVerdict(short, { ...played, duration: Infinity }).note, /^duration Infinity s/);
+  assert.match(standInMediaVerdict(clip, { ...played, ended: false }).note, /^started but never reached its end/);
+  assert.equal(standInMediaVerdict(clip, { ...played, ended: false }).verdict, 'failed');
+  assert.match(standInMediaVerdict(clip, { ...played, play: 'rejected AbortError', ended: false }).note, /^play\(\) was rejected AbortError/);
+  // The browser refusing to start it says nothing about the file.
+  assert.deepEqual(standInMediaVerdict(clip, { ...played, play: 'refused', ended: false }),
+    { verdict: 'unconfirmed', note: 'decodes (0.993 s) but the browser refused to start playback' });
+
+  assert.deepEqual(standInMediaVerdict(pixel, { event: 'load', width: 1, height: 1 }), { verdict: 'ok', note: 'decoded, 1x1' });
+  assert.equal(standInMediaVerdict(pixel, { event: 'error', width: 0, height: 0 }).verdict, 'failed');
+  assert.match(standInMediaVerdict(pixel, { event: 'load', width: 2, height: 1 }).note, /^decoded as 2x1, expected 1x1/);
+
+  // Every entry names a file the resource table has, with the tag that plays it.
+  for (const item of STAND_IN_MEDIA) {
+    const resource = resolveRedirectResource(item.file);
+    assert.ok(resource, item.file);
+    assert.equal({ audio: 'audio', video: 'video', image: 'img' }[resource.mime.split('/')[0]], item.tag, item.file);
+  }
+});
+
+test('the media probe is skipped, not failed, when the browser will not start playback', async () => {
+  const page = fakePage({ blocker: false });
+  const createElement = page.doc.createElement;
+  page.doc.createElement = (tag) => {
+    const el = createElement(tag);
+    if (tag === 'audio' || tag === 'video') {
+      el.play = () => Promise.reject(Object.assign(new Error('gesture'), { name: 'NotAllowedError' }));
+    }
+    return el;
+  };
+  const result = await probeStandInMedia(page);
+  assert.equal(result.status, 'skipped');
+  assert.match(result.summary, /refused to start playback/);
+  assert.equal(result.details.files['noop-1s.mp4'].verdict, 'unconfirmed');
+  assert.equal(result.details.files['2x2.png'].verdict, 'ok');
+});
+
+test('extension frames are read out of a stack, whatever the id looks like', () => {
+  const uuid = '3f6b2c1e-8a4d-4f0b-9c57-0d2e6a1b7c93';
+  const stack = [
+    'Error',
+    `    at fillAll (chrome-extension://${uuid}/web_accessible_resources/googlesyndication_adsbygoogle.js:36:26)`,
+    `    at chrome-extension://${uuid}/web_accessible_resources/googlesyndication_adsbygoogle.js:52:3`,
+    '    at Document.querySelectorAll (http://detectors.localhost:8787/probes.mjs:400:20)',
+  ].join('\n');
+  assert.deepEqual(findExtensionFrames(stack, undefined, 'at https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js:1:1'), [
+    { origin: `chrome-extension://${uuid}`, path: '/web_accessible_resources/googlesyndication_adsbygoogle.js' },
+  ]);
+  assert.deepEqual(findExtensionFrames('at x (chrome-extension://abcdefghijklmnopabcdefghijklmnop/dist/content.js:1:2)\n at y (moz-extension://0a1b/noop.js:3:4)'), [
+    { origin: 'chrome-extension://abcdefghijklmnopabcdefghijklmnop', path: '/dist/content.js' },
+    { origin: 'moz-extension://0a1b', path: '/noop.js' },
+  ]);
+  assert.deepEqual(findExtensionFrames('at https://example.com/extension://x/y.js:1:1', ''), []);
+});
+
+test('watchCalls records who called, passes the call through, and puts the function back', () => {
+  class Doc { querySelectorAll(selector) { return [selector, this]; } }
+  const doc = new Doc();
+  const stacks = [];
+  const undo = watchCalls(doc, 'querySelectorAll', stacks);
+  assert.deepEqual(doc.querySelectorAll('ins'), ['ins', doc], 'same result, same receiver');
+  assert.equal(stacks.length, 1);
+  assert.match(stacks[0], /detector-fixture\.test\.mjs/, 'the caller is on the recorded stack');
+  undo();
+  assert.equal(Object.hasOwn(doc, 'querySelectorAll'), false, 'the prototype method is what is left');
+  doc.querySelectorAll('ins');
+  assert.equal(stacks.length, 1);
+
+  // An own property is restored as it was; a constructor still constructs.
+  const win = { setTimeout: (fn) => fn(), Thing: class Thing { constructor(x) { this.x = x; } } };
+  const before = Object.getOwnPropertyDescriptor(win, 'setTimeout');
+  const undoTimer = watchCalls(win, 'setTimeout', stacks);
+  const undoThing = watchCalls(win, 'Thing', stacks);
+  let ran = false;
+  win.setTimeout(() => { ran = true; });
+  assert.equal(ran, true);
+  assert.equal(new win.Thing(7).x, 7);
+  undoTimer();
+  undoThing();
+  assert.deepEqual(Object.getOwnPropertyDescriptor(win, 'setTimeout'), before);
+  // Nothing to watch is not an error, and neither is a frozen target.
+  assert.doesNotThrow(() => watchCalls(win, 'missing', stacks)());
+  assert.doesNotThrow(() => watchCalls(Object.freeze({ f() {} }), 'f', stacks)());
+});
+
+test('the stand-in URL probe: an extension frame under an answered ad script is a tell', async () => {
+  const uuid = '3f6b2c1e-8a4d-4f0b-9c57-0d2e6a1b7c93';
+  const standInStack = `Error\n    at fillAll (chrome-extension://${uuid}/web_accessible_resources/googlesyndication_adsbygoogle.js:36:26)`;
+  const realStack = 'Error\n    at a (https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js:1:100)';
+  const scripts = (events) => Object.fromEntries(AD_SCRIPTS.map((ad, i) => [ad.key, { url: ad.url, event: events[i] }]));
+  const fetched = [];
+  const win = {
+    fetch: async (url) => {
+      fetched.push(url);
+      if (String(url).endsWith('/web_accessible_resources/noop.js')) return { ok: true };
+      throw new TypeError('Failed to fetch');
+    },
+  };
+
+  const leaked = await probeStandInUrl({
+    win, variant: 'plain', adScripts: scripts(['load', 'error', 'error', 'error']), adScriptStacks: [standInStack, realStack],
+  });
+  assert.equal(leaked.status, 'detected');
+  assert.match(leaked.summary, new RegExp(`^a function called while adsbygoogle ran has chrome-extension://${uuid}/web_accessible_resources/googlesyndication_adsbygoogle\\.js on its stack`));
+  assert.deepEqual(leaked.details.extensionFrames, [
+    { origin: `chrome-extension://${uuid}`, path: '/web_accessible_resources/googlesyndication_adsbygoogle.js' },
+  ]);
+  // With the origin in hand, the page asks it for the other stand-ins by name.
+  assert.deepEqual(leaked.details.fetchableThere, [`chrome-extension://${uuid}/web_accessible_resources/noop.js`]);
+  assert.ok(fetched.length >= 2 && fetched.every((url) => url.startsWith(`chrome-extension://${uuid}/web_accessible_resources/`)));
+  assert.match(leaked.summary, /1 other stand-in\(s\) fetchable from there/);
+
+  // The real library on the stack names nobody.
+  const real = await probeStandInUrl({ win, variant: 'plain', adScripts: scripts(['load', 'load', 'load', 'load']), adScriptStacks: [realStack] });
+  assert.equal(real.status, 'pass');
+  assert.equal(real.details.callsSeen, 1);
+  // Nothing answered, or nothing called: nothing measured.
+  const blocked = await probeStandInUrl({ win, variant: 'plain', adScripts: scripts(['error', 'error', 'timeout', 'error']), adScriptStacks: [] });
+  assert.equal(blocked.status, 'skipped');
+  assert.match(blocked.summary, /no ad script was answered/);
+  const silent = await probeStandInUrl({ win, variant: 'plain', adScripts: scripts(['load', 'error', 'error', 'error']), adScriptStacks: [] });
+  assert.equal(silent.status, 'skipped');
+  assert.match(silent.summary, /called none of the watched functions/);
+  assert.equal((await probeStandInUrl({ win, variant: 'plain' })).status, 'skipped', 'the ad-script probe did not run');
+});
+
+test('the web-accessible probe asks for the stand-ins by the extension\'s own id too', () => {
+  // They are web-accessible, but only under a per-session id: at the id a
+  // page can learn from chrome://extensions or a stack trace, none may answer.
+  const standIns = WEB_ACCESSIBLE_CANDIDATES.filter((file) => file.startsWith(`${REDIRECT_RESOURCE_DIR}/`));
+  assert.ok(standIns.length >= 3);
+  for (const file of standIns) {
+    assert.ok(resolveRedirectResource(file.slice(REDIRECT_RESOURCE_DIR.length + 1)), `${file} is not a stand-in this project ships`);
+  }
+  const manifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'manifest.json'), 'utf8'));
+  const exposed = manifest.web_accessible_resources.flatMap((entry) => entry.resources);
+  for (const file of standIns) assert.ok(exposed.includes(file), `${file} is not web-accessible, so asking for it measures nothing`);
 });
 
 test('summarize counts each status once', () => {

@@ -37,7 +37,7 @@
 | HTTP → HTTPS upgrade | ✅ | DNR `upgradeScheme` action |
 | WebRTC IP leak blocking | ✅ | `chrome.privacy` API |
 | Hyperlink auditing blocking | ✅ | `chrome.privacy` API |
-| Redirect rules ($redirect=) | ✅ | DNR redirect action (`$redirect-rule=` is dropped: uBO applies it only when another filter blocks, which DNR cannot express) |
+| Redirect rules ($redirect=) | ✅ | Answered from a library of stand-ins under uBO's resource names — see [Redirect resources](#redirect-resources-redirect). `$redirect-rule=` is emitted only in its host-anchored form, and only where a shipped block rule covers the same URL; the site-wide form is dropped |
 | removeparam ($removeparam=) | ✅ | DNR queryTransform |
 | Blocked count badge | ✅ | Per-tab stats |
 | Dashboard UI | ✅ | Filter lists, My Filters, Allowlist, Settings |
@@ -76,6 +76,7 @@ nullify/
 │   │   └── ...one module per scriptlet family
 │   ├── popup/                      # Extension popup (stats, toggle, dashboard link)
 │   └── options/                    # Dashboard (filter lists, My Filters, settings)
+├── web_accessible_resources/        # Stand-ins served by $redirect= (uBO's resource names)
 ├── rules/                          # Generated DNR rulesets (build output)
 │   ├── easylist.json
 │   ├── easyprivacy.json
@@ -98,6 +99,21 @@ The content script loads cosmetic rules from `rules/cosmetic-rules.json` and inj
 The service worker injects the `scriptlets-world.js` bundle into the page's MAIN JavaScript context with `chrome.scripting.executeScript({ world: 'MAIN', files })`. There is no `<script>` tag and the bundle is not a web-accessible resource, so a page cannot fetch it by URL. The bundle registers its dispatcher on `window` under a random per-session key (non-enumerable; there is no fixed `window.__adblockScriptlets` global), and a second `executeScript` call hands that dispatcher the scriptlets for the current page.
 
 The registry in `src/scriptlets/index.js` dispatches 92 registry names (uBO aliases included) over 48 implementations — uBO ships more, and rules naming one we do not have resolve to nothing rather than failing the page.
+
+### Redirect resources (`$redirect=`)
+A blocked request fails, and "did the ad script fail to load" is the first thing an anti-adblock check asks. `$redirect=<name>` answers the request instead, with a stand-in from `web_accessible_resources/`: a script that defines the API the page is about to call (`google.ima`, `googletag`, `adsbygoogle`, `ga`, …), a silent clip a player can play to the end, a transparent pixel, an empty document. The names are uBlock Origin's, because that is what the lists write; `src/shared/redirect-resources.js` maps every name and alias to a file, and a filter that names one it does not have keeps its block and loses only the stand-in (`redirect-unknown-resource` in the skip log — zero in the vendored lists).
+
+How a filter compiles:
+
+- **Every request type but two goes to the packaged file** (`redirect.extensionPath`). The files are web-accessible one by one and declared `use_dynamic_url`: from Chrome 130 that serves them at a per-session id only, so that a page cannot fetch them at the extension's own. Chrome 120–129, which this manifest still allows, ignores the key and serves them at the extension's id.
+- **An XHR or `fetch()` is answered inline**, with a `data:` URL carrying the same bytes. `XMLHttpRequest.responseURL` and `Response.url` report where a redirect ended, and an extension URL there is readable by the page; uBO makes the same exception. The one stand-in over 8 KB (the IMA SDK) is inlined as an empty script.
+- **A navigation is never redirected.** Where a filter names the document (`$doc`, `$all`) the navigation is blocked instead, as the filter blocks it in uBO; a typeless filter covers every other type.
+- **`redirect=none`** is a block that no stand-in may answer.
+- **`:N`** (uBO's rank among competing redirects) lifts a redirect one priority, so a specific stand-in wins over a site-wide `noopjs`. Ranks are not ordered among themselves.
+- **`@@…$redirect-rule`** withholds a stand-in: on the sites it names the request stays blocked. It is resolved across lists at build time, as `$badfilter` is, into a block at the redirect's own priority. An exception that matches no shipped redirect is listed in the skip log.
+- **`$redirect-rule=`** means "if another filter blocks this, serve the stand-in instead", which DNR cannot say. What the other filters block is known at build time, though: a host-anchored filter (`||host/path$script,redirect-rule=noopjs`) is emitted as a redirect when a block rule in the shipped lists covers the same URL, narrowed to the request types, the party and the sites it shares with that block (43 of the 87 in the vendored lists; the rest are listed as `redirect-rule-no-block`). The redirect is compiled directly behind the block it stands on, in that block's ruleset file — not in the list that wrote it — so the two are switched on and off together and a request nothing blocks is never rewritten. The cost of that placement: with EasyList on and uBO Filters off, a stand-in uBO Filters asked for is still served. The site-wide form (`*$script,redirect-rule=noopjs,domain=site`, 346 filters) asks for a stand-in for whatever is blocked on a site and is still dropped.
+
+Not verified in a browser, because nothing in this repository runs one: that the two clips (`noop-0.1s.mp3`, `noop-1s.mp4`, both generated by `scripts/generate-media-stubs.mjs`) play — their structure is tested; that a redirect lands on these files on every Chrome this manifest allows (the Chromium extensions team announced `use_dynamic_url` as honoured from Chrome 130 and silently ignored before; uBO Lite ships the same arrangement from Chrome 128); and that a script served from the extension loads beneath a strict page CSP. The detector fixture (`tests/fixtures/detectors/`) measures all three: `stand-in-media`, `web-accessible-files`, and `ad-scripts` on its `/csp/` page. See `web_accessible_resources/README.md` for where each file comes from — `google-ima.js` is a modified Mozilla shim under MPL-2.0, everything else is this project's.
 
 ### MV3 Rule Limits
 | Type | Limit | Our Usage |
@@ -311,7 +327,7 @@ This extension uses the standard **ABP/EasyList filter syntax** with uBlock Orig
 ||ads.example.com^$script,image       # Block specific resource types
 ||ads.example.com^$third-party        # Block only third-party requests
 @@||safe.example.com^                 # Exception (allow)
-||example.com^$redirect=1x1.gif       # Redirect to blank pixel
+||example.com^$redirect=1x1.gif       # Answer with a transparent pixel
 ||example.com^$removeparam=utm_source # Strip query parameter
 ```
 

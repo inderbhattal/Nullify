@@ -145,6 +145,7 @@ jobs:
             manifest.json \
             assets/ \
             rules/ \
+            web_accessible_resources/ \
             dist/ \
             src/shared/wasm/ \
             src/popup/popup.html \

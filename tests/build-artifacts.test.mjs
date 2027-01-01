@@ -487,6 +487,53 @@ test('the MAIN-world bundle is injected from the package, never fetched by URL',
   }
 });
 
+// ---------------------------------------------------------------------------
+// The redirect resources are web-accessible — those files, and nothing else
+// ---------------------------------------------------------------------------
+
+test('redirect resources are exposed file by file, behind a per-session URL', async () => {
+  // A DNR `redirect.extensionPath` only works for a web-accessible file, so
+  // this folder has to be exposed; how is what matters. `use_dynamic_url`
+  // makes the URL a per-session id, so a page cannot probe the extension by
+  // its own id. Files are listed one by one — a `folder/*` grant would also
+  // expose whatever else is put there, starting with its README.
+  const { redirectResourceFiles, REDIRECT_RESOURCE_DIR } = await import('../src/shared/redirect-resources.js');
+  const manifest = readJson('manifest.json');
+  const entries = manifest.web_accessible_resources || [];
+  assert.equal(entries.length, 1, 'one web-accessible entry: the redirect resources');
+  const [entry] = entries;
+  assert.equal(entry.use_dynamic_url, true, 'without use_dynamic_url the files answer at the extension\'s own id');
+  assert.deepEqual(entry.matches, ['<all_urls>'], 'a redirect can stand in on any site');
+  assert.ok(entry.resources.length >= 20, `resources listed: ${entry.resources.length}`);
+
+  const known = new Set(redirectResourceFiles());
+  for (const resource of entry.resources) {
+    assert.doesNotMatch(resource, /[*?]/, `${resource}: name the file, not a pattern`);
+    assert.ok(resource.startsWith(`${REDIRECT_RESOURCE_DIR}/`), `${resource} is outside ${REDIRECT_RESOURCE_DIR}/`);
+    const file = resource.slice(REDIRECT_RESOURCE_DIR.length + 1);
+    assert.ok(known.has(file), `${resource} is not in src/shared/redirect-resources.js`);
+    assert.ok(fs.statSync(path.join(ROOT, resource)).isFile(), `${resource} does not exist`);
+  }
+  assert.equal(new Set(entry.resources).size, entry.resources.length, 'no file listed twice');
+  assert.deepEqual([...entry.resources].sort(), entry.resources, 'kept sorted, so a diff shows what changed');
+  assert.ok(!entry.resources.some((r) => /readme/i.test(r)), 'the folder\'s README is not a resource');
+});
+
+test('the release ZIP carries the redirect resources', () => {
+  // The rulesets point at these files by path. A ZIP without the folder
+  // installs cleanly and then fails every redirect — the request errors, which
+  // is exactly what a blocked request does and what the stand-in is there to
+  // avoid.
+  const workflow = fs.readFileSync(path.join(ROOT, '.github', 'workflows', 'build.yml'), 'utf8');
+  const zip = /zip -r "release\/nullify-\$TAG\.zip"([\s\S]*?)-x /.exec(workflow);
+  assert.ok(zip, 'build.yml must package the release with zip -r … -x …');
+  const packaged = zip[1].split(/[\s\\]+/).filter(Boolean);
+  assert.ok(packaged.includes('web_accessible_resources/'), `the ZIP lists ${packaged.join(' ')}`);
+  for (const still of ['manifest.json', 'rules/', 'dist/']) {
+    assert.ok(packaged.includes(still), `${still} must still be packaged`);
+  }
+});
+
 test('all three engines agree on the runtime allowlist band', async () => {
   // Three files have to agree for §4.5 to stay fixed: both allowlist rule
   // builders pick the priority they write on `allowAllRequests`, and the build

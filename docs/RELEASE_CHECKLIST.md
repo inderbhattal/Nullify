@@ -167,6 +167,10 @@ node scripts/serve-detectors.mjs   # loopback only; prints each page load's resu
         code, on both variants;
       - `timer-id` — a suppressed timer still returns a number, on both
         variants;
+      - `handover-answer` — nothing answers a greeting or a delivery the
+        page forges in the extension's own document-start protocol, on
+        both variants. With `docStartScriptlets` off there is nothing that
+        could; it has to stay `pass` in the flag-on run below;
       - `web-accessible-files` — nothing in the package can be fetched by
         URL, on the no-CSP page (under `/csp/` the page's own policy can
         refuse the request first, and the probe says so). It takes the
@@ -200,7 +204,8 @@ node scripts/serve-detectors.mjs   # loopback only; prints each page load's resu
         inline script (`docs/REVIEW-2026-09.md` §4.6). Note the worst
         "+N ms".
       - `new-globals` — the scriptlet bootstrap leaves `__nullifyBootKey`
-        on `window`, and goes away with the same work.
+        on `window`. It is gone on the `docStartScriptlets` path (the
+        flag-on run below), which ships off in this release.
       - `stack-trace-url` — an error thrown from a hook can name the
         extension's own script.
       - `bait-scripts`, `bait-elements` — a blocked ad script fails to load
@@ -212,6 +217,82 @@ node scripts/serve-detectors.mjs   # loopback only; prints each page load's resu
         Analytics are answered only on the sites the lists name, and this
         page is not one: those three still fail here.
       - `cross-realm-tostring` — inherent to Proxy-based hooks.
+- [ ] **`docStartScriptlets`: the flag-off run.** Everything above is it.
+      The flag ships off, and a profile that never stored it must make the
+      same Chrome calls as the last release. In the service-worker console
+      (chrome://extensions → Nullify → "service worker"),
+      `await chrome.scripting.getRegisteredContentScripts()` lists
+      `nullify-youtube-shield` and nothing else, and
+      `await chrome.storage.local.get('featureFlags')` is empty.
+- [ ] **`docStartScriptlets`: the flag-on run.** No UI writes the flag.
+      In the same console:
+
+      ```js
+      const { featureFlags = {} } = await chrome.storage.local.get('featureFlags');
+      await chrome.storage.local.set({ featureFlags: { ...featureFlags, docStartScriptlets: true } });
+      chrome.runtime.reload();
+      ```
+
+      The worker reads flags when it starts, so nothing changes until it
+      does; `chrome.runtime.reload()` restarts it at once (and closes this
+      console — open it again). Without the reload the flag takes effect
+      the next time Chrome starts the worker, some 30 s after its last
+      event. Then:
+  - [ ] `await chrome.scripting.getRegisteredContentScripts()` now also
+        lists `nullify-scriptlet-boot` (`world: "MAIN"`) and
+        `nullify-scriptlet-relay` (`world: "ISOLATED"`), both
+        `document_start` with `allFrames`. Note the order Chrome lists
+        them in.
+  - [ ] Reload both fixture pages. None of this path has run in a
+        browser, so record each line:
+      - `filters-active` — names every trap, as in the flag-off run. On
+        `/csp/` this is also the answer to whether a registered
+        MAIN-world script and an event hand-over work beneath a strict
+        page policy. If it names none, the hand-over failed *and* the
+        fallback did not cover it: stop, that is a release blocker.
+      - `new-globals` — now `pass`: no `__nullifyBootKey`. If the key
+        is still reported, the page was served by the fallback, which
+        means the boot and the relay did not meet. Note which variant.
+      - `handover-answer` — `pass`. `detected` means one side was
+        still listening when the page's scripts ran; the summary says
+        which.
+      - `head-script-race` — still `detected`: the specs arrive with the
+        worker's reply. Note the worst "+N ms" beside the flag-off figure;
+        it should be smaller, and by how much is the result of this run.
+      - `stack-trace-url` — note the file it names
+        (`scriptlets-main.js` on this path).
+  - [ ] The fallback. In the worker console run
+        `await chrome.scripting.unregisterContentScripts({ ids: ['nullify-scriptlet-boot', 'nullify-scriptlet-relay'] })`
+        and reload the fixture: `filters-active` still names every trap
+        and `new-globals` reports the boot key again. `chrome.runtime.reload()`
+        puts the pair back.
+  - [ ] Back/forward cache. Open the fixture, follow a link away, press
+        Back: in the page console `__probeSetConstant === true` on the
+        restored page.
+  - [ ] A tab open across a reload. With a fixture tab open, reload the
+        extension from chrome://extensions, then reload the tab at once:
+        every trap is named, whichever path served it.
+  - [ ] Allowlist. Pause Nullify on `detectors.localhost` from the popup,
+        reload: no trap is named, and `handover-answer` is `pass`.
+        Resume, reload: every trap is back.
+  - [ ] Prerender, if this Chrome prerenders the page (DevTools →
+        Application → Speculative loads shows it): activate the prerendered
+        fixture and read `filters-active`. Note the result either way.
+  - [ ] Run the YouTube section above again with the flag on.
+  - [ ] `chrome.runtime.sendMessage({type:'GET_ERROR_REPORT'})` shows no
+        `scriptlet:registration` entry.
+- [ ] **`docStartScriptlets`: off again.** Store `false`, do not remove
+      the key: a stored `false` is what tells the worker to look for the
+      pair and remove it.
+
+      ```js
+      const { featureFlags = {} } = await chrome.storage.local.get('featureFlags');
+      await chrome.storage.local.set({ featureFlags: { ...featureFlags, docStartScriptlets: false } });
+      chrome.runtime.reload();
+      ```
+
+      `getRegisteredContentScripts()` is back to the shield alone, and
+      the fixture's `new-globals` reports the boot key again.
 - [ ] Remove the fixture's lines from My Filters.
 
 ## Settings & UI

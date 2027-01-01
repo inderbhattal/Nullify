@@ -65,7 +65,9 @@ nullify/
 │   │   ├── content-main.js         # Entry point, coordinates cosmetic + scriptlets
 │   │   └── cosmetic-engine.js      # CSS injection, MutationObserver, procedural filters
 │   ├── scriptlets/                 # uBO-compatible scriptlets (run in MAIN world)
-│   │   ├── index.js                # Registry + executor (dispatcher under a per-session key)
+│   │   ├── registry.js             # Registry + dispatcher, shared by the two boots
+│   │   ├── index.js                # Boot-key boot (dispatcher under a per-session key)
+│   │   ├── main-boot.js            # Document-start boot, no global (flag docStartScriptlets)
 │   │   ├── abort-on-property-read.js
 │   │   ├── abort-on-property-write.js
 │   │   ├── set-constant.js
@@ -98,7 +100,9 @@ The content script loads cosmetic rules from `rules/cosmetic-rules.json` and inj
 ### Scriptlet Injection (MAIN world)
 The service worker injects the `scriptlets-world.js` bundle into the page's MAIN JavaScript context with `chrome.scripting.executeScript({ world: 'MAIN', files })`. There is no `<script>` tag and the bundle is not a web-accessible resource, so a page cannot fetch it by URL. The bundle registers its dispatcher on `window` under a random per-session key (non-enumerable; there is no fixed `window.__adblockScriptlets` global), and a second `executeScript` call hands that dispatcher the scriptlets for the current page.
 
-The registry in `src/scriptlets/index.js` dispatches 92 registry names (uBO aliases included) over 48 implementations — uBO ships more, and rules naming one we do not have resolve to nothing rather than failing the page.
+Behind the `docStartScriptlets` flag (off in this release) the same scriptlets take a second route that uses no `executeScript` at all. The worker registers two `document_start` content scripts, `scriptlets-main.js` in the MAIN world and `scriptlet-relay.js` in the isolated one. They meet on a single DOM event before any page script runs and keep a random event name between them; the page's scriptlets then arrive in the content script's one start-up reply and cross over on that name. Nothing is put on `window`, and a frame the pair did not reach falls back to the route above. The scriptlets still land after the reply, so a page's first inline script can still run ahead of them; closing that gap is the `chrome.userScripts` path, which is not built yet.
+
+The registry in `src/scriptlets/registry.js` dispatches 92 registry names (uBO aliases included) over 48 implementations — uBO ships more, and rules naming one we do not have resolve to nothing rather than failing the page.
 
 ### Redirect resources (`$redirect=`)
 A blocked request fails, and "did the ad script fail to load" is the first thing an anti-adblock check asks. `$redirect=<name>` answers the request instead, with a stand-in from `web_accessible_resources/`: a script that defines the API the page is about to call (`google.ima`, `googletag`, `adsbygoogle`, `ga`, …), a silent clip a player can play to the end, a transparent pixel, an empty document. The names are uBlock Origin's, because that is what the lists write; `src/shared/redirect-resources.js` maps every name and alias to a file, and a filter that names one it does not have keeps its block and loses only the stand-in (`redirect-unknown-resource` in the skip log — zero in the vendored lists).

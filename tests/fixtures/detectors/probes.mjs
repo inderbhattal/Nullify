@@ -27,7 +27,7 @@
  *   sleep     a timer the probes may use that no rule on the page can match
  */
 
-export const FIXTURE_VERSION = 2;
+export const FIXTURE_VERSION = 3;
 
 /** Marker strings the user filters in user-filters.txt key on. */
 export const MARKERS = Object.freeze({
@@ -476,6 +476,56 @@ export function probeHeadScriptRace({ early, late }) {
       details);
   }
   return result(id, title, 'pass', `all ${onTime.length} active traps were in place before the first inline script`, details);
+}
+
+/**
+ * What Nullify's two document-start scripts say to each other before the page
+ * runs (src/shared/scriptlet-channel.js; tests/detector-fixture.test.mjs keeps
+ * these in step with it). The one thing in this file that is specific to one
+ * blocker: a page cannot stumble on a protocol, it has to know it.
+ */
+export const HANDOVER = Object.freeze({ greeting: 'c7b1e09f', roles: Object.freeze(['b', 'r']) });
+
+const HEX_DIGITS = '0123456789abcdef';
+const randomHexName = () => {
+  let name = '';
+  for (let i = 0; i < 32; i++) name += HEX_DIGITS[Math.floor(Math.random() * 16)];
+  return name;
+};
+
+/**
+ * Forged hand-over: does anything answer a page that speaks the blocker's own
+ * document-start protocol? The scriptlet boot and its relay meet on one fixed
+ * event name before any page script exists, and must be deaf on it afterwards.
+ * A page that gets an answer has found the blocker without touching a hook —
+ * and, if its name is then accepted as the channel, can feed the boot specs or
+ * read the ones meant for it.
+ *
+ * Both roles are tried. A greeting is answered by cancelling it, and so is a
+ * delivery, so the page reads both answers off `dispatchEvent()`'s return.
+ */
+export function probeHandoverAnswer({ win, doc }) {
+  const id = 'handover-answer';
+  const title = 'Answer to a forged hand-over';
+  if (typeof win.CustomEvent !== 'function' || typeof doc.dispatchEvent !== 'function') {
+    return result(id, title, 'skipped', 'this page cannot dispatch a CustomEvent', {});
+  }
+  const answers = [];
+  const tried = [];
+  for (const role of HANDOVER.roles) {
+    const name = randomHexName();
+    tried.push(role);
+    const greeting = new win.CustomEvent(HANDOVER.greeting, { detail: `${role}:${name}`, cancelable: true });
+    if (doc.dispatchEvent(greeting) === false) answers.push(`a greeting sent as "${role}" was taken`);
+    // An empty list: a boot that adopted the forged name would take it and run nothing.
+    const delivery = new win.CustomEvent(name, { detail: '[]', cancelable: true });
+    if (doc.dispatchEvent(delivery) === false) answers.push(`a delivery on the name sent as "${role}" was taken`);
+  }
+  const details = { greeting: HANDOVER.greeting, rolesTried: tried, answers };
+  if (answers.length === 0) {
+    return result(id, title, 'pass', 'nothing answered a forged greeting or a forged delivery', details);
+  }
+  return result(id, title, 'detected', answers.join('; '), details);
 }
 
 /** Shape of the callables a detector inspects, against the clean realm's. */
@@ -1008,6 +1058,7 @@ export async function runAll(ctx) {
   await run(probeCrossRealmToString);
   await run(probeTimerIds);
   await run(probeGlobals);
+  await run(probeHandoverAnswer);
   await run(probeStackTraces);
   await run(probeWebAccessible);
   await run(probeBaitElements);

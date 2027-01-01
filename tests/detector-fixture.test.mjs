@@ -37,6 +37,7 @@ import {
 import {
   AD_SCRIPTS,
   BAIT_SCRIPTS,
+  HANDOVER,
   MARKERS,
   STAND_IN_MEDIA,
   TRAP_KEYS,
@@ -54,6 +55,7 @@ import {
   parseExtensionIds,
   probeCrossRealmToString,
   probeGlobals,
+  probeHandoverAnswer,
   probeHeadScriptRace,
   probeNativeShape,
   probeStackTraces,
@@ -67,6 +69,7 @@ import {
   watchCalls,
 } from './fixtures/detectors/probes.mjs';
 import { REDIRECT_RESOURCE_DIR, redirectResourceFiles, resolveRedirectResource } from '../src/shared/redirect-resources.js';
+import { GREETING, ROLE_BOOT, ROLE_RELAY } from '../src/shared/scriptlet-channel.js';
 import { loadServiceWorker } from './sw-harness/sw-loader.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -701,12 +704,15 @@ function fakePage({ blocker, brokenClip = null }) {
     getElementById: () => null,
     createElement: makeElement,
     querySelectorAll: () => [],
+    // Nothing on this page listens for a hand-over greeting.
+    dispatchEvent: () => true,
   };
   const suppressed = (fn) => blocker && /__probe(Timer|Interval)Needle/.test(String(fn));
   const win = {
     __detectors: early,
     location: { href: 'http://detectors.localhost:8787/', hostname: 'detectors.localhost' },
     navigator: { userAgent: 'TestBrowser/1.0' },
+    CustomEvent,
     JSON: { parse: JSON.parse, stringify: JSON.stringify },
     Object: { defineProperty: Object.defineProperty },
     Function: { prototype: { toString: Function.prototype.toString } },
@@ -751,7 +757,7 @@ function fakePage({ blocker, brokenClip = null }) {
 
 const EVERY_PROBE = [
   'filters-active', 'head-script-race', 'native-shape', 'cross-realm-tostring', 'timer-id',
-  'new-globals', 'stack-trace-url', 'web-accessible-files', 'bait-elements', 'bait-scripts', 'ad-scripts',
+  'new-globals', 'handover-answer', 'stack-trace-url', 'web-accessible-files', 'bait-elements', 'bait-scripts', 'ad-scripts',
   'stand-in-url', 'stand-in-media',
 ];
 
@@ -761,7 +767,7 @@ test('a full run on an untouched page finds nothing to report', async () => {
   const byId = Object.fromEntries(report.probes.map((probe) => [probe.id, probe]));
 
   assert.equal(report.summary.detected, 0, JSON.stringify(report.probes.filter((p) => p.status === 'detected'), null, 1));
-  for (const id of ['native-shape', 'cross-realm-tostring', 'new-globals', 'web-accessible-files', 'bait-elements', 'bait-scripts', 'ad-scripts', 'stand-in-media']) {
+  for (const id of ['native-shape', 'cross-realm-tostring', 'new-globals', 'handover-answer', 'web-accessible-files', 'bait-elements', 'bait-scripts', 'ad-scripts', 'stand-in-media']) {
     assert.equal(byId[id].status, 'pass', `${id}: ${byId[id].summary}`);
   }
   // Nothing is hooked, so the rule-driven probes have nothing to measure —
@@ -791,6 +797,7 @@ test('a full run on a page a blocker has worked on reports each tell, by probe',
   assert.equal(byId['timer-id'].status, 'pass', 'its timers still hand back real ids');
   assert.equal(byId['new-globals'].status, 'detected');
   assert.deepEqual(byId['new-globals'].details.addedAfterFirstScript, ['__nullifyBootKey']);
+  assert.equal(byId['handover-answer'].status, 'pass', 'this stand-in blocker has no channel to answer on');
   assert.equal(byId['stack-trace-url'].status, 'pass', 'its errors name nobody');
   assert.equal(byId['web-accessible-files'].status, 'pass');
   assert.equal(byId['bait-elements'].status, 'detected');
@@ -808,7 +815,7 @@ test('a full run on a page a blocker has worked on reports each tell, by probe',
   assert.deepEqual(byId['stand-in-url'].details.answered, ['adsbygoogle']);
   assert.ok(byId['stand-in-url'].details.callsSeen >= 1);
   assert.equal(byId['stand-in-media'].status, 'pass', byId['stand-in-media'].summary);
-  assert.deepEqual(report.summary, { detected: 7, pass: 5, skipped: 0, info: 1 });
+  assert.deepEqual(report.summary, { detected: 7, pass: 6, skipped: 0, info: 1 });
 });
 
 test('a stand-in clip that will not play is reported as a clip a player would see fail', async () => {
@@ -1002,6 +1009,49 @@ test('the globals probe reports what arrived after the first script, and what is
   assert.deepEqual(diffNames(['a', 'b', '3', 'c', 'c'], ['a'], ['b']), ['c']);
   assert.equal(looksInjected('__nullifyBootKey'), true);
   assert.equal(looksInjected('requestAnimationFrame'), false);
+});
+
+test('the hand-over probe speaks the protocol the extension speaks', () => {
+  assert.equal(HANDOVER.greeting, GREETING, 'probes.mjs carries its own copy: it is served to a page, not bundled');
+  assert.deepEqual([...HANDOVER.roles].sort(), [ROLE_BOOT, ROLE_RELAY].sort());
+});
+
+test('the hand-over probe: a cancelled greeting or delivery is an answer, silence is a pass', () => {
+  const sent = [];
+  const page = (answer) => ({
+    win: { CustomEvent },
+    doc: { dispatchEvent(event) { sent.push(event); return !answer(event); } },
+  });
+
+  const quiet = probeHandoverAnswer(page(() => false));
+  assert.equal(quiet.status, 'pass');
+  assert.deepEqual(quiet.details.rolesTried, ['b', 'r']);
+  assert.equal(sent.length, 4, 'a greeting and a delivery per role');
+  for (const event of sent) assert.equal(event.cancelable, true, 'the answer is read off dispatchEvent\'s return');
+  const greetings = sent.filter((event) => event.type === GREETING);
+  assert.deepEqual(greetings.map((event) => event.detail.slice(0, 2)), ['b:', 'r:']);
+  for (const event of greetings) assert.match(event.detail, /^[br]:[0-9a-f]{32}$/, 'well-formed, or a listener would ignore it');
+  const deliveries = sent.filter((event) => event.type !== GREETING);
+  assert.deepEqual(deliveries.map((event) => event.type), greetings.map((event) => event.detail.slice(2)),
+    'each delivery goes to the name its greeting announced');
+  assert.deepEqual(deliveries.map((event) => event.detail), ['[]', '[]'], 'and asks for nothing to be run');
+
+  // A relay still waiting for its boot takes a greeting sent as the boot.
+  const waitingRelay = probeHandoverAnswer(page((event) => event.type === GREETING && event.detail.startsWith('b:')));
+  assert.equal(waitingRelay.status, 'detected');
+  assert.deepEqual(waitingRelay.details.answers, ['a greeting sent as "b" was taken']);
+
+  // A boot still waiting takes one sent as the relay, then accepts a delivery on that name.
+  let adopted = null;
+  const waitingBoot = probeHandoverAnswer(page((event) => {
+    if (event.type === GREETING && event.detail.startsWith('r:')) { adopted = event.detail.slice(2); return true; }
+    return event.type === adopted;
+  }));
+  assert.equal(waitingBoot.status, 'detected');
+  assert.deepEqual(waitingBoot.details.answers,
+    ['a greeting sent as "r" was taken', 'a delivery on the name sent as "r" was taken']);
+
+  assert.equal(probeHandoverAnswer({ win: {}, doc: {} }).status, 'skipped');
 });
 
 test('extension ids are recovered from stack traces and from ?ext=', () => {

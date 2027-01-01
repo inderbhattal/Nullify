@@ -988,3 +988,21 @@ test('the worker and the content script know scriptlets by name only', async () 
   const worker = (await importGraph('src/background/service-worker.js')).map(({ file }) => file);
   assert.ok(worker.includes('src/shared/scriptlet-names.js'), 'the names-only mirror is what the worker reads');
 });
+
+test('the release checklist can switch docStartScriptlets on and off, and says what to look for', async () => {
+  const checklist = fs.readFileSync(path.join(ROOT, 'docs', 'RELEASE_CHECKLIST.md'), 'utf8');
+  const { StorageKeys } = await import('../src/shared/storage.js');
+  const { SCRIPTLET_BOOT_SCRIPT_ID, SCRIPTLET_RELAY_SCRIPT_ID } =
+    await import('../src/background/scriptlet-registration.js');
+
+  // No UI writes the flag: the console lines are the only way in, so they
+  // have to name the real storage key and the real flag.
+  assert.ok(checklist.includes(`chrome.storage.local.get('${StorageKeys.FEATURE_FLAGS}')`));
+  assert.match(checklist, /docStartScriptlets: true/);
+  assert.match(checklist, /docStartScriptlets: false/,
+    'switching off must store false: a removed key is "never set", and the registration would stay');
+  assert.match(checklist, /chrome\.runtime\.reload\(\)/, 'the flag is read at worker start');
+  for (const id of [SCRIPTLET_BOOT_SCRIPT_ID, SCRIPTLET_RELAY_SCRIPT_ID]) {
+    assert.ok(checklist.includes(id), `the checklist must say what getRegisteredContentScripts() shows: ${id}`);
+  }
+});

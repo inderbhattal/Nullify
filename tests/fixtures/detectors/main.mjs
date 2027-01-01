@@ -5,7 +5,7 @@
  * script has long since recorded what the page looked like at its first
  * instant. Everything here is the "now" side of that comparison.
  */
-import { runAll, parseExtensionIds } from './probes.mjs';
+import { runAll, parseExtensionIds, REACH_WATCHER } from './probes.mjs';
 
 const FIXTURE_HOSTNAME = 'detectors.localhost';
 const STATUS_ORDER = ['detected', 'pass', 'skipped', 'info'];
@@ -98,6 +98,12 @@ function wireControls() {
     other.textContent = 'Switch to the strict-CSP page';
   }
   $('rerun').addEventListener('click', () => { location.reload(); });
+  // `opener-reach`: a second window that reloads this page and watches the
+  // new document arrive. It needs this click: a pop-up is not opened without.
+  $('watch-reload').addEventListener('click', () => {
+    const watcher = window.open(REACH_WATCHER, 'probe-watcher', 'popup,width=480,height=200');
+    if (!watcher) $('watch-reload').textContent = 'The pop-up was blocked: allow it and click again';
+  });
   $('copy-json').addEventListener('click', async () => {
     try {
       await navigator.clipboard.writeText($('json').textContent);

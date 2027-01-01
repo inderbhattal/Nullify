@@ -27,7 +27,7 @@
  *   sleep     a timer the probes may use that no rule on the page can match
  */
 
-export const FIXTURE_VERSION = 5;
+export const FIXTURE_VERSION = 6;
 
 /** Marker strings the user filters in user-filters.txt key on. */
 export const MARKERS = Object.freeze({
@@ -559,9 +559,10 @@ const REUSE_EVENT = 'probe-window-reuse';
  * wrote there first is still there when a `document_start` script runs: a
  * replaced `addEventListener`, a listener on the blocker's fixed event name.
  * "Before any page script" would not be true of such a frame, and that is the
- * premise Nullify's document-start channel stands on. Its boot declines the
- * channel in windows it can tell another same-origin window may have prepared;
- * this probe says whether that caution is needed at all.
+ * premise Nullify's document-start channel stands on. It is one of the reasons
+ * that channel serves top-level documents only and leaves every frame to the
+ * worker; this probe says what a browser does, for the day frames are looked
+ * at again.
  *
  * It involves no blocker. The page prepares a frame three ways before the
  * frame has loaded — a property on its Window, a change to an intrinsic of
@@ -645,6 +646,66 @@ export async function probeWindowReuse({ win, doc, sleep }) {
   return result(id, title, 'info',
     `this browser keeps a frame's Window across its first same-origin load: ${survived.join(', ')} survived. `
     + 'A page can prepare such a frame before a document_start script runs in it', details);
+}
+
+/** The page the `opener-reach` probe opens in a second window. */
+export const REACH_WATCHER = 'watcher.html';
+/** What that window leaves on this one: the fixture's own marks, not a blocker's. */
+export const REACH_MARKS = Object.freeze(['__probeReach', '__probeReachHeard']);
+
+/**
+ * Can a window that merely holds a handle to this one get into a reloaded
+ * document before that document's own first script, and before a
+ * `document_start` script?
+ *
+ * A window of the same origin that keeps a reference to this one — a pop-up
+ * this tab opened, which still has `opener` after the tab reloads — is in no
+ * frame tree, and nothing here can tell that it exists. If the browser lets
+ * its script run between the new document's commit and the new document's
+ * first scripts, it can be first on that document: listen on it, write to its
+ * window. A blocker whose `document_start` scripts find each other through an
+ * event on the document cannot tell such a listener from its own, so this is
+ * a limit of that design rather than something a probe can catch it at. The
+ * probe only establishes the fact for this browser.
+ *
+ * It involves no blocker and needs a click ("Watch a reload"): `watcher.html`
+ * opens in a second window, reloads this page and watches for the new
+ * document. The page's first script records what the watcher had done by
+ * then. Whether the document had a root element when the watcher got in says
+ * which side of `document_start` it was on: those scripts run as the root
+ * element is created. `info` whatever the outcome.
+ */
+export function probeOpenerReach({ win }) {
+  const id = 'opener-reach';
+  const title = 'A window that watches this one reload';
+  const first = win.__detectors && win.__detectors.reach;
+  if (!first || first.watched !== true) {
+    return result(id, title, 'skipped',
+      'not asked for: "Watch a reload" opens a second window that reloads this page and watches the new document arrive', {});
+  }
+  const plain = (left) => (left && typeof left === 'object'
+    ? { readyState: String(left.readyState), hasRoot: left.hasRoot === true, polls: Number(left.polls) || 0 }
+    : null);
+  const atFirstScript = plain(first.property);
+  const reached = {
+    property: atFirstScript !== null,
+    listener: first.heard === true,
+    beforeRoot: atFirstScript !== null && atFirstScript.hasRoot === false,
+  };
+  const details = { reached, atFirstScript, arrivedLater: null };
+  if (!reached.property && !reached.listener) {
+    details.arrivedLater = plain(win[REACH_MARKS[0]]);
+    return result(id, title, 'info',
+      'a window that held a handle to this page did not get into the reloaded document before its first script', details);
+  }
+  const did = [reached.property ? 'wrote a property on the new window' : null, reached.listener ? 'heard an event on the new document' : null]
+    .filter(Boolean).join(' and ');
+  if (reached.beforeRoot) {
+    return result(id, title, 'info',
+      `a window that held a handle to this page was in the reloaded document before it had a root element, that is before any document_start script: it ${did} ahead of this page's first script`, details);
+  }
+  return result(id, title, 'info',
+    `a window that held a handle to this page ${did} ahead of this page's first script, but got in after its root element existed: document_start scripts had run by then`, details);
 }
 
 /** Shape of the callables a detector inspects, against the clean realm's. */
@@ -894,7 +955,7 @@ export function probeGlobals({ win, doc, clean, early, pageGlobals = [] }) {
   const id = 'new-globals';
   const title = 'Globals added to window';
   if (!clean) return result(id, title, 'skipped', 'no clean reference realm', {});
-  const ignore = ['__detectors', '__detectorResults', MARKERS.setConstant, MARKERS.aopr, ...pageGlobals];
+  const ignore = ['__detectors', '__detectorResults', MARKERS.setConstant, MARKERS.aopr, ...REACH_MARKS, ...pageGlobals];
   const cleanNames = Object.getOwnPropertyNames(clean);
   const nowNames = Object.getOwnPropertyNames(win);
   const earlyNames = (early && early.windowNames) || null;
@@ -1179,6 +1240,7 @@ export async function runAll(ctx) {
   await run(probeGlobals);
   await run(probeHandoverAnswer);
   await run(probeWindowReuse);
+  await run(probeOpenerReach);
   await run(probeStackTraces);
   await run(probeWebAccessible);
   await run(probeBaitElements);

@@ -41,6 +41,23 @@
   var start = D.t0;
   var allowEval = D.variant !== 'strict-csp';
 
+  // `opener-reach` (probes.mjs). A window that holds a handle to this one,
+  // the watcher "Watch a reload" opens, may have been in this document before
+  // this script: it leaves a property and listens for an event. Looked for
+  // here, at the first instant a page script has, and only on the one reload
+  // the watcher asked for.
+  D.reach = { watched: false, property: null, heard: false };
+  try {
+    var store = w.sessionStorage;
+    if (store && store.getItem('probe-opener-reach') === 'watching') {
+      store.removeItem('probe-opener-reach');
+      D.reach.watched = true;
+      D.reach.property = w.__probeReach === undefined ? null : w.__probeReach;
+      if (typeof w.Event === 'function') d.dispatchEvent(new w.Event('probe-opener-reach'));
+      D.reach.heard = w.__probeReachHeard === true;
+    }
+  } catch (e) { D.errors.push(String(e)); }
+
   try { D.windowNames = Object.getOwnPropertyNames(w); } catch (e) { D.errors.push(String(e)); }
   try { D.htmlAttributes = d.documentElement.getAttributeNames(); } catch (e) { D.errors.push(String(e)); }
 
@@ -127,6 +144,7 @@
     <a href="results.json">Last results as JSON</a>
     <button id="copy-json" type="button" disabled>Copy JSON</button>
     <button id="rerun" type="button">Reload and rerun</button>
+    <button id="watch-reload" type="button">Watch a reload</button>
   </nav>
 </header>
 

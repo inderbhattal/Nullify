@@ -267,6 +267,13 @@ node scripts/serve-detectors.mjs   # loopback only; prints each page load's resu
         release that looks at frames again: if anything "survived", a
         page can prepare a same-origin frame before a `document_start`
         script runs in it.
+      - `opener-reach` — not about Nullify either, and not automatic:
+        on `/`, click "Watch a reload" and allow the pop-up. A second
+        window reloads the page and watches the new document arrive; the
+        line then says whether that window was in the document before its
+        first script, and on which side of `document_start`. Record it.
+        The step "A window that only holds a handle" below says what each
+        outcome means for the flag.
       - `head-script-race` — depends on user scripts, see the next step.
         Without them it is still `detected`: the specs arrive with the
         worker's reply. Note the worst "+N ms" beside the flag-off figure;
@@ -331,6 +338,33 @@ node scripts/serve-detectors.mjs   # loopback only; prints each page load's resu
         it does without the flag. If `__seen` is not defined there, this
         Chrome gave the opened window a fresh Window for the load, and the
         step says nothing either way: note that.
+  - [ ] A window that only holds a handle: a limit of this design, not a
+        check that can fail. A window of the page's own origin that keeps a
+        reference to the tab (a pop-up the page opened, which still has
+        `opener` after the tab reloads) is in no frame tree, and nothing in
+        the new document can tell that it exists. If its script runs
+        between the new document's commit and `document_start`, it can
+        listen for the fixed greeting on that document, cancel the relay's
+        greeting, read the name in it and cancel the delivery: the relay is
+        told "taken", no fallback is asked for, and the page runs without
+        scriptlets. Nothing in the protocol closes that: whatever the boot
+        can say through the document, a window with its hands on that
+        document can say too. The same window can defeat the injected
+        scriptlets of the flag-off path as well, by getting to what they
+        hook before they do; what the flag adds is that it need not know
+        what they hook. Read the `opener-reach` line:
+      - "did not get into the reloaded document before its first script",
+        or "got in after its root element existed": in this Chrome such a
+        window is not ahead of a `document_start` script on a reload. The
+        limit stays on paper for this kind of navigation; say so in the
+        release notes of the build that turns the flag on.
+      - "was in the reloaded document before it had a root element": the
+        limit is real here. A site that wants to switch its scriptlets off
+        can, by keeping a same-origin window open. Whether the flag may be
+        turned on by default with that is a decision to take before it is,
+        not after; the flag-off path is the fallback for a site that is
+        found doing it (its pages can be left to the worker).
+      - Skipped: the pop-up was blocked, or the button was not clicked.
   - [ ] The fallback. In the worker console run
         `await chrome.scripting.unregisterContentScripts({ ids: ['nullify-scriptlet-boot', 'nullify-scriptlet-relay'] })`
         and reload the fixture: `filters-active` still names every trap

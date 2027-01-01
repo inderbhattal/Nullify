@@ -58,6 +58,9 @@ import {
   probeHandoverAnswer,
   probeWindowReuse,
   REUSE_FRAME,
+  probeOpenerReach,
+  REACH_WATCHER,
+  REACH_MARKS,
   probeHeadScriptRace,
   probeNativeShape,
   probeStackTraces,
@@ -516,7 +519,7 @@ test('the inline head script is first, self-contained, and names the traps probe
  * Run the page's inline first script in a bare realm with a hand-cranked
  * clock and timer queue, so the test decides when each "trap" appears.
  */
-function runInlineScript({ variant = 'plain' } = {}) {
+function runInlineScript({ variant = 'plain', prepare = null } = {}) {
   const html = read('index.html');
   const source = /<script nonce="__NONCE__">([\s\S]*?)<\/script>/.exec(html)[1];
   const clock = { now: 5 };
@@ -538,6 +541,7 @@ function runInlineScript({ variant = 'plain' } = {}) {
     clearInterval: () => {},
     fetch: (url) => { fetches.push(url); return new Promise(() => {}); },
   });
+  if (prepare) prepare(realm);
   vm.runInContext(source, context);
   return {
     realm, clock, timers, fetches,
@@ -759,7 +763,7 @@ function fakePage({ blocker, brokenClip = null }) {
 
 const EVERY_PROBE = [
   'filters-active', 'head-script-race', 'native-shape', 'cross-realm-tostring', 'timer-id',
-  'new-globals', 'handover-answer', 'window-reuse', 'stack-trace-url', 'web-accessible-files', 'bait-elements', 'bait-scripts',
+  'new-globals', 'handover-answer', 'window-reuse', 'opener-reach', 'stack-trace-url', 'web-accessible-files', 'bait-elements', 'bait-scripts',
   'ad-scripts', 'stand-in-url', 'stand-in-media',
 ];
 
@@ -835,6 +839,101 @@ test('window-reuse: skipped where the page\'s policy refuses the frame, or there
   assert.equal(none.status, 'skipped', 'the stand-in page of this suite has no frames');
 });
 
+// ---------------------------------------------------------------------------
+// opener-reach: a window that holds a handle to this one, watching it reload
+// ---------------------------------------------------------------------------
+
+const watchedLoad = (reach, late = undefined) => ({ __detectors: { reach }, __probeReach: late });
+
+test('opener-reach: not asked for, the probe is skipped and says how to ask', () => {
+  for (const win of [{}, { __detectors: {} }, watchedLoad({ watched: false, property: null, heard: false })]) {
+    const result = probeOpenerReach({ win });
+    assert.equal(result.status, 'skipped');
+    assert.match(result.summary, /Watch a reload/);
+  }
+});
+
+test('opener-reach: a watcher that was in the new document before its root element was ahead of document_start', () => {
+  const result = probeOpenerReach({
+    win: watchedLoad({ watched: true, property: { readyState: 'loading', hasRoot: false, polls: 41 }, heard: true }),
+  });
+  assert.equal(result.status, 'info', 'a fact about the browser, not a tell');
+  assert.match(result.summary, /before it had a root element/);
+  assert.match(result.summary, /document_start/);
+  assert.deepEqual(result.details.reached, { property: true, listener: true, beforeRoot: true });
+  assert.doesNotThrow(() => JSON.stringify(result));
+});
+
+test('opener-reach: in after the root element, or not before the first script at all, are told apart', () => {
+  const afterRoot = probeOpenerReach({
+    win: watchedLoad({ watched: true, property: { readyState: 'loading', hasRoot: true, polls: 7 }, heard: false }),
+  });
+  assert.equal(afterRoot.status, 'info');
+  assert.match(afterRoot.summary, /after its root element/);
+  assert.deepEqual(afterRoot.details.reached, { property: true, listener: false, beforeRoot: false });
+
+  const late = probeOpenerReach({
+    win: watchedLoad({ watched: true, property: null, heard: false }, { readyState: 'interactive', hasRoot: true, polls: 90 }),
+  });
+  assert.equal(late.status, 'info');
+  assert.match(late.summary, /did not get into the reloaded document before its first script/);
+  assert.deepEqual(late.details.reached, { property: false, listener: false, beforeRoot: false });
+  assert.equal(late.details.arrivedLater.readyState, 'interactive');
+
+  const never = probeOpenerReach({ win: watchedLoad({ watched: true, property: null, heard: false }) });
+  assert.match(never.summary, /did not get into the reloaded document before its first script/);
+  assert.equal(never.details.arrivedLater, null);
+});
+
+test('opener-reach: the first script records it on a watched reload only, and leaves an ordinary load alone', () => {
+  const plain = runInlineScript();
+  assert.deepEqual(JSON.parse(JSON.stringify(plain.D.reach)), { watched: false, property: null, heard: false });
+  assert.deepEqual([...plain.D.errors], []);
+
+  const removed = [];
+  const watched = runInlineScript({
+    prepare: (realm) => {
+      realm.sessionStorage = {
+        getItem: (key) => (key === 'probe-opener-reach' ? 'watching' : null),
+        removeItem: (key) => { removed.push(key); },
+      };
+      // What the watcher left, before this script:
+      realm.__probeReach = { readyState: 'loading', hasRoot: false, polls: 12 };
+      realm.Event = function Event(type) { this.type = type; };
+      realm.document.dispatchEvent = (event) => {
+        if (event.type === 'probe-opener-reach') realm.__probeReachHeard = true;
+      };
+    },
+  });
+  assert.equal(watched.D.reach.watched, true);
+  assert.equal(watched.D.reach.property.hasRoot, false);
+  assert.equal(watched.D.reach.heard, true, 'the watcher\'s listener heard an event this script dispatched');
+  assert.deepEqual(removed, ['probe-opener-reach'], 'one reload is watched, not the next');
+  assert.deepEqual([...watched.D.errors], []);
+});
+
+test('opener-reach: what the watcher leaves on the window is not counted as a blocker\'s global', async () => {
+  const page = fakePage({ blocker: false });
+  for (const mark of REACH_MARKS) page.win[mark] = true; // written after the first script
+  const result = probeGlobals(page);
+  assert.equal(result.status, 'pass', result.summary);
+});
+
+test('opener-reach: the watcher page is served, reloads its opener and nothing else, and shares every name', () => {
+  const watcher = read(REACH_WATCHER);
+  assert.deepEqual(resolveRequestPath('/' + REACH_WATCHER), { variant: 'plain', rel: REACH_WATCHER, needsSlash: false });
+  assert.match(watcher, /location\.reload\(\)/);
+  assert.doesNotMatch(watcher, /\bfetch\(|XMLHttpRequest|\bimport\b|src=/, 'it loads nothing, and runs nothing but its own script');
+  const inline = /<script nonce="__NONCE__">([\s\S]*?)<\/script>/.exec(read('index.html'))[1];
+  assert.deepEqual([...REACH_MARKS], ['__probeReach', '__probeReachHeard']);
+  for (const name of ['probe-opener-reach', ...REACH_MARKS]) {
+    assert.ok(watcher.includes(name), `the watcher never uses ${name}`);
+    assert.ok(inline.includes(name), `the page's first script never uses ${name}`);
+  }
+  assert.match(read('index.html'), /<button id="watch-reload" type="button">/);
+  assert.ok(read('main.mjs').includes('REACH_WATCHER'), 'the button opens the watcher the probe names');
+});
+
 test('window-reuse: the frame document exists, is served, and runs nothing', () => {
   const html = fs.readFileSync(new URL('./fixtures/detectors/frame.html', import.meta.url), 'utf8');
   assert.doesNotMatch(html, /<script/i);
@@ -852,7 +951,7 @@ test('a full run on an untouched page finds nothing to report', async () => {
   }
   // Nothing is hooked, so the rule-driven probes have nothing to measure —
   // and this stand-in page's ad scripts call nothing the probe watches.
-  for (const id of ['head-script-race', 'timer-id', 'stack-trace-url', 'stand-in-url']) {
+  for (const id of ['head-script-race', 'timer-id', 'stack-trace-url', 'stand-in-url', 'opener-reach']) {
     assert.equal(byId[id].status, 'skipped', `${id}: ${byId[id].summary}`);
   }
   assert.equal(byId['filters-active'].status, 'info');
@@ -895,9 +994,11 @@ test('a full run on a page a blocker has worked on reports each tell, by probe',
   assert.deepEqual(byId['stand-in-url'].details.answered, ['adsbygoogle']);
   assert.ok(byId['stand-in-url'].details.callsSeen >= 1);
   assert.equal(byId['stand-in-media'].status, 'pass', byId['stand-in-media'].summary);
-  // One skipped: `window-reuse` needs a page that can make frames, and this stand-in cannot.
+  // Two skipped: `window-reuse` needs a page that can make frames, and this
+  // stand-in cannot; `opener-reach` runs only when it is asked for.
   assert.equal(byId['window-reuse'].status, 'skipped');
-  assert.deepEqual(report.summary, { detected: 7, pass: 6, skipped: 1, info: 1 });
+  assert.equal(byId['opener-reach'].status, 'skipped');
+  assert.deepEqual(report.summary, { detected: 7, pass: 6, skipped: 2, info: 1 });
 });
 
 test('a stand-in clip that will not play is reported as a clip a player would see fail', async () => {

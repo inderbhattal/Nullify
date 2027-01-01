@@ -94,6 +94,22 @@ export function leftToWorker(env) {
  * walk is kept whole, so that the answer is right for any window it is asked
  * about. It is bounded, and past the bound the answer is yes.
  *
+ * What this cannot see, and what the channel therefore does not promise. A
+ * window of this origin that merely holds a handle to this one is in no tree:
+ * a pop-up this tab opened earlier, say, which still has `opener` when the tab
+ * reloads. If its script runs between the new document's commit and the
+ * `document_start` scripts, it can listen for the fixed greeting on the new
+ * document, cancel the relay's greeting, read the name in it and cancel the
+ * delivery. The relay is then told "taken", no fallback is asked for, and the
+ * document runs no scriptlet. Nothing in the protocol closes that: whatever a
+ * MAIN-world boot can say through the document, a window with its hands on
+ * that document can say too, and nothing tells the two apart. (The same
+ * window can defeat page-world scriptlets on the injected path as well, by
+ * reaching what they hook before they do.) It is a limit of the design, not a
+ * case this function misses: it is written down here and in the release
+ * checklist, and the `opener-reach` probe of the detector fixture says
+ * whether a given browser lets such a window in that early.
+ *
  * Only what a cross-origin window lets anyone read is touched on another
  * window: `location` (whose `href` throws across origins, which is the
  * test), `length` and the indexed frames. No prototype method is called:

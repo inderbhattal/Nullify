@@ -50,6 +50,10 @@
  * window another window of the same origin could have prepared. There the
  * worker injects the scriptlets itself, as it does without the flag.
  *
+ * One thing the parties cannot know is stated there as a limit of this
+ * design: a same-origin window that only holds a handle to this one, and gets
+ * to the document before they do, can answer in the boot's place.
+ *
  * Only strings cross a world boundary, and nothing here is derived from the
  * extension: this module is bundled into MAIN-world scripts, so it names
  * neither the product nor what it does.

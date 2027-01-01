@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Watching a reload (detector fixture)</title>
+</head>
+<body>
+<p>This window reloads the page that opened it and watches the new document arrive. It closes itself.</p>
+<script>
+/*
+ * The `opener-reach` probe's second window (probes.mjs).
+ *
+ * A window that merely holds a handle to another one is in no frame tree, and
+ * nothing in the other window can tell that it exists. This one holds such a
+ * handle (`opener`), asks the page to reload, and then looks as often as the
+ * event loop lets it: the first time the handle shows a new document, it
+ * writes a property on the new window and listens on the new document. The
+ * page's first script then records whether either was there before it ran,
+ * and whether the document had a root element yet when this window got in:
+ * a `document_start` script runs as the root element is created, so a window
+ * that was in before that was in before any such script.
+ *
+ * Plain ES5, and nothing is loaded: this window must not be slower than it
+ * has to be, and must not depend on anything a blocker could have changed.
+ */
+(function () {
+  'use strict';
+  var target = window.opener;
+  var state = window.__watch = { polls: 0, done: false, error: null };
+  var started = Date.now();
+  var before;
+  function finish(error) {
+    state.done = true;
+    state.error = error || null;
+    setTimeout(function () { window.close(); }, error ? 8000 : 3000);
+  }
+  if (!target) return finish('this window was not opened by the fixture page');
+  try {
+    before = target.document;
+    target.sessionStorage.setItem('probe-opener-reach', 'watching');
+  } catch (e) {
+    return finish('the page that opened this window cannot be read: ' + e);
+  }
+
+  var channel = new MessageChannel();
+  channel.port1.onmessage = function () {
+    var doc = null;
+    state.polls += 1;
+    try { doc = target.document; } catch (e) { doc = null; }
+    if (doc && doc !== before) {
+      var hasRoot = !!doc.documentElement;
+      try {
+        target.__probeReach = { readyState: String(doc.readyState), hasRoot: hasRoot, polls: state.polls };
+        doc.addEventListener('probe-opener-reach', function () {
+          try { target.__probeReachHeard = true; } catch (e) { /* the page has gone */ }
+        }, true);
+      } catch (e) {
+        return finish('the new document could not be written to: ' + e);
+      }
+      return finish(null);
+    }
+    if (Date.now() - started > 10000) return finish('the page did not reload');
+    channel.port2.postMessage(0);
+  };
+  channel.port2.postMessage(0);
+  target.location.reload();
+})();
+</script>
+</body>
+</html>

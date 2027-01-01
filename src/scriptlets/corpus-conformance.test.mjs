@@ -851,3 +851,54 @@ test('§5.26 corpus [spoof-css, .banner_ad_wrapper, display, block] stays variad
     assert.equal(style.visibility, 'visible', 'the second property pair must apply too');
   });
 });
+
+// ===========================================================================
+// Plan item 13 — the scriptlets that intercept a call
+// ===========================================================================
+
+/** Run `fn`, then put back every global slot in `slots` however it ended. */
+async function restoringSlots(slots, fn) {
+  const saved = slots.map(([owner, prop]) => [owner, prop, Object.getOwnPropertyDescriptor(owner, prop)]);
+  try {
+    return await fn();
+  } finally {
+    for (const [owner, prop, desc] of saved) {
+      if (desc === undefined) delete owner[prop];
+      else Object.defineProperty(owner, prop, desc);
+    }
+    // A hook on Function.prototype.constructor relinks the other function
+    // constructors as well; with the slots back, so are they.
+    for (const sample of [async () => {}, function* () { yield 0; }, async function* () { yield 0; }]) {
+      Object.setPrototypeOf(sample.constructor, Object.getPrototypeOf(() => {}).constructor);
+    }
+  }
+}
+
+// noeval-if — 152 rules. Each row: a shipped needle, a source it must stop,
+// and one it must let through.
+for (const [needle, stopped, allowed, expected] of [
+  ['ads', '"showads()"', '"content"', 'content'],                 // mlwbd.*##+js(noeval-if, ads)
+  ['/chp_?ad/', '"chp_ads_block"', '"chapter"', 'chapter'],        // 43 rules carry this one
+  ['debugger', '(function () { debugger; })', '1 + 1', 2],
+  ['replace', '"a".replace("a", "b")', '"abc".length', 3],         // shrink.icu##+js(noeval-if, replace)
+  ['AdBlock', '"AdBlock detected"', '"adblock"', 'adblock'],       // pasteit.*##+js(noeval-if, AdBlock)
+]) {
+  test(`item 13 corpus [noeval-if, ${needle}]: a matching eval is not evaluated`, async () => {
+    await restoringSlots([[globalThis, 'eval']], async () => {
+      const { run } = await freshRun();
+      run('noeval-if', [needle]);
+
+      assert.equal(globalThis.eval(stopped), undefined, 'the source the rule names is not evaluated');
+      assert.equal(globalThis.eval(allowed), expected, 'anything else still is');
+    });
+  });
+}
+
+test('item 13 corpus: prevent-eval-if is the same scriptlet under uBO\'s other name', async () => {
+  await restoringSlots([[globalThis, 'eval']], async () => {
+    const { run, REGISTRY } = await freshRun();
+    assert.equal(REGISTRY.get('prevent-eval-if'), REGISTRY.get('noeval-if'));
+    run('prevent-eval-if', ['ads']);
+    assert.equal(globalThis.eval('"ads"'), undefined);
+  });
+});

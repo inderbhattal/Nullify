@@ -124,6 +124,7 @@ const { personaSpoof } = await import('../src/scriptlets/persona-spoof.js');
 const { noSetTimeout } = await import('../src/scriptlets/no-set-timeout-if.js');
 const { noSetInterval } = await import('../src/scriptlets/no-set-interval-if.js');
 const { noeval } = await import('../src/scriptlets/noeval.js');
+const { noEvalIf } = await import('../src/scriptlets/noeval-if.js');
 
 // Both navigator scriptlets carry a module-level "already applied" guard, so
 // they are applied once here rather than inside a test — otherwise every later
@@ -476,6 +477,32 @@ test('noeval: eval stays shaped like the native', () => {
     assertSlotUnchanged(globalThis, 'eval', nativeDesc, 'window.eval');
 
     assert.throws(() => wrapped('1 + 1'), EvalError, 'and eval must still be refused');
+  } finally {
+    Object.defineProperty(globalThis, 'eval', nativeDesc);
+  }
+});
+
+// --- plan item 13: the scriptlets that intercept a call ---------------------
+//
+// Each of these puts a hook where a list rule says, so each is compared with
+// the native it stands in for exactly as the defusers above are.
+
+test('noeval-if: eval stays shaped like the native, and an unmatched call is the native call', () => {
+  const nativeDesc = Object.getOwnPropertyDescriptor(globalThis, 'eval');
+  const native = nativeDesc.value;
+  try {
+    noEvalIf('adblock');
+    // A second rule on the same page stacks a second wrapper on the first.
+    noEvalIf('/chp_?ad/');
+
+    const wrapped = window.eval;
+    assert.notEqual(wrapped, native, 'the filter must actually be installed');
+    assertIndistinguishable(wrapped, native, 'window.eval');
+    assert.match(String(wrapped), /\[native code\]/, 'the wrapper must print as native code');
+    assertSlotUnchanged(globalThis, 'eval', nativeDesc, 'window.eval');
+
+    assert.equal(wrapped('1 + 1'), 2, 'a call that matches no needle is evaluated');
+    assert.equal(wrapped('"adblock"'), undefined, 'and one that matches is not');
   } finally {
     Object.defineProperty(globalThis, 'eval', nativeDesc);
   }

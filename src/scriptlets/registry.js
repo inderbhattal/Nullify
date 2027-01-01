@@ -25,6 +25,7 @@ import { removeAttr } from './remove-attr.js';
 import { addClass } from './add-class.js';
 import { removeClass } from './remove-class.js';
 import { noeval } from './noeval.js';
+import { noEvalIf } from './noeval-if.js';
 import { noSetTimeout } from './no-set-timeout-if.js';
 import { noSetInterval } from './no-set-interval-if.js';
 import { preventAddEventListener } from './prevent-add-event-listener.js';
@@ -110,6 +111,8 @@ const REGISTRY = new Map([
   // Timer/Event manipulation
   ['noeval', noeval],
   ['no-eval', noeval],
+  ['noeval-if', noEvalIf],
+  ['prevent-eval-if', noEvalIf],
   ['no-set-timeout-if', noSetTimeout],
   ['nostif', noSetTimeout],
   ['no-set-interval-if', noSetInterval],

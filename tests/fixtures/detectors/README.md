@@ -56,16 +56,29 @@ allowlisted — and every rule-driven probe below it is skipped.
 | `timer-id` | `typeof setTimeout(fn)` for a callback a rule suppresses. A browser returns a number. |
 | `new-globals` | Names on `window` (non-enumerable ones included) that were not there at the first script, or that a clean realm does not have; attributes added to `<html>`. |
 | `stack-trace-url` | Does an error thrown from inside a hook carry a `chrome-extension://<id>/…` frame? |
-| `web-accessible-files` | With that id (or `?ext=<id>`), can the page fetch anything out of the extension's package? |
+| `web-accessible-files` | With that id (or `?ext=<id>`), can the page fetch anything out of the extension's package? The `$redirect=` stand-ins are asked for too: they have to be web-accessible, but only at a per-session id. |
 | `bait-elements` | The classic bait `<div class="adsbox ad-banner …">`: is it hidden, and is the hiding itself readable (an injected `<style>`, an inline style)? |
 | `bait-scripts` | First-party scripts named like ad scripts (`ads.js`, `prebid-ads.js`, …): did any fail to load, firing `onerror`? |
 | `ad-scripts` | The real ad scripts (AdSense, GPT, IMA, Analytics): did they load, and is the API a page looks for afterwards (`adsbygoogle.loaded`, `googletag.pubads`, `google.ima`, `ga`) there? Needs a network; reports `skipped` without one. |
+| `stand-in-url` | An ad script that was answered with a stand-in loads and has its API — but where was the code served from? `querySelectorAll`, `setTimeout` and a few more are wrapped while the ad scripts load, and the caller is read off the stack: a stand-in served by an extension has the extension's URL there. With that origin the page then asks for other stand-ins by name. |
+| `stand-in-media` | The clips and images a `$redirect=` rule answers with (`noop-0.1s.mp3`, `noop-1s.mp4`, `1x1.gif`, `2x2.png`, `32x32.png`), played and decoded as a site's player would: metadata, duration, playback to `ended`, decoded size. The files come from this server (`stubs/`), not from the blocker, so this tests the files themselves. |
 
 `bait-elements`, `bait-scripts` and `ad-scripts` are `detected` under any
 blocker that blocks: hiding an ad container and refusing an ad script is the
 job. They are here because they are what sites test first, and because the
 answer to them — neutered stand-ins for the scripts, `$generichide`
-exceptions for the elements — is site by site.
+exceptions for the elements — is site by site. With Nullify, `ad-scripts`
+is the one that moves: the lists redirect AdSense to a stand-in on every
+site, so `adsbygoogle` loads with its API present here, while GPT, IMA and
+Analytics are redirected only on the sites the lists name and still fail on
+this page.
+
+A stand-in trades one tell for another. The script no longer fails, but the
+code that ran was served by the extension, and `stand-in-url` reads that off
+a stack trace. Nullify declares its stand-ins `use_dynamic_url`, so the id
+there should be a per-session one that says "some extension answered"
+without naming which. Whether it is — or the extension's own id — is what
+the probe is there to show.
 
 ## The two variants
 
@@ -91,4 +104,6 @@ own policy refuses `eval` first.
 - `main.mjs` — runs them, renders, posts the result.
 - `user-filters.txt` — the filter lines to paste.
 - `bait/` — the first-party bait scripts.
+- `stubs/<file>` — not a folder here: the server answers it with the clips
+  and images in `web_accessible_resources/`, for `stand-in-media`.
 - `../../../scripts/serve-detectors.mjs` — the server.

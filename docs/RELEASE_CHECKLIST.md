@@ -172,7 +172,27 @@ node scripts/serve-detectors.mjs   # loopback only; prints each page load's resu
         refuse the request first, and the probe says so). It takes the
         extension id from a stack trace when one leaks it; if it reports
         `skipped` for want of an id, add `?ext=<id>` and reload, because a
-        skipped probe proves nothing.
+        skipped probe proves nothing. The `$redirect=` stand-ins are among
+        the files it asks for: they are web-accessible, but declared
+        `use_dynamic_url`, so at the extension's own id they must not
+        answer. If one does, that key is not honoured by this Chrome —
+        expected before Chrome 130, which ignores it; note the version.
+- [ ] **First run in a browser: record what each says.** These came with
+      the `$redirect=` stand-ins (`web_accessible_resources/`), which were
+      written and tested without one:
+      - `stand-in-media` — must be `pass`, on both variants: the two clips
+        play to their end and the three images decode. The clips were built
+        by `scripts/generate-media-stubs.mjs` with no encoder at hand and
+        checked by structure only; `detected` here means a player handed
+        the stand-in sees it fail, and the summary says how.
+      - `stand-in-url` — expected `detected` on the no-CSP page: the
+        AdSense stand-in is served from the extension, and a page that
+        wraps a DOM function before loading it reads that URL off the
+        stack. The id in it should be a per-session one, not the id on
+        chrome://extensions; note it, and whether other stand-ins are
+        fetchable from it. Under `/csp/` it also tells whether an
+        extension-served script loads at all beneath a strict page policy:
+        `skipped` with "no ad script was answered" means it does not.
 - [ ] **Expected to be `detected` for now.** Record the figures in the
       failure-mode log rather than failing the release on them, and move a
       probe up to the list above the day it turns `pass`:
@@ -183,10 +203,14 @@ node scripts/serve-detectors.mjs   # loopback only; prints each page load's resu
         on `window`, and goes away with the same work.
       - `stack-trace-url` — an error thrown from a hook can name the
         extension's own script.
-      - `bait-scripts`, `ad-scripts`, `bait-elements` — a blocked ad script
-        fails to load and a bait element is hidden. That is the blocker
-        working; `$redirect=` resources and `$generichide` exceptions exist
-        to soften it on the sites that test for it (same review, §7.4).
+      - `bait-scripts`, `bait-elements` — a blocked ad script fails to load
+        and a bait element is hidden. That is the blocker working;
+        `$redirect=` resources and `$generichide` exceptions exist to soften
+        it on the sites that test for it (same review, §7.4).
+      - `ad-scripts` — AdSense is answered with a stand-in on any site, so
+        `adsbygoogle` must read `load` with its API present. GPT, IMA and
+        Analytics are answered only on the sites the lists name, and this
+        page is not one: those three still fail here.
       - `cross-realm-tostring` — inherent to Proxy-based hooks.
 - [ ] Remove the fixture's lines from My Filters.
 

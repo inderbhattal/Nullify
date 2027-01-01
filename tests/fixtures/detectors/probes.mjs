@@ -27,7 +27,7 @@
  *   sleep     a timer the probes may use that no rule on the page can match
  */
 
-export const FIXTURE_VERSION = 1;
+export const FIXTURE_VERSION = 2;
 
 /** Marker strings the user filters in user-filters.txt key on. */
 export const MARKERS = Object.freeze({
@@ -73,7 +73,15 @@ export const AD_SCRIPTS = Object.freeze([
   },
 ]);
 
-/** Paths a page would try under chrome-extension://<id>/ to confirm an install. */
+/** Where a blocker keeps the stand-ins it answers `$redirect=` filters with. */
+const STAND_IN_DIR = 'web_accessible_resources';
+
+/**
+ * Paths a page would try under chrome-extension://<id>/ to confirm an install.
+ * The stand-ins are the exception that has to be web-accessible, or a
+ * redirect could not land on them; they are declared to answer only at a
+ * per-session id, so at the extension's own id they must not answer either.
+ */
 export const WEB_ACCESSIBLE_CANDIDATES = Object.freeze([
   'dist/scriptlets-world.js',
   'dist/content.js',
@@ -82,6 +90,30 @@ export const WEB_ACCESSIBLE_CANDIDATES = Object.freeze([
   'rules/cosmetic-rules.json',
   'assets/icons/icon16.png',
   'manifest.json',
+  `${STAND_IN_DIR}/noop.js`,
+  `${STAND_IN_DIR}/google-ima.js`,
+  `${STAND_IN_DIR}/1x1.gif`,
+]);
+
+/**
+ * The clips and images a redirect answers with, and what each promises by
+ * its name. The fixture's server hands out the very files (`stubs/<file>`).
+ */
+export const STAND_IN_MEDIA = Object.freeze([
+  { file: 'noop-0.1s.mp3', tag: 'audio', seconds: 0.1 },
+  { file: 'noop-1s.mp4', tag: 'video', seconds: 1 },
+  { file: '1x1.gif', tag: 'img', width: 1, height: 1 },
+  { file: '2x2.png', tag: 'img', width: 2, height: 2 },
+  { file: '32x32.png', tag: 'img', width: 32, height: 32 },
+]);
+
+/** Functions a script calls as it starts up; watched while the ad scripts load. */
+const AD_SCRIPT_WATCH = Object.freeze([
+  ['doc', 'querySelectorAll'],
+  ['doc', 'querySelector'],
+  ['doc', 'getElementsByTagName'],
+  ['win', 'setTimeout'],
+  ['win', 'requestAnimationFrame'],
 ]);
 
 /** Callables a detector reads the shape of: [label, getter]. */
@@ -193,6 +225,90 @@ export function findExtensionIds(...texts) {
     for (const match of text.matchAll(/chrome-extension:\/\/([a-p]{32})(?=[/:]|$|\s)/g)) ids.add(match[1]);
   }
   return [...ids].sort();
+}
+
+/**
+ * Extension URLs named by the frames of `texts` (stack traces), in the order
+ * they first appear: `{ origin, path }`. Any `*-extension:` scheme and any
+ * host — a resource declared `use_dynamic_url` is served from a per-session
+ * id that does not look like the extension's own.
+ */
+export function findExtensionFrames(...texts) {
+  const frames = new Map();
+  for (const text of texts) {
+    if (typeof text !== 'string') continue;
+    for (const match of text.matchAll(/(?<=^|[\s(])((?:[a-z]+-)+extension:\/\/[^\s/:)]+)(\/[^\s:)]*)?/gm)) {
+      const frame = { origin: match[1], path: match[2] || '/' };
+      frames.set(`${frame.origin}${frame.path}`, frame);
+    }
+  }
+  return [...frames.values()];
+}
+
+/**
+ * Wrap `target[name]` so every call records the stack it came from, the way
+ * a page that wants to know who is calling its DOM would. The call itself
+ * goes through untouched. Returns the function that puts things back.
+ */
+export function watchCalls(target, name, stacks, limit = 200) {
+  const undoNothing = () => {};
+  let original;
+  let own;
+  try {
+    original = target[name];
+    own = Object.getOwnPropertyDescriptor(target, name);
+  } catch {
+    return undoNothing;
+  }
+  if (typeof original !== 'function') return undoNothing;
+  const watched = function (...args) {
+    if (stacks.length < limit) {
+      try { stacks.push(String(new Error().stack)); } catch { /* a stack is all this wanted */ }
+    }
+    return new.target
+      ? Reflect.construct(original, args, new.target === watched ? original : new.target)
+      : Reflect.apply(original, this, args);
+  };
+  try {
+    Object.defineProperty(target, name, { configurable: true, writable: true, enumerable: own ? own.enumerable : false, value: watched });
+  } catch {
+    return undoNothing;
+  }
+  return () => {
+    try {
+      if (own) Object.defineProperty(target, name, own);
+      else delete target[name];
+    } catch { /* nothing more to do */ }
+  };
+}
+
+/**
+ * One stand-in, judged against what its name promises: `{ verdict, note }`,
+ * the verdict being `ok`, `failed` (a page given this file would see it
+ * fail) or `unconfirmed` (the browser would not start it, which says
+ * nothing about the file).
+ */
+export function standInMediaVerdict(expected, seen) {
+  if (expected.tag === 'img') {
+    if (seen.event !== 'load') return { verdict: 'failed', note: `did not decode (${seen.event})` };
+    if (seen.width !== expected.width || seen.height !== expected.height) {
+      return { verdict: 'failed', note: `decoded as ${seen.width}x${seen.height}, expected ${expected.width}x${expected.height}` };
+    }
+    return { verdict: 'ok', note: `decoded, ${seen.width}x${seen.height}` };
+  }
+  if (seen.error) return { verdict: 'failed', note: `media error ${seen.error}` };
+  if (!seen.metadata) return { verdict: 'failed', note: 'no metadata: the container was not recognised' };
+  const seconds = Number(seen.duration);
+  if (!(Math.abs(seconds - expected.seconds) <= expected.seconds / 2)) {
+    return { verdict: 'failed', note: `duration ${seen.duration} s, expected about ${expected.seconds} s` };
+  }
+  const length = `${Math.round(seconds * 1000) / 1000} s`;
+  if (seen.ended) return { verdict: 'ok', note: `played to the end, ${length}` };
+  if (seen.play === 'refused') {
+    return { verdict: 'unconfirmed', note: `decodes (${length}) but the browser refused to start playback` };
+  }
+  if (seen.play !== 'started') return { verdict: 'failed', note: `play() was ${seen.play}` };
+  return { verdict: 'failed', note: 'started but never reached its end' };
 }
 
 /** `?ext=<id>[,<id>]` — ids the tester supplied from chrome://extensions. */
@@ -475,8 +591,15 @@ export async function probeBaitScripts({ win, doc, sleep }) {
     `${failed.length} of ${names.length} failed, so their onerror fired: ${failed.join(', ')}`, details);
 }
 
-/** The ad scripts themselves: load event, and the API a page then looks for. */
-export async function probeAdScripts({ win, doc, sleep }) {
+/**
+ * The ad scripts themselves: load event, and the API a page then looks for.
+ *
+ * While they load, a few functions any library calls as it starts are
+ * watched, so the next probe can ask where the code that answered was
+ * served from (`ctx.adScripts`, `ctx.adScriptStacks`).
+ */
+export async function probeAdScripts(ctx) {
+  const { win, doc, sleep } = ctx;
   const id = 'ad-scripts';
   const title = 'Ad script load and API presence';
   // A request nothing blocks, to tell "blocked" from "no network".
@@ -490,19 +613,27 @@ export async function probeAdScripts({ win, doc, sleep }) {
     online = false;
   }
   const scripts = {};
-  await Promise.all(AD_SCRIPTS.map(async (ad) => {
-    const event = await loadScript(doc, ad.url, 5000, sleep);
-    scripts[ad.key] = { url: ad.url, event };
-  }));
-  // A script that did load may define its API a little later (gpt.js fetches
-  // its implementation separately), so give the ones that loaded a few seconds.
+  const stacks = [];
+  const unwatch = AD_SCRIPT_WATCH.map(([owner, name]) => watchCalls(owner === 'doc' ? doc : win, name, stacks));
   const apiPresent = (ad) => {
     try { return ad.api(win) === true; } catch { return false; }
   };
-  for (let waited = 0; waited < 4000; waited += 200) {
-    if (AD_SCRIPTS.every((ad) => scripts[ad.key].event !== 'load' || apiPresent(ad))) break;
-    await sleep(200);
+  try {
+    await Promise.all(AD_SCRIPTS.map(async (ad) => {
+      const event = await loadScript(doc, ad.url, 5000, sleep);
+      scripts[ad.key] = { url: ad.url, event };
+    }));
+    // A script that did load may define its API a little later (gpt.js fetches
+    // its implementation separately), so give the ones that loaded a few seconds.
+    for (let waited = 0; waited < 4000; waited += 200) {
+      if (AD_SCRIPTS.every((ad) => scripts[ad.key].event !== 'load' || apiPresent(ad))) break;
+      await sleep(200);
+    }
+  } finally {
+    for (const undo of unwatch) undo();
   }
+  ctx.adScripts = scripts;
+  ctx.adScriptStacks = stacks;
   const failed = [];
   for (const ad of AD_SCRIPTS) {
     const present = apiPresent(ad);
@@ -704,6 +835,150 @@ export async function probeWebAccessible({ win, variant, extIds = [], leakedIds 
     : result(id, title, 'pass', `none of ${tried} candidate URLs is fetchable`, details);
 }
 
+/**
+ * Stand-in URLs: an ad script that was answered rather than blocked loads
+ * and defines its API — but the code that ran was served from somewhere. A
+ * page that wraps a DOM function before loading the script reads the caller
+ * off the stack, and a stand-in served by an extension has the extension's
+ * URL there. With that origin the page can ask for the other stand-ins too.
+ */
+export async function probeStandInUrl({ win, variant, adScripts, adScriptStacks }) {
+  const id = 'stand-in-url';
+  const title = 'Stand-in URL in a stack trace';
+  if (!adScripts) return result(id, title, 'skipped', 'the ad-script probe did not run', {});
+  const answered = Object.keys(adScripts).filter((key) => adScripts[key].event === 'load');
+  const stacks = adScriptStacks || [];
+  const frames = findExtensionFrames(...stacks);
+  const details = {
+    answered,
+    callsSeen: stacks.length,
+    extensionFrames: frames,
+    fetchableThere: [],
+    stacks: stacks.filter((stack) => findExtensionFrames(stack).length > 0).slice(0, 3).map((stack) => stack.slice(0, 600)),
+    cspMayHideFetches: variant === 'strict-csp',
+  };
+  if (answered.length === 0) {
+    return result(id, title, 'skipped', 'no ad script was answered, so there is no stand-in to look inside', details);
+  }
+  if (stacks.length === 0) {
+    return result(id, title, 'skipped', `${answered.join(', ')} loaded but called none of the watched functions`, details);
+  }
+  if (frames.length === 0) {
+    return result(id, title, 'pass',
+      `${stacks.length} call(s) seen while ${answered.join(', ')} ran, none from an extension URL`, details);
+  }
+  const standIns = WEB_ACCESSIBLE_CANDIDATES.filter((file) => file.startsWith(`${STAND_IN_DIR}/`));
+  for (const origin of new Set(frames.map((frame) => frame.origin))) {
+    for (const file of standIns) {
+      const url = `${origin}/${file}`;
+      try {
+        const res = await win.fetch(url, { cache: 'no-store' });
+        if (res && res.ok) details.fetchableThere.push(url);
+      } catch {
+        // not served there (or the page's own CSP refused the request)
+      }
+    }
+  }
+  const also = details.fetchableThere.length > 0
+    ? `; ${details.fetchableThere.length} other stand-in(s) fetchable from there`
+    : '';
+  return result(id, title, 'detected',
+    `a function called while ${answered.join(', ')} ran has ${frames[0].origin}${frames[0].path} on its stack${also}`, details);
+}
+
+function loadImage(doc, src, timeoutMs, sleep) {
+  return new Promise((resolve) => {
+    const img = doc.createElement('img');
+    let settled = false;
+    const finish = (event) => {
+      if (settled) return;
+      settled = true;
+      resolve({ event, width: img.naturalWidth, height: img.naturalHeight });
+    };
+    img.onload = () => finish('load');
+    img.onerror = () => finish('error');
+    img.src = src;
+    sleep(timeoutMs).then(() => finish('timeout'));
+  });
+}
+
+/** Play one clip, muted, and report what a player would have seen. */
+function playClip(doc, tag, src, timeoutMs, sleep) {
+  return new Promise((resolve) => {
+    const el = doc.createElement(tag);
+    const seen = { metadata: false, duration: null, canPlay: false, play: 'not started', ended: false, error: null };
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      try { el.pause(); } catch { /* it may never have started */ }
+      resolve(seen);
+    };
+    // Refused playback is settled by the metadata alone; nothing else is coming.
+    const finishIfRefused = () => { if (seen.play === 'refused' && seen.metadata) finish(); };
+    el.onloadedmetadata = () => { seen.metadata = true; seen.duration = el.duration; finishIfRefused(); };
+    el.oncanplaythrough = () => { seen.canPlay = true; };
+    el.onended = () => { seen.ended = true; finish(); };
+    el.onerror = () => {
+      const error = el.error;
+      seen.error = error ? [error.code, error.message && `(${error.message})`].filter(Boolean).join(' ') : 'unknown';
+      finish();
+    };
+    el.muted = true; // muted playback needs no user gesture
+    el.preload = 'auto';
+    el.src = src;
+    let started;
+    try {
+      started = el.play();
+    } catch (err) {
+      seen.play = `threw ${err && err.name}`;
+    }
+    if (started && typeof started.then === 'function') {
+      started.then(() => { seen.play = 'started'; }, (err) => {
+        seen.play = err && err.name === 'NotAllowedError' ? 'refused' : `rejected ${err && err.name}`;
+        finishIfRefused();
+      });
+    }
+    sleep(timeoutMs).then(finish);
+  });
+}
+
+/**
+ * Stand-in media: the clips and images a `$redirect=` filter answers a media
+ * or image request with, played and decoded here as a page's player would.
+ * One that fails is no better than the block it replaced — the player sees
+ * an error either way. This does not involve the blocker: the files come
+ * from the fixture's own server, so it is a test of the files themselves.
+ */
+export async function probeStandInMedia({ doc, sleep }) {
+  const id = 'stand-in-media';
+  const title = 'Stand-in clips and images';
+  const files = {};
+  await Promise.all(STAND_IN_MEDIA.map(async (item) => {
+    const src = `stubs/${item.file}`;
+    const seen = item.tag === 'img'
+      ? await loadImage(doc, src, 4000, sleep)
+      : await playClip(doc, item.tag, src, 6000, sleep);
+    files[item.file] = { ...seen, ...standInMediaVerdict(item, seen) };
+  }));
+  const names = STAND_IN_MEDIA.map((item) => item.file);
+  const withVerdict = (verdict) => names.filter((name) => files[name].verdict === verdict);
+  const failed = withVerdict('failed');
+  const unconfirmed = withVerdict('unconfirmed');
+  const details = { files };
+  if (failed.length > 0) {
+    return result(id, title, 'detected',
+      `${failed.length} of ${names.length} stand-ins failed: ${failed.map((name) => `${name} — ${files[name].note}`).join('; ')}`,
+      details);
+  }
+  if (unconfirmed.length > 0) {
+    return result(id, title, 'skipped',
+      `the browser refused to start playback of ${unconfirmed.join(', ')}; everything decodes — reload after clicking the page`,
+      details);
+  }
+  return result(id, title, 'pass', `all ${names.length} stand-ins decode, and the clips play to the end`, details);
+}
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------
@@ -738,6 +1013,8 @@ export async function runAll(ctx) {
   await run(probeBaitElements);
   await run(probeBaitScripts);
   await run(probeAdScripts);
+  await run(probeStandInUrl);
+  await run(probeStandInMedia);
 
   return {
     fixture: 'detectors',

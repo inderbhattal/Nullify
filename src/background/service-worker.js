@@ -756,9 +756,31 @@ function hashString(input) {
   return `rv${RULE_DATA_SCHEMA_VERSION}-${(hash >>> 0).toString(16)}`;
 }
 
+/**
+ * The version of the rule data this build carries: the schema number, the
+ * built-in source, the selector denylist and the packaged filter sources.
+ * `ensureRuleDataReady` compares it with the stored stamp on every worker
+ * start, before the worker can answer a page.
+ *
+ * The packaged sources enter it as the digest the rules build wrote beside
+ * them, not as the sources themselves. Fetching, parsing, re-serialising and
+ * hashing rules/filter-sources.json (7 MB in a release) took 40 ms of a 43 ms
+ * start, to recompute an answer only an update can change. A package that
+ * lacks the digest (one built before it existed, or a record that is not one)
+ * is hashed the old way, with the old input, so its version is what it was.
+ */
 async function computeBundledRuleDataVersion() {
   if (!bundledRuleDataVersionPromise) {
     bundledRuleDataVersionPromise = (async () => {
+      const packagedDigest = await loadPackagedSourcesDigest();
+      if (packagedDigest !== null) {
+        return hashString(JSON.stringify({
+          schema: RULE_DATA_SCHEMA_VERSION,
+          core: CORE_FILTER_SOURCE,
+          cosmeticSelectorDenylist: COSMETIC_SELECTOR_DENYLIST,
+          packagedDigest,
+        }));
+      }
       const packaged = await loadPackagedFilterSources();
       return hashString(JSON.stringify({
         schema: RULE_DATA_SCHEMA_VERSION,
@@ -1383,6 +1405,29 @@ async function loadPackagedFilterSources() {
   try {
     const url = chrome.runtime.getURL('rules/filter-sources.json');
     return await (await fetch(url)).json();
+  } catch {
+    return null;
+  }
+}
+
+// SHA-256 as lowercase hex: the only thing `loadPackagedSourcesDigest` believes.
+const PACKAGED_SOURCES_DIGEST_SHAPE = /^[0-9a-f]{64}$/;
+
+/**
+ * The digest of rules/filter-sources.json, from the record the rules build
+ * writes beside it (`writeFilterSourcesVersion` in scripts/build-rules.mjs).
+ * A hundred bytes, read instead of the file they describe.
+ *
+ * @returns {Promise<string|null>} null when there is no record or it does not
+ *   hold a digest; the caller then hashes the sources themselves.
+ */
+async function loadPackagedSourcesDigest() {
+  try {
+    const url = chrome.runtime.getURL('rules/filter-sources.version.json');
+    const response = await fetch(url);
+    if (response?.ok === false) return null;
+    const digest = (await response.json())?.sha256;
+    return typeof digest === 'string' && PACKAGED_SOURCES_DIGEST_SHAPE.test(digest) ? digest : null;
   } catch {
     return null;
   }

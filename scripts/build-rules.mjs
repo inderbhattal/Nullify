@@ -3032,6 +3032,7 @@ function commitStagedRules(stagingDir, targetDir = RULES_DIR) {
     'cosmetic-rules.json',
     'scriptlet-rules.json',
     'filter-sources.json',
+    'filter-sources.version.json',
   ]);
 
   const stagedNames = new Set(fs.readdirSync(stagingDir).map((name) => name));
@@ -3377,6 +3378,30 @@ function writeBuildOutputs({ rulesetOutputs, cosmeticRules, scriptletRules, filt
   const filterSourcesPath = path.join(outDir, 'filter-sources.json');
   fs.writeFileSync(filterSourcesPath, JSON.stringify(filterSources, null, 2));
   log(`✅ filter-sources.json — ${Object.keys(filterSources).length} list sources`);
+  log(`✅ filter-sources.version.json — sha256 ${writeFilterSourcesVersion(outDir).sha256.slice(0, 12)}…`);
+}
+
+/**
+ * Write the version record for the filter-sources.json that is in `dir`:
+ * its SHA-256 and its size, as rules/filter-sources.version.json.
+ *
+ * The service worker has to know on every start whether the packaged sources
+ * are the ones its index was built from. It used to find out by fetching the
+ * 7 MB file, parsing it, writing it back out as a string and hashing that.
+ * It now reads this record instead (`loadPackagedSourcesDigest` in
+ * src/background/service-worker.js). The file is read back here rather than
+ * passed in as text, so what is hashed is what is on disk; and the record is
+ * one of the generated files `commitStagedRules` never carries over, so a
+ * build cannot ship new sources beside an old record.
+ *
+ * @param {string} dir the directory the build is writing into
+ * @returns {{sha256: string, bytes: number}} the record written
+ */
+export function writeFilterSourcesVersion(dir) {
+  const bytes = fs.readFileSync(path.join(dir, 'filter-sources.json'));
+  const record = { sha256: createHash('sha256').update(bytes).digest('hex'), bytes: bytes.length };
+  fs.writeFileSync(path.join(dir, 'filter-sources.version.json'), `${JSON.stringify(record)}\n`);
+  return record;
 }
 
 function buildSampleRulesetOutputs() {

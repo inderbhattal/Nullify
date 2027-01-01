@@ -36,6 +36,7 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -182,7 +183,7 @@ const MODE_BUDGETS = {
     'racing-frame.reply.css-bytes': { recorded: 75 },
     'racing-frame-with-scriptlets.reply.css-bytes': { recorded: 69 },
     'start.later.chrome-calls': { recorded: 24 },
-    'start.later.source-fetches': { recorded: 1 },
+    'start.later.source-fetches': { recorded: 0 },
   },
   'flag-on': {
     'start.first.chrome-calls': { recorded: 51 },
@@ -204,7 +205,7 @@ const MODE_BUDGETS = {
     'racing-frame.reply.css-bytes': { recorded: 75 },
     'racing-frame-with-scriptlets.reply.css-bytes': { recorded: 69 },
     'start.later.chrome-calls': { recorded: 25 },
-    'start.later.source-fetches': { recorded: 1 },
+    'start.later.source-fetches': { recorded: 0 },
   },
   'flag-on-tables': {
     'start.first.chrome-calls': { recorded: 57 },
@@ -226,7 +227,7 @@ const MODE_BUDGETS = {
     'racing-frame.reply.css-bytes': { recorded: 75 },
     'racing-frame-with-scriptlets.reply.css-bytes': { recorded: 69 },
     'start.later.chrome-calls': { recorded: 26 },
-    'start.later.source-fetches': { recorded: 1 },
+    'start.later.source-fetches': { recorded: 0 },
   },
 };
 
@@ -430,6 +431,18 @@ test('shipped index: every host a scriptlet is listed for is still looked up', {
   w.teardown();
 });
 
+test('the version record that ships is the digest of the sources that ship', { skip: NEEDS_RULES }, () => {
+  // The worker reads this record on every start instead of the sources
+  // (`start.later.source-fetches` above is 0 because of it). A record that
+  // belonged to other sources would tell it nothing had changed.
+  const bytes = readFileSync(path.join(ROOT, 'rules', 'filter-sources.json'));
+  const recordPath = path.join(ROOT, 'rules', 'filter-sources.version.json');
+  assert.ok(existsSync(recordPath), 'rules/filter-sources.version.json is written by npm run build:rules');
+  const record = JSON.parse(readFileSync(recordPath, 'utf8'));
+  assert.equal(record.sha256, createHash('sha256').update(bytes).digest('hex'));
+  assert.equal(record.bytes, bytes.length);
+});
+
 // The reply of a host with no rules of its own, without the lists' content in
 // it (see LIST_CONTENT). The sheet is 0 bytes both when the commit was dealt
 // with first and when the request arrives while its insertCSS is out.
@@ -449,7 +462,7 @@ const NEEDS_DIST = HAVE_DIST ? false : 'dist/ has not been built (npm run build:
 // to catch is a module dragged into a bundle whole (the public-suffix table is
 // 84 KB, the element picker 72 KB).
 const BUNDLE_BUDGETS = {
-  'service-worker.js': { recorded: 205597, margin: 8192 },
+  'service-worker.js': { recorded: 205964, margin: 8192 },
   'content.js': { recorded: 137717, margin: 4096 },
   'popup.js': { recorded: 90137, margin: 4096 },
   'options.js': { recorded: 107318, margin: 4096 },

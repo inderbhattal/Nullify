@@ -58,6 +58,7 @@ const CONFIG = {
   PAGE_BUNDLE_DB_MAX: 250,          // Page bundles kept in IndexedDB by a pruning pass
   PAGE_BUNDLE_DB_PRUNE_BATCH: 50,   // How far past that the store may run before a pass is started
   EARLY_CSS_REPLY_WAIT_MS: 250,     // How long a page reply waits for the early sheet's insertCSS to be answered
+  STATS_QUIET_INTERVAL_MS: 250,     // `quietStats`: one badge update per tab and one session copy of the counters per this long
   FILTER_UPDATE_INTERVAL_MINUTES: 1440,  // 24 hours — also the ceiling for a list's declared Expires
   FILTER_EXPIRES_FLOOR_MINUTES: 120,     // §4.5 (A2a) — floor for a list's declared Expires
   ACTIVE_INDEX_REBUILD_STALL_MS: 120_000, // §5.4 — release a rebuild that never settles
@@ -569,6 +570,11 @@ const FEATURE_DEFAULTS = Object.freeze({
   // Item 13 — scriptlets added after the YouTube shield was last tuned are not
   // dispatched on the shield's hosts until this is on (SHIELD_HELD_SCRIPTLETS).
   shieldHostNewScriptlets: false,
+  // A matched request no longer costs four Chrome calls: the badge, the
+  // session copy of the counters and the logger broadcast are paced (see
+  // "Statistics without a call per request"). OFF for the release that
+  // introduces it.
+  quietStats: false,
 });
 let cachedFeatureFlags = { ...FEATURE_DEFAULTS };
 // The stored object as read, before defaults are applied: the only place that
@@ -2470,6 +2476,10 @@ async function refreshMemoryCache() {
       // (`storedOrDefault`): two more keys here, and no read per frame.
       StorageKeys.USER_SCRIPTLET_RULES,
       StorageKeys.USER_COSMETIC_RULES,
+      // What the flags that keep a record were last seen as ("Records kept
+      // for a flag"): one more key again, and for a user who never stored a
+      // flag nothing beyond it.
+      StorageKeys.FLAGS_SEEN,
     ]);
   } catch (err) {
     if (!(err instanceof StorageReadError)) throw err;
@@ -2482,6 +2492,8 @@ async function refreshMemoryCache() {
     // cache as it was; the boot continues and a later wake retries the read.
     reportError('refreshMemoryCache:storageRead', err);
     allowlistCacheTrusted = false;
+    // Nor is it known what the record flags were last seen as.
+    await noteRecordFlags(undefined, { read: false });
     return;
   }
 
@@ -2491,6 +2503,10 @@ async function refreshMemoryCache() {
   // and the failed-read branch above leaves the previous cache in place.
   cachedFeatureFlags = normalizeFeatureFlags(data[StorageKeys.FEATURE_FLAGS]);
   cachedStoredFeatureFlags = data[StorageKeys.FEATURE_FLAGS];
+  // The flags are what they will be for this refresh: settle what the records
+  // kept for them are worth. Started here and waited for at the end, so that
+  // nothing below moves by a turn.
+  const recordFlagsSettling = noteRecordFlags(data[StorageKeys.FLAGS_SEEN]);
   // Read once in a worker life. After that this worker is the record's only
   // writer, and what it wrote is newer than a read made before the write: on
   // an install or an update two of these refreshes overlap, and the one
@@ -2562,6 +2578,7 @@ async function refreshMemoryCache() {
     // registration module itself. `void` marks the dropped promise as meant.
     void syncScriptletTables();
   }
+  await recordFlagsSettling;
 }
 
 /**
@@ -3429,6 +3446,13 @@ function mirrorStatsToSession() {
     ensureStatsRestored().then(mirrorStatsToSession, () => { });
     return;
   }
+  if (isFeatureEnabled('quietStats')) {
+    mirrorStatsIfChanged();
+    return;
+  }
+  // Written without looking at what was written last, so nothing is known
+  // about the session copy any more (`mirrorStatsIfChanged`).
+  _mirroredStatsJson = null;
   try {
     chrome.storage.session
       ?.set({ [SESSION_STATS_KEY]: snapshotStatsForSession() })
@@ -3542,11 +3566,90 @@ async function restorePersistedStats() {
 // Kick the restore off at module load — before any listener can fire.
 void ensureStatsRestored();
 
+// ---------------------------------------------------------------------------
+// Statistics without a call per request (`quietStats`)
+// ---------------------------------------------------------------------------
+// On an unpacked install every matched network rule reaches the listener
+// below, and each one used to cost four Chrome calls: the badge text, the
+// badge colour, a write of every tab's counters to storage.session, and a
+// broadcast to a logger that is almost never open. With the flag on:
+//
+//   - the session copy is written once for a burst of changes
+//     (`scheduleStatsMirror`), and not at all when it would store what it
+//     already holds (`mirrorStatsIfChanged`);
+//   - a tab's badge is updated at once, then at most once per
+//     STATS_QUIET_INTERVAL_MS while its count keeps moving, and only with a
+//     text Chrome is not already showing; the colour is set once in a worker
+//     life, for every tab at the same time (`updateBadgeQuietly`);
+//   - nothing is broadcast, and nothing is worked out for a broadcast, unless
+//     a logger page has said that it is reading (`publishLoggerEvent`).
+//
+// With the flag off none of this runs: every call is the one made before.
+// The flag is known a few milliseconds into a worker life (stage 1 of the
+// start reads it). The requests matched before that, the one that woke the
+// worker among them, are handled the old way: nothing is lost, and the pacing
+// begins with the first request after.
+
+// The session copy as it was last handed to storage.session by
+// `mirrorStatsIfChanged` in this worker life, as JSON. Null when that is not
+// known: nothing written yet, a write refused, or one made the old way since.
+let _mirroredStatsJson = null;
+// The one pending write of the session copy.
+let _mirrorTimer = null;
+
+/**
+ * The session copy, written once for a burst instead of once per change. The
+ * first change starts the timer; the write it makes carries every change made
+ * up to that moment, and the next change after it starts another.
+ *
+ * What a stopped worker loses (§5.9 is about exactly this). Chrome stops an
+ * idle worker thirty seconds after its last event, and this timer is far
+ * shorter, so a worker that is stopped for being idle has written everything.
+ * A worker that is stopped abruptly (a crash, the extension reloaded or
+ * updated) loses the counts of the last STATS_QUIET_INTERVAL_MS before the
+ * stop at most, and nothing older: every change is in storage.session at most
+ * that long after it was made.
+ */
+function scheduleStatsMirror() {
+  if (_mirrorTimer) return;
+  _mirrorTimer = setTimeout(() => {
+    _mirrorTimer = null;
+    mirrorStatsToSession();
+  }, CONFIG.STATS_QUIET_INTERVAL_MS);
+}
+
+/**
+ * Write the session copy unless storage.session already holds exactly this.
+ * Compared as JSON rather than tracked by a "dirty" mark, so that a counter
+ * changed by a path nobody thought to mark is still written. Only reached
+ * once the restore is done (`mirrorStatsToSession`).
+ */
+function mirrorStatsIfChanged() {
+  if (_mirrorTimer) {
+    clearTimeout(_mirrorTimer);
+    _mirrorTimer = null;
+  }
+  const snapshot = snapshotStatsForSession();
+  const json = JSON.stringify(snapshot);
+  if (json === _mirroredStatsJson) return;
+  _mirroredStatsJson = json;
+  const forget = () => { if (_mirroredStatsJson === json) _mirroredStatsJson = null; };
+  try {
+    const written = chrome.storage.session?.set({ [SESSION_STATS_KEY]: snapshot });
+    if (written?.catch) written.catch(forget);
+    else if (!written) forget();
+  } catch {
+    forget(); // storage.session unavailable — nothing to mirror to
+  }
+}
+
 let _persistTimeout = null;
 function schedulePersistTabStats() {
   // The session mirror is written immediately — an SW kill before the
-  // debounced local write then loses nothing (§5.9).
-  mirrorStatsToSession();
+  // debounced local write then loses nothing (§5.9). With `quietStats` it is
+  // written once per burst; `scheduleStatsMirror` says what that can lose.
+  if (isFeatureEnabled('quietStats')) scheduleStatsMirror();
+  else mirrorStatsToSession();
   if (_persistTimeout) clearTimeout(_persistTimeout);
   _persistTimeout = setTimeout(() => {
     void persistTabStats();
@@ -3557,6 +3660,7 @@ function schedulePersistTabStats() {
 chrome.tabs.onRemoved.addListener((tabId) => {
   tabStats.delete(tabId);
   clearEarlyCssForTab(tabId); // §5.11
+  forgetBadge(tabId, { closed: true });
 
   // Delete again after the restore: closing a tab is one of the events that
   // wakes a terminated worker, and the restore would otherwise resurrect the
@@ -3630,28 +3734,32 @@ if (networkStatsAvailable) chrome.declarativeNetRequest.onRuleMatchedDebug.addLi
     schedulePersistTabStats();
   }
 
-  // Broadcast to Logger
-  let entity = '';
-  try {
-    const hostname = normalizeHostname(new URL(request.url).hostname);
-    entity = wasmReady ? resolve_entity(hostname) : '';
-  } catch {}
+  // Broadcast to Logger. What the row needs is worked out only when it is
+  // about to be sent: the URL parse, the entity lookup and a second run of
+  // the tracker matcher are the cost of a broadcast nobody may be reading.
+  publishLoggerEvent((timestamp) => {
+    let entity = '';
+    try {
+      const hostname = normalizeHostname(new URL(request.url).hostname);
+      entity = wasmReady ? resolve_entity(hostname) : '';
+    } catch {}
 
-  broadcastLoggerEvent({
-    type: 'network',
-    action: actionLabel,
-    isTracker: actionLabel === 'block' && (
-      ruleset === 'easyprivacy' ||
-      ruleset === 'malware' ||
-      !!trackerMatcher?.matches(request.url)
-    ),
-    url: request.url,
-    method: request.method,
-    resourceType: request.type,
-    rulesetId: rule.rulesetId,
-    ruleId: rule.ruleId,
-    entity,
-    timestamp: Date.now(),
+    return {
+      type: 'network',
+      action: actionLabel,
+      isTracker: actionLabel === 'block' && (
+        ruleset === 'easyprivacy' ||
+        ruleset === 'malware' ||
+        !!trackerMatcher?.matches(request.url)
+      ),
+      url: request.url,
+      method: request.method,
+      resourceType: request.type,
+      rulesetId: rule.rulesetId,
+      ruleId: rule.ruleId,
+      entity,
+      timestamp,
+    };
   });
 });
 
@@ -3663,15 +3771,451 @@ function broadcastLoggerEvent(event) {
   }).catch(() => { }); // Ignore if no one is listening
 }
 
+// ── Who is reading the logger (`quietStats`) ───────────────────────────────
+// The logger is a tab of the options page. When the page opens it says so
+// (LOGGER_SUBSCRIBE, with an id of its own), when it closes it says that
+// (LOGGER_UNSUBSCRIBE), and it answers every LOGGER_EVENT with its id
+// (src/options/logger-link.js). The worker broadcasts only while a page is on
+// record, and keeps the record in storage.session, which outlives a worker
+// and not the browser session: the next worker reads it and goes on.
+//
+// A page can go without saying so (a crash, a discarded tab, a message lost
+// in the unload). The answer is the check: the first event nobody answers
+// ends the subscription, so a vanished page costs the events of one message
+// round trip and nothing after. An event sent before the latest hello proves
+// nothing about the page that said it, and is not counted (`loggerHello`).
+//
+// Three states: pages on record (send), none (send nothing, work out
+// nothing), and no record at all, which is the first worker life of a browser
+// session with the flag on, or a record that could not be read. Then one event
+// is sent as a question, the ones behind it are held, and its answer decides.
+// While the record is still being read, events are held as well.
+const LOGGER_PAGES_KEY = 'nullify:loggerPages';
+// What the logger view keeps (options.js, `maxEvents`): an older held event
+// would be pushed out of the view by the newer ones behind it.
+const LOGGER_HELD_MAX = 1000;
+const LOGGER_PAGES_MAX = 8;
+const loggerPages = new Set();
+let loggerPagesKnown = false;   // has this worker life read the record, or been told by a page?
+let loggerUndecided = false;    // there was no record to read
+let loggerQuestionOut = false;  // an event is out as the question
+let loggerHello = 0;            // counts LOGGER_SUBSCRIBE messages
+let loggerHeld = [];            // [{ at, make }] waiting for the record or for the answer
+let loggerRowsBuilt = 0;        // how many rows were worked out (tests)
+let _loggerRecordRead = null;
+
+let _sessionNotesPromise = null;
+/**
+ * What earlier worker lives of this browser session left in storage.session
+ * for this one, read once in a worker life and only when something asks.
+ * Never rejects: what cannot be read is null.
+ */
+function readSessionNotes() {
+  if (!_sessionNotesPromise) {
+    _sessionNotesPromise = (async () => {
+      try {
+        const data = await chrome.storage.session.get([LOGGER_PAGES_KEY]);
+        return data && typeof data === 'object' ? data : null;
+      } catch {
+        return null;
+      }
+    })();
+  }
+  return _sessionNotesPromise;
+}
+
+// ── Records kept for a flag, and the value they were kept under ────────────
+// `quietStats` keeps a record in storage.session that the next worker
+// believes: who is reading the logger. Such a record is true only for as long
+// as every worker since it was written ran with the flag on. A worker with
+// the flag off broadcasts to everyone, is told nothing and records nothing,
+// so a record that sat through one describes another time: after on, off, on
+// in one browser session it said "nobody is reading" to a logger that had
+// been opened in between.
+//
+// So the value each such flag had at the last worker start is itself on
+// record, in storage.local under FLAGS_SEEN, which the start-up read of the
+// memory cache carries at no call of its own. A start that finds a flag
+// switched differently removes the record kept under the other value before
+// anything acts on it, and only then notes the new value. With no flag ever
+// stored there is nothing to compare and nothing is written or removed.
+//
+// The order is such that a worker stopped half way never leaves a record that
+// will be believed: turning off, the note goes first and the record second;
+// turning on, the record goes first and the note last. Where the start-up
+// read failed the last value is not known: the record is removed and not
+// believed in this worker life, and the note is left for a start that can
+// read it. A flag whose value changes within a worker life (a later refresh
+// of the memory cache reads it differently) is dealt with the same way.
+const RECORD_KEYS = { quietStats: LOGGER_PAGES_KEY };
+// flag -> what this worker life forgets with the record.
+const RECORD_RESETS = { quietStats: () => resetLoggerRecord() };
+// flag -> true once this worker life has stopped believing what
+// storage.session holds for it: it starts from nothing and writes its own.
+const recordVoid = {};
+// flag -> the value this worker life last settled (absent before the first).
+const recordFlagSettled = {};
+// FLAGS_SEEN as this worker life read or wrote it; null while not known.
+let recordFlagsSeen = null;
+let _recordFlagsChain = Promise.resolve();
+
+/**
+ * The flags have just been read (`refreshMemoryCache`): compare them with
+ * what they were last seen as. One comparison at a time. Never rejects: a
+ * step that fails leaves the distrust in place and is reported.
+ */
+function noteRecordFlags(seenStored, { read = true } = {}) {
+  _recordFlagsChain = _recordFlagsChain
+    .then(() => settleRecordFlags(seenStored, read))
+    .catch((err) => { reportError('recordFlags', err); });
+  return _recordFlagsChain;
+}
+
+async function settleRecordFlags(seenStored, read) {
+  if (read && recordFlagsSeen === null) {
+    recordFlagsSeen = seenStored && typeof seenStored === 'object' && !Array.isArray(seenStored)
+      ? { ...seenStored }
+      : {};
+  }
+  const turnedOn = [];
+  const turnedOff = [];
+  for (const flag of Object.keys(RECORD_KEYS)) {
+    const on = isFeatureEnabled(flag);
+    // What it was: as this life settled it, else as the last start noted it,
+    // else not known, which is a change whichever way the flag is now.
+    const was = flag in recordFlagSettled
+      ? recordFlagSettled[flag]
+      : (recordFlagsSeen ? recordFlagsSeen[flag] === true : null);
+    recordFlagSettled[flag] = on;
+    if (was !== on) (on ? turnedOn : turnedOff).push(flag);
+  }
+  const changed = [...turnedOn, ...turnedOff];
+  if (changed.length === 0) return;
+  for (const flag of changed) {
+    recordVoid[flag] = true;
+    RECORD_RESETS[flag]();
+  }
+  const note = async (flags, value) => {
+    if (!recordFlagsSeen) return true; // never read: left for a start that can read it
+    const next = { ...recordFlagsSeen };
+    for (const flag of flags) {
+      if (value) next[flag] = true;
+      else delete next[flag];
+    }
+    try {
+      await setStorage(StorageKeys.FLAGS_SEEN, next);
+      recordFlagsSeen = next;
+      return true;
+    } catch (err) {
+      reportError('recordFlags:note', err);
+      return false;
+    }
+  };
+  if (turnedOff.length > 0) await note(turnedOff, false);
+  let removed = true;
+  try {
+    await chrome.storage.session.remove(changed.map((flag) => RECORD_KEYS[flag]));
+  } catch (err) {
+    removed = false;
+    reportError('recordFlags:remove', err);
+  }
+  // Only a record that is gone may be followed by "this flag is on": with the
+  // note unwritten, the next start does all of this again.
+  if (turnedOn.length > 0 && removed) await note(turnedOn, true);
+}
+
+/**
+ * Resolves once this worker life knows what its record flags' records are
+ * worth: after the start's critical stages, which read the flags and what
+ * they were last seen as. Whatever believes a record waits for this first.
+ * Never rejects; a start that never got to its read counts as one that
+ * failed it.
+ */
+async function recordFlagsReady() {
+  await startInitialization();
+  if (Object.keys(recordFlagSettled).length === 0) await noteRecordFlags(undefined, { read: false });
+  await _recordFlagsChain;
+}
+
+let loggerRecordEpoch = 0;
+
+/** The flag changed, or its record is not to be believed: forget who was reading. */
+function resetLoggerRecord() {
+  loggerRecordEpoch++;
+  _loggerRecordRead = null;
+  loggerPages.clear();
+  loggerPagesKnown = false;
+  loggerUndecided = false;
+  loggerQuestionOut = false;
+  const held = loggerHeld;
+  loggerHeld = [];
+  if (held.length === 0) return;
+  if (isFeatureEnabled('quietStats')) {
+    // Still held, now for the question that a missing record asks.
+    loggerHeld = held;
+    void readLoggerRecord(); // never rejects
+  } else {
+    // The flag went off with rows waiting: everyone is sent everything again.
+    for (const { at, make } of held) broadcastLoggerEvent(make(at));
+  }
+}
+
+function readLoggerRecord() {
+  if (!_loggerRecordRead) {
+    const epoch = loggerRecordEpoch;
+    _loggerRecordRead = recordFlagsReady()
+      .then(() => (recordVoid.quietStats ? null : readSessionNotes()))
+      .then((notes) => {
+        // Forgotten meanwhile (`resetLoggerRecord`), or a page has said hello.
+        if (epoch !== loggerRecordEpoch || loggerPagesKnown) return;
+        const stored = recordVoid.quietStats ? undefined : notes?.[LOGGER_PAGES_KEY];
+        if (Array.isArray(stored)) {
+          for (const id of stored) if (isLoggerPageId(id)) rememberLoggerPage(id);
+        } else {
+          loggerUndecided = true;
+        }
+        loggerPagesKnown = true;
+        releaseHeldLoggerEvents();
+      })
+      .catch((err) => { reportError('logger:record', err); });
+  }
+  return _loggerRecordRead;
+}
+
+const isLoggerPageId = (id) => typeof id === 'string' && id.length > 0 && id.length <= 64;
+
+function rememberLoggerPage(id) {
+  loggerPages.delete(id);
+  loggerPages.add(id);
+  while (loggerPages.size > LOGGER_PAGES_MAX) loggerPages.delete(loggerPages.values().next().value);
+}
+
+function storeLoggerPages() {
+  try {
+    // A write that is refused is made good by the answers: see the states above.
+    return Promise.resolve(chrome.storage.session.set({ [LOGGER_PAGES_KEY]: [...loggerPages] })).catch(() => { });
+  } catch {
+    return Promise.resolve();
+  }
+}
+
+/**
+ * Hand a row to the logger, if one is reading. `make(timestamp)` builds the
+ * row and is called only for a row that is sent. With `quietStats` off it is
+ * called at once and the row is broadcast, as it always was.
+ */
+function publishLoggerEvent(make) {
+  if (!isFeatureEnabled('quietStats')) {
+    broadcastLoggerEvent(make(Date.now()));
+    return;
+  }
+  const at = Date.now();
+  if (!loggerPagesKnown) {
+    holdLoggerEvent(at, make);
+    void readLoggerRecord(); // never rejects; `releaseHeldLoggerEvents` is its end
+    return;
+  }
+  if (loggerPages.size > 0) {
+    sendLoggerEvent(at, make);
+  } else if (loggerUndecided) {
+    if (loggerQuestionOut) {
+      holdLoggerEvent(at, make);
+    } else {
+      loggerQuestionOut = true;
+      sendLoggerEvent(at, make);
+    }
+  }
+}
+
+function holdLoggerEvent(at, make) {
+  loggerHeld.push({ at, make });
+  if (loggerHeld.length > LOGGER_HELD_MAX) loggerHeld.shift();
+}
+
+function releaseHeldLoggerEvents() {
+  if (!loggerPagesKnown || loggerHeld.length === 0) return;
+  const held = loggerHeld;
+  loggerHeld = [];
+  if (loggerPages.size > 0) {
+    for (const { at, make } of held) sendLoggerEvent(at, make);
+  } else if (loggerUndecided) {
+    // The oldest goes out as the question (unless one is out); the rest wait for its answer.
+    loggerHeld = held;
+    if (!loggerQuestionOut) {
+      loggerQuestionOut = true;
+      const { at, make } = loggerHeld.shift();
+      sendLoggerEvent(at, make);
+    }
+  }
+  // Nobody is reading: the held rows are dropped, unbuilt.
+}
+
+function sendLoggerEvent(at, make) {
+  const hello = loggerHello;
+  loggerRowsBuilt++;
+  let payload;
+  try {
+    payload = make(at);
+  } catch (err) {
+    // A row that cannot be built says nothing about who is reading. If it was
+    // to be the question, the next row is.
+    loggerQuestionOut = false;
+    reportError('logger:row', err);
+    return;
+  }
+  let sent;
+  try {
+    sent = chrome.runtime.sendMessage({ type: 'LOGGER_EVENT', payload });
+  } catch (err) {
+    sent = Promise.reject(err);
+  }
+  Promise.resolve(sent).then(
+    (answer) => loggerAnswered(hello, isLoggerPageId(answer?.logger) ? answer.logger : null),
+    () => loggerAnswered(hello, null), // no extension page is open at all
+  );
+}
+
+function loggerAnswered(hello, id) {
+  if (id) {
+    const news = !loggerPages.has(id) || loggerUndecided;
+    rememberLoggerPage(id);
+    loggerUndecided = false;
+    loggerQuestionOut = false;
+    if (news) {
+      void storeLoggerPages(); // never rejects
+      releaseHeldLoggerEvents();
+    }
+    return;
+  }
+  // Sent before the latest hello: it may have left before that page listened.
+  if (hello !== loggerHello) return;
+  if (loggerPages.size === 0 && !loggerUndecided) return;
+  loggerPages.clear();
+  loggerUndecided = false;
+  loggerQuestionOut = false;
+  loggerHeld = [];
+  void storeLoggerPages(); // never rejects
+}
+
+/**
+ * A logger page says that it reads. The answer says whether that made it a
+ * subscriber: only a page that was told `subscribed: true` says goodbye
+ * (src/options/logger-link.js), so with the flag off a closing options page
+ * sends nothing, as before there was anything to say.
+ *
+ * With the flag off this waits for what the start does anyway and makes no
+ * call of its own. With it on, the pages already on record are read first: a
+ * hello that starts a worker must not replace the record of a logger that
+ * has been reading in another tab all along.
+ */
+async function subscribeLogger(id) {
+  await recordFlagsReady();
+  if (!isFeatureEnabled('quietStats')) return { ok: true, subscribed: false };
+  if (!loggerPagesKnown) await readLoggerRecord();
+  loggerHello++;
+  rememberLoggerPage(id);
+  loggerPagesKnown = true;
+  loggerUndecided = false;
+  loggerQuestionOut = false;
+  releaseHeldLoggerEvents();
+  await storeLoggerPages();
+  return { ok: true, subscribed: true };
+}
+
+async function unsubscribeLogger(id) {
+  await recordFlagsReady();
+  if (!isFeatureEnabled('quietStats')) return { ok: true };
+  if (!loggerPagesKnown) await readLoggerRecord();
+  if (loggerPages.delete(id)) await storeLoggerPages();
+  return { ok: true };
+}
+
 async function refreshAllBadges() {
   const tabs = await chrome.tabs.query({});
+  // `quietStats` — this is the pass that puts every badge right, so it does
+  // not take the worker's word for what is showing.
+  badgeTextShown.clear();
   for (const tab of tabs) {
     if (tab.id != null) updateBadge(tab.id);
   }
 }
 
+// ── The badge (`quietStats`) ───────────────────────────────────────────────
+// What this worker life last asked Chrome to show on a tab, for as long as
+// nothing has cleared it since. A tab that is not in the map is one whose
+// badge is not known, and is set. Chrome drops a tab's own badge text when the
+// tab commits a new document, so the entry goes with the commit
+// (`forgetBadge` in `handleCommitted`); a worker that restarts knows nothing
+// and sets every tab once (`refreshAllBadges`).
+const badgeTextShown = new Map(); // tabId -> text
+// The colour never changes and is the same on every tab, so it is set as the
+// extension's default, without a tab: nothing a tab does can clear that, and
+// one call in a worker life is enough.
+let badgeColourSet = false;
+const badgeTimers = new Map(); // tabId -> the pause after an update
+const badgeDue = new Set(); // tabs whose count moved during their pause
+
+function badgeTextFor(tabId) {
+  if (cachedSettings?.showBadge === false) return '';
+  const count = tabStats.get(tabId)?.blocked || 0;
+  return count > 999 ? '999+' : count > 0 ? String(count) : '';
+}
+
+/**
+ * Show a tab's count now, then leave its badge alone for
+ * STATS_QUIET_INTERVAL_MS; a count that moves meanwhile is shown when the
+ * pause ends. A page that gets a hundred requests blocked while it loads has
+ * its badge set a few times, not a hundred. The last value always arrives:
+ * the pause is far shorter than the thirty seconds Chrome gives an idle
+ * worker, and a worker stopped abruptly has every badge put right by the next
+ * one (`refreshAllBadges`).
+ */
+function updateBadgeQuietly(tabId) {
+  if (badgeTimers.has(tabId)) {
+    badgeDue.add(tabId);
+    return;
+  }
+  showBadge(tabId);
+  badgeTimers.set(tabId, setTimeout(() => {
+    badgeTimers.delete(tabId);
+    if (badgeDue.delete(tabId)) updateBadgeQuietly(tabId);
+  }, CONFIG.STATS_QUIET_INTERVAL_MS));
+}
+
+function showBadge(tabId) {
+  const text = badgeTextFor(tabId);
+  if (text && !badgeColourSet) {
+    badgeColourSet = true;
+    chrome.action.setBadgeBackgroundColor({ color: '#E74C3C' }).catch(() => { badgeColourSet = false; });
+  }
+  if (badgeTextShown.get(tabId) === text) return;
+  badgeTextShown.set(tabId, text);
+  chrome.action.setBadgeText({ text, tabId }).catch(() => {
+    // Not shown after all (the tab is gone, as a rule): not known any more.
+    if (badgeTextShown.get(tabId) === text) badgeTextShown.delete(tabId);
+  });
+}
+
+/** The tab's badge is no longer what this worker set: the tab committed a new document, or closed. */
+function forgetBadge(tabId, { closed = false } = {}) {
+  badgeTextShown.delete(tabId);
+  if (!closed) return;
+  clearTimeout(badgeTimers.get(tabId));
+  badgeTimers.delete(tabId);
+  badgeDue.delete(tabId);
+}
+
 function updateBadge(tabId) {
   if (tabId == null || tabId < 0) return; // ignore non-tab requests (tabId = -1)
+
+  if (isFeatureEnabled('quietStats')) {
+    updateBadgeQuietly(tabId);
+    return;
+  }
+
+  // Set the old way (the flag is off, or not read yet): what the paced path
+  // believes this tab shows is no longer known to be so.
+  badgeTextShown.delete(tabId);
 
   if (cachedSettings?.showBadge === false) {
     chrome.action.setBadgeText({ text: '', tabId }).catch(() => { });
@@ -5757,6 +6301,8 @@ const MESSAGE_SENDER_POLICY = {
   CHECK_FILTER_UPDATES: SENDER_EXTENSION_PAGE,
   GET_ERROR_REPORT: SENDER_EXTENSION_PAGE,
   GET_SCRIPTLET_PATH_STATUS: SENDER_EXTENSION_PAGE, // options page: is the early path in use?
+  LOGGER_SUBSCRIBE: SENDER_EXTENSION_PAGE,   // `quietStats`: the logger page is open
+  LOGGER_UNSUBSCRIBE: SENDER_EXTENSION_PAGE, // and is closing
   CLEAR_ERROR_REPORT: SENDER_EXTENSION_PAGE,
 };
 
@@ -6410,16 +6956,23 @@ async function handleMessage(message, sender) {
       }
 
       // Broadcast to Logger
-      broadcastLoggerEvent({
+      publishLoggerEvent((timestamp) => ({
         type: 'cosmetic',
         action,
         hostname: payload?.hostname || sender.tab?.url || '',
         selector: typeof payload?.selector === 'string' ? payload.selector : '',
         count: increment,
-        timestamp: Date.now(),
-      });
+        timestamp,
+      }));
 
       return { ok: true };
+    }
+    case 'LOGGER_SUBSCRIBE':
+    case 'LOGGER_UNSUBSCRIBE': {
+      // `quietStats` — a logger page saying that it reads, or that it stops.
+      const id = payload?.id;
+      if (!isLoggerPageId(id)) return { error: `${type}: invalid id` };
+      return type === 'LOGGER_SUBSCRIBE' ? subscribeLogger(id) : unsubscribeLogger(id);
     }
     default:
       return { error: `Unknown message type: ${type}` };
@@ -6987,6 +7540,8 @@ async function handleBeforeNavigate(details) {
  */
 async function handleCommitted(details) {
   const frameId = details.frameId || 0;
+  // `quietStats` — with this commit Chrome dropped the badge the tab had.
+  if (frameId === 0) forgetBadge(details.tabId);
   // §5.11 — the record of an applied sheet is kept by document, so the one a
   // frame showed before this commit cannot be taken for the new document's.
   await performEarlyInjection(details.tabId, frameId, details.url, navigationDocumentId(details));
@@ -7089,7 +7644,20 @@ export const __testHooks = {
   clearInMemoryStatsForTest: () => { tabStats.clear(); totalBlockedToday = 0; },
   cancelPendingStatsPersistForTest: () => {
     if (_persistTimeout) { clearTimeout(_persistTimeout); _persistTimeout = null; }
+    if (_mirrorTimer) { clearTimeout(_mirrorTimer); _mirrorTimer = null; }
+    for (const timer of badgeTimers.values()) clearTimeout(timer);
+    badgeTimers.clear();
+    badgeDue.clear();
   },
+  // `quietStats`
+  loggerStateForTest: () => ({
+    known: loggerPagesKnown, pages: [...loggerPages], undecided: loggerUndecided,
+    questionOut: loggerQuestionOut, held: loggerHeld.length, rowsBuilt: loggerRowsBuilt,
+  }),
+  recordFlagsForTest: () => ({
+    seen: recordFlagsSeen && { ...recordFlagsSeen }, settled: { ...recordFlagSettled }, void: { ...recordVoid },
+  }),
+  badgeBelievedShownForTest: (tabId) => badgeTextShown.get(tabId),
   // Cosmetic index / navigation
   getCosmeticBundleForPage,
   whenPageBundleWritesSettled,

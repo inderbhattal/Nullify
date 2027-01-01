@@ -196,7 +196,10 @@ export function makeChromeStub({ extensionId = 'nullify-test-id', userScripts: u
   // callback-based (invoked async) when one is — src/shared/storage.js uses
   // the callback form, the service worker's storage.session usage the
   // promise form.
-  const storageArea = (initial = {}) => {
+  // `area` ('local', 'session', 'sync') goes into every call this area logs,
+  // beside the `api` name the three share, so a test can tell a write of the
+  // session copy of the statistics from a write to disk.
+  const storageArea = (area, initial = {}) => {
     let data = { ...initial };
     // §7.2 — a held read models the window every woken service worker starts
     // in: listeners are already firing while the restore/refresh reads are
@@ -291,10 +294,10 @@ export function makeChromeStub({ extensionId = 'nullify-test-id', userScripts: u
           const fault = pendingReadFault;
           pendingReadFault = null;
           fault.fired = true;
-          calls.push({ api: 'storage.get', keys, failed: true });
+          calls.push({ api: 'storage.get', area, keys, failed: true });
           return failRead(cb, readGate);
         }
-        calls.push({ api: 'storage.get', keys });
+        calls.push({ api: 'storage.get', area, keys });
         let out;
         if (keys == null) out = { ...data };
         else if (typeof keys === 'string') out = { [keys]: data[keys] };
@@ -330,23 +333,23 @@ export function makeChromeStub({ extensionId = 'nullify-test-id', userScripts: u
           const fault = pendingWriteFault;
           pendingWriteFault = null;
           fault.fired = true;
-          calls.push({ api: 'storage.set', entries, failed: true });
+          calls.push({ api: 'storage.set', area, entries, failed: true });
           return failRead(cb, null);
         }
-        calls.push({ api: 'storage.set', entries });
+        calls.push({ api: 'storage.set', area, entries });
         // Clone like real chrome.storage does — storing live references lets
         // later in-memory mutations silently rewrite "persisted" state.
         Object.assign(data, structuredClone(entries));
         return withCallback(undefined, cb);
       },
       remove: (keys, cb) => {
-        calls.push({ api: 'storage.remove', keys });
+        calls.push({ api: 'storage.remove', area, keys });
         const list = Array.isArray(keys) ? keys : [keys];
         for (const k of list) delete data[k];
         return withCallback(undefined, cb);
       },
       clear: (cb) => {
-        calls.push({ api: 'storage.clear' });
+        calls.push({ api: 'storage.clear', area });
         data = {};
         return withCallback(undefined, cb);
       },
@@ -684,6 +687,9 @@ export function makeChromeStub({ extensionId = 'nullify-test-id', userScripts: u
   };
 
   // ---- chrome.action ----
+  // A call without `tabId` sets the extension's default, which every tab
+  // shows unless it has a value of its own; in `_badges` it sits under the
+  // key `undefined`.
   const action = {
     _badges: new Map(), // tabId -> { text, color }
     async setBadgeText({ text, tabId }) {
@@ -697,6 +703,21 @@ export function makeChromeStub({ extensionId = 'nullify-test-id', userScripts: u
       const entry = action._badges.get(tabId) || {};
       entry.color = color;
       action._badges.set(tabId, entry);
+    },
+    /** What the toolbar shows on a tab: its own values, else the defaults. */
+    _shown(tabId) {
+      const own = action._badges.get(tabId) || {};
+      const defaults = action._badges.get(undefined) || {};
+      return { text: own.text ?? defaults.text ?? '', color: own.color ?? defaults.color ?? null };
+    },
+    /**
+     * A tab committed a new document. Chrome then drops every value an
+     * extension set for that tab (text, colour, title, icon); the defaults
+     * stay. The worker is not told: it learns of the commit from
+     * webNavigation, like anyone.
+     */
+    _tabNavigated(tabId) {
+      action._badges.delete(tabId);
     },
   };
 
@@ -723,9 +744,9 @@ export function makeChromeStub({ extensionId = 'nullify-test-id', userScripts: u
   const stub = {
     runtime,
     storage: {
-      local: storageArea(),
-      session: storageArea(),
-      sync: storageArea(),
+      local: storageArea('local'),
+      session: storageArea('session'),
+      sync: storageArea('sync'),
     },
     declarativeNetRequest: dnr,
     scripting,

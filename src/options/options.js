@@ -12,6 +12,7 @@ import {
   parseFiltersImport,
 } from './import-export.js';
 import { call, MAX_USER_FILTERS_BYTES, utf8ByteLength } from './messaging.js';
+import { createLoggerLink } from './logger-link.js';
 import {
   describeAllowlistImport,
   describeFilterApply,
@@ -758,20 +759,21 @@ class LiveLogger {
   }
 
   listen() {
-    this._loggerListener = (message, sender) => {
-      // Only accept logger broadcasts from the background service worker
-      // (same extension id, no tab). Pages or external senders must not be
-      // able to inject fake rows into the log view.
-      if (!sender || sender.id !== chrome.runtime.id || sender.tab) return;
-      if (message?.type === 'LOGGER_EVENT') {
-        this.addEvent(message.payload);
-      }
-    };
-    chrome.runtime.onMessage.addListener(this._loggerListener);
-    window.addEventListener('beforeunload', () => {
-      if (this._loggerListener) {
-        chrome.runtime.onMessage.removeListener(this._loggerListener);
-      }
+    // The listener, who may put rows into the view, and what the worker is
+    // told about this page reading the log: logger-link.js.
+    this.link = createLoggerLink({
+      runtime: chrome.runtime,
+      call,
+      onEvent: (event) => this.addEvent(event),
+    });
+    // `start` does not reject: a worker that does not answer finds this page
+    // by the answer to its next event.
+    void this.link.start();
+    window.addEventListener('pagehide', () => this.link.stop());
+    // A page brought back from the back-forward cache reads again. `resume`
+    // does not reject either.
+    window.addEventListener('pageshow', (event) => {
+      if (event.persisted) void this.link.resume();
     });
   }
 

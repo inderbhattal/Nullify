@@ -42,7 +42,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
-  answerLikeAFreshPage, bootWorker, countDb, navigate, request, settle, shippedSourcesVersion, tally, wake,
+  answerLikeAFreshPage, bootWorker, countDb, matchedRequests, navigate, request, settle, shippedSourcesVersion, tally, wake,
 } from '../scripts/perf/worker-env.mjs';
 import { entityKeys } from '../src/shared/hostname.js';
 import { lookupDomains } from '../src/shared/psl.js';
@@ -237,6 +237,59 @@ const MODE_BUDGETS = {
 for (const [mode, options] of Object.entries(MODES)) {
   test(`budget, ${mode}: Chrome calls per start and per frame, storage and IndexedDB reads per frame`, async (t) => {
     check(t, await measureMode(options), MODE_BUDGETS[mode]);
+  });
+}
+
+// ---------------------------------------------------------------------------
+// The statistics path: what a hundred matched requests cost
+// ---------------------------------------------------------------------------
+
+// Every matched network rule reaches the worker on an unpacked install, which
+// is every install of this extension. Counted for a burst of a hundred on one
+// tab, after the first request of the worker's life (which also sets the
+// colour and, once in a browser session, asks whether a logger is open:
+// tests/sw-harness/sw-quiet-stats.test.mjs pins that one).
+const REQUEST_MODES = {
+  // What ships: four calls for a blocked request, one for an allowed one.
+  'flag-unset': null,
+  // `quietStats`: the badge at the start and the end of the burst, one write
+  // of the session copy, and no broadcast while no logger is open.
+  quietStats: { quietStats: true },
+};
+const REQUEST_BUDGETS = {
+  'flag-unset': {
+    'blocked-100.action.setBadgeText': { recorded: 100 },
+    'blocked-100.action.setBadgeBackgroundColor': { recorded: 100 },
+    'blocked-100.storage.session.set': { recorded: 100 },
+    'blocked-100.runtime.sendMessage': { recorded: 100 },
+    'blocked-100.chrome-calls': { recorded: 400 },
+    'allowed-100.chrome-calls': { recorded: 100 },
+  },
+  quietStats: {
+    'blocked-100.action.setBadgeText': { recorded: 2 },
+    'blocked-100.action.setBadgeBackgroundColor': { recorded: 0 },
+    'blocked-100.storage.session.set': { recorded: 1 },
+    'blocked-100.runtime.sendMessage': { recorded: 0 },
+    'blocked-100.chrome-calls': { recorded: 3 },
+    'allowed-100.chrome-calls': { recorded: 0 },
+  },
+};
+
+for (const [mode, flags] of Object.entries(REQUEST_MODES)) {
+  test(`budget, ${mode}: Chrome calls for a hundred blocked requests, by API, and for a hundred allowed ones`, async (t) => {
+    const w = await bootWorker(ROOT, { flags, sources: samplePackagedSources() });
+    await settle(20);
+    const measured = {};
+    const blocked = await matchedRequests(w, { count: 100 });
+    for (const api of ['action.setBadgeText', 'action.setBadgeBackgroundColor', 'storage.session.set', 'runtime.sendMessage']) {
+      measured[`blocked-100.${api}`] = { value: blocked.calls[api] || 0 };
+    }
+    measured['blocked-100.chrome-calls'] = { value: blocked.callCount, detail: blocked.calls };
+    const allowed = await matchedRequests(w, { count: 100, allowed: true });
+    measured['allowed-100.chrome-calls'] = { value: allowed.callCount, detail: allowed.calls };
+    check(t, measured, REQUEST_BUDGETS[mode]);
+    w.hooks.cancelPendingStatsPersistForTest();
+    w.teardown();
   });
 }
 
@@ -516,11 +569,15 @@ const NEEDS_DIST = HAVE_DIST ? false : 'dist/ has not been built (npm run build:
 // (src/shared/suffix-answers.js), and tests/bundle-contents.test.mjs says which
 // modules they may be built from. The two pages' margins came down with them:
 // 4 KB of room on a 6 KB bundle is no ceiling.
+//
+// service-worker.js and options.js are recorded as built by each commit of
+// the worker-flags series (`quietStats` and the four after it), so that the
+// margin stays room for what comes next and is not spent on what is known.
 const BUNDLE_BUDGETS = {
-  'service-worker.js': { recorded: 210549, margin: 8192 },
+  'service-worker.js': { recorded: 214907, margin: 8192 },
   'content.js': { recorded: 55216, margin: 4096 },
   'popup.js': { recorded: 5896, margin: 1024 },
-  'options.js': { recorded: 23335, margin: 2048 },
+  'options.js': { recorded: 23835, margin: 2048 },
   'youtube-shield.js': { recorded: 11145, margin: 1024 },
   'scriptlets-world.js': { recorded: 71347, margin: 4096 },
   'scriptlets-main.js': { recorded: 73773, margin: 4096 },

@@ -217,6 +217,62 @@ export async function navigate(w, db, { url, tabId = 7, frameId = 0, topUrl = ur
   };
 }
 
+/** Calls by API, with the storage area in the name: `storage.session.set` is not a write to disk. */
+export function tallyByArea(calls) {
+  const by = {};
+  for (const call of Array.isArray(calls) ? calls : calls.entries) {
+    const api = call.area ? call.api.replace('storage.', `storage.${call.area}.`) : call.api;
+    by[api] = (by[api] || 0) + 1;
+  }
+  return by;
+}
+
+/**
+ * A burst of `count` matched network rules on one tab, as
+ * `declarativeNetRequest.onRuleMatchedDebug` reports them on an unpacked
+ * install, and the Chrome calls the worker made for them. `allowed` matches an
+ * exception rule instead of a blocking one.
+ *
+ * The worker's first request is fired before the count starts: what a worker
+ * life pays once (the badge colour, and with `quietStats` the read of who is
+ * reading the logger) is not what a burst costs. With `quietStats` the worker
+ * paces its calls; the pause is shortened here, which changes when the calls
+ * are made and not how many there are.
+ *
+ * @returns {{calls: Record<string, number>, callCount: number, syncUs: number, sessionBytes: number}}
+ *   `syncUs` is the listener's own time for the whole burst; `sessionBytes`
+ *   the size of the last statistics snapshot written to storage.session.
+ */
+export async function matchedRequests(w, { count = 100, tabId = 100, allowed = false, pauseMs = 10 } = {}) {
+  const fire = (i) => w.chrome.declarativeNetRequest.onRuleMatchedDebug._fire({
+    request: { tabId, url: `https://ads.example-cdn.net/pixel/${i}.gif?u=1`, method: 'GET', type: 'image' },
+    rule: { ruleId: allowed ? 1_000_001 : 1000 + (i % 50), rulesetId: 'easylist' },
+  });
+  const paced = 'STATS_QUIET_INTERVAL_MS' in w.hooks.CONFIG;
+  const pause = async () => {
+    await settle(20);
+    if (paced) await new Promise((resolve) => setTimeout(resolve, pauseMs * 4));
+  };
+  if (paced) w.hooks.CONFIG.STATS_QUIET_INTERVAL_MS = pauseMs;
+  // Pauses the start began at the shipped length end here, with the timers of
+  // the disk write: neither is part of a burst.
+  w.hooks.cancelPendingStatsPersistForTest();
+  fire(0);
+  await pause();
+  w.chrome.calls.clear();
+  const t0 = process.hrtime.bigint();
+  for (let i = 1; i <= count; i++) fire(i);
+  const syncUs = Number(process.hrtime.bigint() - t0) / 1000;
+  await pause();
+  const calls = tallyByArea(w.chrome.calls);
+  const snapshots = w.chrome.calls.entries.filter((c) => c.api === 'storage.set' && 'nullify:inFlightStats' in (c.entries || {}));
+  w.hooks.cancelPendingStatsPersistForTest();
+  return {
+    calls, callCount: total(calls), syncUs,
+    sessionBytes: snapshots.length ? utf8(JSON.stringify(snapshots[snapshots.length - 1].entries)) : 0,
+  };
+}
+
 /**
  * A worker waking on the profile `first` left behind (its chrome stub and its
  * IndexedDB), with nothing of the loader's own in the count: what every wake
@@ -247,6 +303,8 @@ export async function wake(root, first, { flags = null, sources, sourcesText, so
   return {
     ...w,
     calls: tally(own),
+    // The same with the storage area in the name: a read of storage.session is not a read from disk.
+    callsByArea: tallyByArea(own),
     sequence: own.map((c) => c.api),
     readKeys: own.filter((c) => c.api === 'storage.get').map((c) => (Array.isArray(c.keys) ? c.keys.join('+') : String(c.keys))),
     writes: own.filter((c) => c.api === 'storage.set').map((c) => Object.keys(c.entries || {}).join('+')),

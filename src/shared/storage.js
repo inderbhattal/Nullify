@@ -45,6 +45,11 @@ export const StorageKeys = {
   // cleared only after it is unregistered, so a worker whose flag is gone still
   // knows a page may hold a live scriptlet boot (scriptlet-registration.js).
   DOC_START_REGISTERED: 'docStartRegistered',
+  // `{[flag]: true}` — the flags that keep a record in storage.session, as the
+  // last worker start found them switched. A start that finds one switched
+  // differently does not believe the record kept under the other value
+  // (service-worker.js, "Records kept for a flag").
+  FLAGS_SEEN: 'flagsSeen',
 };
 
 /**

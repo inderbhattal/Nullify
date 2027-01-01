@@ -136,6 +136,8 @@ test('the options page is built from these modules', async () => {
   assert.deepEqual(options.modules, [
     'src/options/allowlist-names.js',
     'src/options/import-export.js',
+    // The page's end of the logger (`quietStats`): 2.8 KB of source, 500 bytes built.
+    'src/options/logger-link.js',
     'src/options/messaging.js',
     'src/options/options.js',
     'src/options/status-format.js',

@@ -121,7 +121,10 @@ const CALLS_AT_STARTUP = [
   // Moved again, on purpose, with the worker's own copies of storage: the same
   // read carries `userScriptletRules` and `userCosmeticRules` as well, which
   // is what takes the three reads out of every page load below.
-  'storage.get ["settings","allowlist","genericCss","genericProceduralRules","genericExceptionProne","genericCosmeticExcludedDomains","featureFlags","docStartRegistered","userScriptletRules","userCosmeticRules"]',
+  // And once more, with `quietStats`: the same read carries `flagsSeen`, what
+  // the flags that keep a record in storage.session were last seen as. Same
+  // call, same position, and for a user who never stored a flag nothing else.
+  'storage.get ["settings","allowlist","genericCss","genericProceduralRules","genericExceptionProne","genericCosmeticExcludedDomains","featureFlags","docStartRegistered","userScriptletRules","userCosmeticRules","flagsSeen"]',
   'dnr.getDynamicRules',
   'scripting.getRegisteredContentScripts ["nullify-youtube-shield"]',
   'scripting.registerContentScripts ["nullify-youtube-shield"]',

@@ -71,6 +71,15 @@ import {
   evaluatePreprocessorCondition,
 } from '../src/shared/filter-syntax.js';
 import { isPublicSuffix } from '../src/shared/psl.js';
+import {
+  REDIRECT_NONE,
+  REDIRECT_RESOURCE_DIR,
+  parseRedirectValue,
+  redirectFileForType,
+  redirectResourcePath,
+  resolveRedirectResource,
+} from '../src/shared/redirect-resources.js';
+import { cancellationCondition, isMatchAllPattern } from './redirect-exceptions.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const RULES_DIR = path.resolve(__dirname, '../rules');
@@ -406,10 +415,8 @@ const IGNORABLE_OPTIONS = new Set([
   // Cannot be expressed in MV3; other options on the rule still apply.
   'inline-script',
   'inline-font',
-  // Redirect-to-stub shorthands. We have no resource library, so the request
-  // is blocked instead of stubbed — same direction, never broader.
-  'empty',
-  'mp4',
+  // NOT here: `empty` and `mp4`. They are redirect shorthands, and were
+  // ignored only while there was no resource library; parseOptions maps them.
   // NOT here: `all`. It used to be, on the reasoning that ignoring it yields
   // "every type except main_frame", which is narrower — but the document IS
   // the point of `||host^$all` on badware.txt (§4.1). parseOptions maps it.
@@ -713,6 +720,16 @@ function parseLine(line) {
     return skip('cosmetic-line-in-network-path: unrecognised cosmetic syntax, not a URL pattern');
   }
 
+  // `@@…$redirect-rule` (and `@@…$redirect=`, which uBO reads the same way)
+  // does not allow the request: it withholds the stand-in and leaves the
+  // request blocked. It is a directive about OTHER filters' redirects, which
+  // may sit in another list, so it is resolved against the whole corpus by
+  // the build (see `prepareRedirectException`) and never converts by itself.
+  // Compiled as an ordinary exception it would be a network allow.
+  if (isException && (options.redirect !== null || options.redirectRule !== null)) {
+    return { type: 'redirect-exception', pattern, options };
+  }
+
   // uBO applies `redirect-rule=` only when some OTHER filter blocks the
   // request; on its own it does nothing. DNR cannot express that
   // conditionality, and the previous conversion emitted an unconditional
@@ -994,16 +1011,26 @@ function parseOptions(optionsStr) {
       options.badfilter = true;
     } else if (optName === 'match-case') {
       options.matchCase = !negated;
-    } else if (optName.startsWith('redirect=') || optName.startsWith('redirect-rule=')) {
+    } else if (optName.startsWith('redirect=') || optName.startsWith('redirect-rule=')
+        || (optName === 'redirect-rule' && !negated)) {
       // uBO resource names are usually simple, but the value side can contain
       // '=' for base64-encoded fallbacks — slice past the FIRST '=' rather
       // than splitting, which would truncate anything after a second '='.
       // redirect-rule= is kept separate: it is conditional on another filter
       // blocking, which DNR cannot express, so parseLine skips those rules.
+      // A bare `redirect-rule` has no value: on an exception it means "every
+      // redirect", which is the only place the lists write it.
       const eqIdx = optName.indexOf('=');
       const value = eqIdx >= 0 ? optName.slice(eqIdx + 1) : '';
-      if (optName.startsWith('redirect-rule=')) options.redirectRule = value;
+      if (optName.startsWith('redirect-rule')) options.redirectRule = value;
       else options.redirect = value;
+    } else if (optName === 'empty' && !negated) {
+      // uBO: `$empty` is `$redirect=empty`.
+      options.redirect = 'empty';
+    } else if (optName === 'mp4' && !negated) {
+      // uBO: `$mp4` is `$media,redirect=noopmp4-1s`.
+      options.redirect = 'noopmp4-1s';
+      if (!options.resourceTypes.includes('media')) options.resourceTypes.push('media');
     } else if (optName.startsWith('removeparam=')) {
       options.removeparam = optName.slice(12);
     } else if (optName === 'popup') {
@@ -1229,7 +1256,7 @@ function reportDrop(reason, pattern) {
 }
 
 function isUnsafeGlobalFragmentImageRedirect(pattern, options, exception) {
-  if (exception || !options.redirect) return false;
+  if (exception || options.redirect === null) return false;
   if (options.important) return false;
   if (options.thirdParty !== null) return false;
   if (options.resourceTypes.length !== 1 || options.resourceTypes[0] !== 'image') return false;
@@ -1358,7 +1385,213 @@ const DNR_PRIORITY = {
   IMPORTANT_ALLOW: 6,
 };
 
+/**
+ * uBO's `redirect=<name>:N` ranks redirects that compete for one request:
+ * the lists give a specific stand-in (`fuckadblock.js-3.2.0:5`) a rank so it
+ * wins over a site-wide `*$script,redirect=noopjs,domain=…`. With every
+ * redirect at one priority, which of two Chrome picks is unspecified.
+ *
+ * There is no free number inside a band, so a ranked redirect (N > 0) is
+ * written ONE priority higher — the number its allow band has. That is safe
+ * because of the same tie-break the bands rely on: at equal priority DNR
+ * prefers allow, then block, then redirect. So a ranked redirect still loses
+ * to every exception of its importance, beats every unranked redirect and
+ * plain block below it, and loses to the block that withholds it. Two tiers
+ * only: ranks are not ordered among themselves (5 against 10), and a negative
+ * rank is treated as none.
+ */
+const RANKED_REDIRECT_STEP = 1;
+
+// ---------------------------------------------------------------------------
+// $redirect= — which file, in which form, for which request types
+// ---------------------------------------------------------------------------
+
+const REDIRECT_RESOURCES_DIR = path.resolve(__dirname, '..', REDIRECT_RESOURCE_DIR);
+
+/**
+ * The largest stand-in that is written into a rule as a `data:` URL. Above
+ * it the inline form is an empty body of the same type: an XHR for a 14 KB
+ * SDK is not something a page does, and 27 typeless filters name that SDK.
+ */
+const MAX_INLINE_REDIRECT_BYTES = 8192;
+
+/**
+ * Request types answered inline rather than from the package.
+ *
+ * `XMLHttpRequest.responseURL` and `Response.url` report where a redirect
+ * ended, so an extension path there hands the page a `chrome-extension://`
+ * URL to look at. uBO redirects XHR to a `data:` URL for the same reason;
+ * every other type keeps the original URL wherever a page can read it.
+ */
+const INLINE_REDIRECT_TYPES = new Set(['xmlhttprequest']);
+
+const inlineRedirectUrls = new Map();
+
+/** A resource file as a `data:` URL: its bytes, or nothing when it is large. */
+function inlineRedirectUrl(file) {
+  if (!inlineRedirectUrls.has(file)) {
+    const { mime } = resolveRedirectResource(file);
+    const bytes = fs.readFileSync(path.join(REDIRECT_RESOURCES_DIR, file));
+    const inline = bytes.length > 0 && bytes.length <= MAX_INLINE_REDIRECT_BYTES;
+    inlineRedirectUrls.set(file, `data:${mime}${inline ? `;base64,${bytes.toString('base64')}` : ','}`);
+  }
+  return inlineRedirectUrls.get(file);
+}
+
+function redirectTargetFor(resource, type) {
+  const file = redirectFileForType(resource, type);
+  return INLINE_REDIRECT_TYPES.has(type)
+    ? { url: inlineRedirectUrl(file) }
+    : { extensionPath: redirectResourcePath(file) };
+}
+
+/**
+ * How one `$redirect=` filter spreads over request types: a list of
+ * `{ typeFields, redirect }`, the general case first.
+ *
+ * A filter that names types is compiled for exactly those — minus the
+ * navigation, which is never sent to a stand-in. A filter that names none
+ * answers every type, as it does in uBO; that takes an exclusion list,
+ * because a DNR condition with neither list leaves `main_frame` out by
+ * default and one with an exclusion list does not.
+ */
+function redirectVariants(resource, includedTypes, excludedTypes) {
+  const variants = [];
+  const add = (type) => {
+    const redirect = redirectTargetFor(resource, type);
+    const key = JSON.stringify(redirect);
+    const same = variants.find((v) => v.key === key);
+    if (same) same.typeFields.resourceTypes.push(type);
+    else variants.push({ key, typeFields: { resourceTypes: [type] }, redirect });
+  };
+
+  if (includedTypes.length > 0) {
+    for (const type of includedTypes) {
+      if (type !== 'main_frame') add(type);
+    }
+    return variants;
+  }
+
+  const special = [...INLINE_REDIRECT_TYPES, ...Object.keys(resource.byType ?? {})];
+  const general = {
+    key: null,
+    typeFields: { excludedResourceTypes: [...new Set([...excludedTypes, 'main_frame', ...special])] },
+    redirect: { extensionPath: redirectResourcePath(resource.name) },
+  };
+  for (const type of special) {
+    if (!excludedTypes.includes(type)) add(type);
+  }
+  return [general, ...variants];
+}
+
+/**
+ * What a `@@…$redirect-rule` line asks for, in the shape
+ * `cancellationCondition` (scripts/redirect-exceptions.mjs) reads — or
+ * `{ unusable: reason }` when it cannot be honoured.
+ *
+ * Each refusal errs toward leaving the redirect in place: an exception this
+ * build cannot write down exactly is not applied at all, rather than applied
+ * to more requests than it names.
+ */
+function prepareRedirectException(parsed) {
+  const { pattern, options } = parsed;
+  if (isMatchAllPattern(pattern)) {
+    return { unusable: 'redirect-exception-wildcard: excepts every URL, which would take one block rule per redirect this build emits' };
+  }
+  const { token } = parseRedirectValue(options.redirectRule ?? options.redirect ?? '');
+  let resourceName = null;
+  if (token !== '') {
+    resourceName = resolveRedirectResource(token)?.name ?? null;
+    if (resourceName === null) {
+      return { unusable: `redirect-exception-unknown-resource: "${token}" is not a resource in src/shared/redirect-resources.js` };
+    }
+  }
+  if (options.responseHeaders.length > 0) {
+    return { unusable: 'redirect-exception-header: a $header= condition on a redirect exception is not translated' };
+  }
+
+  // Domain lists: an entity (`name.*`) is not a DNR domain. Dropping a
+  // POSITIVE one only narrows the exception; an EXCLUDED one cannot be
+  // dropped without applying the exception where it says not to.
+  const domainSide = (positive, excluded, label) => {
+    if (excluded.some((d) => d.includes('*'))) return { unusable: `redirect-exception-entity: ~entity.* in ${label} cannot be expressed` };
+    const literal = positive.filter((d) => !d.includes('*'));
+    if (positive.length > 0 && literal.length === 0) return { unusable: `redirect-exception-entity: only entity.* entries in ${label}` };
+    const included = normalizeDomainList(literal);
+    const left = normalizeDomainList(excluded);
+    if (included.unencodable.length > 0 || left.unencodable.length > 0) {
+      return { unusable: `redirect-exception-domain: an entry of ${label} is not encodable as an ASCII domain` };
+    }
+    return {
+      domains: included.domains.length > 0 ? included.domains : null,
+      excluded: left.domains.length > 0 ? left.domains : null,
+    };
+  };
+  const initiator = domainSide(options.initiatorDomains, options.excludedInitiatorDomains, '$domain=');
+  if (initiator.unusable) return initiator;
+  const request = domainSide(options.requestDomains, options.excludedRequestDomains, '$to=');
+  if (request.unusable) return request;
+
+  const included = options.all
+    ? []
+    : options.resourceTypes.filter((t) => !options.excludedResourceTypes.includes(t));
+  if (!options.all && options.resourceTypes.length > 0 && included.length === 0) {
+    return { unusable: 'redirect-exception-types: every included type is also excluded' };
+  }
+
+  // The pattern as a urlFilter, for when the exception is the narrower of the
+  // two; a pattern that does not convert can still be the wider one.
+  let urlFilter = null;
+  if (!(pattern.startsWith('/') && pattern.endsWith('/') && pattern.length > 1)) {
+    const sink = _currentDropSink;
+    _currentDropSink = null;
+    try {
+      urlFilter = convertPatternToUrlFilter(pattern);
+    } finally {
+      _currentDropSink = sink;
+    }
+  }
+
+  return {
+    pattern,
+    urlFilter,
+    resourceName,
+    types: included.length > 0 ? included : null,
+    excludedTypes: included.length === 0 && options.excludedResourceTypes.length > 0
+      ? [...options.excludedResourceTypes]
+      : null,
+    thirdParty: options.thirdParty,
+    initiatorDomains: initiator.domains,
+    excludedInitiatorDomains: initiator.excluded,
+    requestDomains: request.domains,
+    excludedRequestDomains: request.excluded,
+    requestMethods: options.requestMethods.length > 0 ? [...options.requestMethods] : null,
+    excludedRequestMethods: options.excludedRequestMethods.length > 0 ? [...options.excludedRequestMethods] : null,
+    // How many block rules this exception produced, across every list.
+    matches: 0,
+  };
+}
+
+/**
+ * Convert a parsed network filter into its DNR rules.
+ *
+ * Most filters are one rule. A `$redirect=` filter can be several: its
+ * request types may need different targets (see `redirectVariants`), and each
+ * redirect it emits may be followed by block rules that withhold it where a
+ * `@@…$redirect-rule` exception applies (`conversionOptions.redirectExceptions`).
+ *
+ * Returns `[]` if conversion is not possible; the reason goes to reportDrop.
+ */
+function networkFilterToDNRRules(parsed, conversionOptions = {}) {
+  return convertNetworkFilter(parsed, conversionOptions) ?? [];
+}
+
+/** The first rule `networkFilterToDNRRules` emits, or null. */
 function networkFilterToDNR(parsed, conversionOptions = {}) {
+  return networkFilterToDNRRules(parsed, conversionOptions)[0] ?? null;
+}
+
+function convertNetworkFilter(parsed, conversionOptions = {}) {
   if (parsed.type !== 'network') return null;
 
   const { pattern, options, exception } = parsed;
@@ -1491,18 +1724,6 @@ function networkFilterToDNR(parsed, conversionOptions = {}) {
     if (!urlFilter) return null; // convertPatternToUrlFilter calls reportDrop itself
   }
 
-  // Build condition
-  const condition = {};
-
-  if (urlFilter) condition.urlFilter = urlFilter;
-  if (regexFilter) condition.regexFilter = regexFilter;
-
-  // ABP/uBO filters are case-insensitive unless $match-case; DNR's historical
-  // default was case-SENSITIVE (Chrome <118), so EasyList's `/adframe.` never
-  // matched `.../AdFrame.js`. State it explicitly in both directions rather
-  // than relying on the version-dependent default.
-  condition.isUrlFilterCaseSensitive = options.matchCase === true;
-
   // `$all` is every type INCLUDING the document, on every list — the
   // navigation is what `||host^$all` on badware.txt exists to stop (§4.1).
   // An explicit type alongside it is contradictory; uBO keeps the superset,
@@ -1542,72 +1763,71 @@ function networkFilterToDNR(parsed, conversionOptions = {}) {
     && initiatorDomains.length === 0 && excludedInitiatorDomains.length === 0
     && options.thirdParty === null;
 
-  if (allowsWholeFrame) {
-    condition.resourceTypes = ['main_frame', 'sub_frame'];
-  } else if (resourceTypes.length > 0) {
-    condition.resourceTypes = resourceTypes;
-  } else if (conversionOptions.coverDocuments && !exception) {
-    // A DNR condition with no resourceTypes matches every type EXCEPT
-    // main_frame. For a malicious-URL list that silently removes the one case
-    // that matters — the user navigating to the URL — so pin the full set.
-    // Only applies where the filter author named no type of their own.
-    condition.resourceTypes = [...SECURITY_LIST_RESOURCE_TYPES];
-  }
-  if (excludedResourceTypes.length > 0) {
-    condition.excludedResourceTypes = excludedResourceTypes;
-  }
-  if (initiatorDomains.length > 0) {
-    condition.initiatorDomains = initiatorDomains;
-  }
-  if (excludedInitiatorDomains.length > 0) {
-    condition.excludedInitiatorDomains = excludedInitiatorDomains;
-  }
-  if (requestDomains.length > 0) {
-    condition.requestDomains = requestDomains;
-  }
-  if (excludedRequestDomains.length > 0) {
-    condition.excludedRequestDomains = excludedRequestDomains;
-  }
-  if (options.requestMethods.length > 0) {
-    condition.requestMethods = options.requestMethods;
-  }
-  if (options.excludedRequestMethods.length > 0) {
-    condition.excludedRequestMethods = options.excludedRequestMethods;
-  }
-  if (options.responseHeaders.length > 0) {
-    condition.responseHeaders = options.responseHeaders;
-  }
-  if (options.thirdParty === true) {
-    condition.domainType = 'thirdParty';
-  } else if (options.thirdParty === false) {
-    condition.domainType = 'firstParty';
+  // What a `$redirect=` filter serves in place of the request:
+  //  - a resource: one redirect rule per target (see redirectVariants);
+  //  - `none`: uBO's "block, and let no stand-in answer" — a block placed in
+  //    the redirect band, where at equal priority it outranks a redirect;
+  //  - a name the table does not have: nothing to serve, so nothing ships.
+  // `:N`, uBO's rank among redirects competing for one request, is read off
+  // the name here and applied to the priority below (RANKED_REDIRECT_STEP).
+  let redirectResource = null;
+  let redirectRank = 0;
+  if (!exception && options.redirect !== null) {
+    const { token, priority } = parseRedirectValue(options.redirect);
+    redirectRank = priority;
+    if (token !== REDIRECT_NONE) {
+      redirectResource = resolveRedirectResource(token);
+      if (!redirectResource) {
+        reportDrop(`redirect-unknown-resource: "${token}" is not a resource in src/shared/redirect-resources.js`, pattern);
+        return null;
+      }
+    }
   }
 
-  // Build action
-  let action;
-  if (allowsWholeFrame) {
-    action = { type: 'allowAllRequests' };
-  } else if (exception) {
-    action = { type: 'allow' };
-  } else if (options.redirect) {
-    // Redirect to blank resource types
-    const resType = options.resourceTypes[0] || 'other';
-    const blankUrl = getBlankRedirectUrl(resType);
-    action = { type: 'redirect', redirect: { url: blankUrl } };
-  } else if (options.removeparam) {
-    action = {
-      type: 'redirect',
-      redirect: {
-        transform: {
-          queryTransform: {
-            removeParams: [options.removeparam],
-          },
-        },
-      },
-    };
-  } else {
-    action = { type: 'block' };
-  }
+  // Build condition. Everything but the request types is the same for every
+  // rule one filter emits, so the types are passed in.
+  const conditionWith = (typeFields) => {
+    const condition = {};
+
+    if (urlFilter) condition.urlFilter = urlFilter;
+    if (regexFilter) condition.regexFilter = regexFilter;
+
+    // ABP/uBO filters are case-insensitive unless $match-case; DNR's historical
+    // default was case-SENSITIVE (Chrome <118), so EasyList's `/adframe.` never
+    // matched `.../AdFrame.js`. State it explicitly in both directions rather
+    // than relying on the version-dependent default.
+    condition.isUrlFilterCaseSensitive = options.matchCase === true;
+
+    Object.assign(condition, typeFields);
+
+    if (initiatorDomains.length > 0) {
+      condition.initiatorDomains = [...initiatorDomains];
+    }
+    if (excludedInitiatorDomains.length > 0) {
+      condition.excludedInitiatorDomains = [...excludedInitiatorDomains];
+    }
+    if (requestDomains.length > 0) {
+      condition.requestDomains = [...requestDomains];
+    }
+    if (excludedRequestDomains.length > 0) {
+      condition.excludedRequestDomains = [...excludedRequestDomains];
+    }
+    if (options.requestMethods.length > 0) {
+      condition.requestMethods = [...options.requestMethods];
+    }
+    if (options.excludedRequestMethods.length > 0) {
+      condition.excludedRequestMethods = [...options.excludedRequestMethods];
+    }
+    if (options.responseHeaders.length > 0) {
+      condition.responseHeaders = options.responseHeaders;
+    }
+    if (options.thirdParty === true) {
+      condition.domainType = 'thirdParty';
+    } else if (options.thirdParty === false) {
+      condition.domainType = 'firstParty';
+    }
+    return condition;
+  };
 
   // uBO ordering: a plain exception beats a plain block, but an $important
   // block beats that exception — overriding exceptions is the whole point of
@@ -1624,18 +1844,93 @@ function networkFilterToDNR(parsed, conversionOptions = {}) {
   let rulePriority;
   if (exception) {
     rulePriority = options.important ? DNR_PRIORITY.IMPORTANT_ALLOW : DNR_PRIORITY.ALLOW;
-  } else if (options.redirect) {
-    rulePriority = options.important ? DNR_PRIORITY.IMPORTANT_REDIRECT : DNR_PRIORITY.REDIRECT;
+  } else if (options.redirect !== null) {
+    rulePriority = (options.important ? DNR_PRIORITY.IMPORTANT_REDIRECT : DNR_PRIORITY.REDIRECT)
+      + (redirectRank > 0 ? RANKED_REDIRECT_STEP : 0);
   } else {
     rulePriority = options.important ? DNR_PRIORITY.IMPORTANT_BLOCK : DNR_PRIORITY.BLOCK;
   }
 
-  return {
+  if (redirectResource) {
+    // `coverDocuments` does not apply: it exists so a security list's blocks
+    // stop a navigation, and a navigation is the one thing a redirect to a
+    // packaged file must never answer — the tab would land on a page of ours.
+    const variants = redirectVariants(redirectResource, resourceTypes, excludedResourceTypes);
+    if (variants.length === 0) {
+      reportDrop('redirect-navigation: the only request type named is the document, and a $redirect= rule never answers a navigation', pattern);
+      return null;
+    }
+    const rules = variants.map(({ typeFields, redirect }) => ({
+      id: nextId(false),
+      priority: rulePriority,
+      condition: conditionWith(typeFields),
+      action: { type: 'redirect', redirect },
+    }));
+
+    // Where a `@@…$redirect-rule` exception applies, a block at the SAME
+    // priority takes the request away from the redirect and leaves it
+    // blocked (scripts/redirect-exceptions.mjs).
+    const withheld = [];
+    for (const redirectException of conversionOptions.redirectExceptions ?? []) {
+      for (const rule of rules) {
+        const condition = cancellationCondition({
+          condition: rule.condition,
+          pattern,
+          resourceName: redirectResource.name,
+          important: options.important,
+        }, redirectException);
+        if (!condition) continue;
+        redirectException.matches += 1;
+        withheld.push({ id: nextId(false), priority: rule.priority, condition, action: { type: 'block' } });
+      }
+    }
+    return [...rules, ...withheld];
+  }
+
+  const typeFields = {};
+  if (allowsWholeFrame) {
+    typeFields.resourceTypes = ['main_frame', 'sub_frame'];
+  } else if (resourceTypes.length > 0) {
+    typeFields.resourceTypes = resourceTypes;
+  } else if (conversionOptions.coverDocuments && !exception) {
+    // A DNR condition with no resourceTypes matches every type EXCEPT
+    // main_frame. For a malicious-URL list that silently removes the one case
+    // that matters — the user navigating to the URL — so pin the full set.
+    // Only applies where the filter author named no type of their own.
+    typeFields.resourceTypes = [...SECURITY_LIST_RESOURCE_TYPES];
+  }
+  if (excludedResourceTypes.length > 0) {
+    typeFields.excludedResourceTypes = excludedResourceTypes;
+  }
+
+  // Build action
+  let action;
+  if (allowsWholeFrame) {
+    action = { type: 'allowAllRequests' };
+  } else if (exception) {
+    action = { type: 'allow' };
+  } else if (options.removeparam) {
+    action = {
+      type: 'redirect',
+      redirect: {
+        transform: {
+          queryTransform: {
+            removeParams: [options.removeparam],
+          },
+        },
+      },
+    };
+  } else {
+    // A plain block — and `$redirect=none`, which is one in the redirect band.
+    action = { type: 'block' };
+  }
+
+  return [{
     id: nextId(exception),
     priority: rulePriority,
-    condition,
+    condition: conditionWith(typeFields),
     action,
-  };
+  }];
 }
 
 // Common public TLDs — a ||TLD^ pattern matches EVERY domain with that TLD,
@@ -1704,24 +1999,6 @@ function convertPatternToUrlFilter(pattern) {
   }
 
   return pattern;
-}
-
-/** Get a blank redirect URL for a given resource type */
-function getBlankRedirectUrl(resourceType) {
-  const blanks = {
-    image: 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7',
-    script: 'data:application/javascript,',
-    stylesheet: 'data:text/css,',
-    xmlhttprequest: 'data:text/plain,',
-    media: 'data:video/mp4,',
-    font: 'data:application/x-font-ttf,',
-    sub_frame: 'about:blank',
-    main_frame: 'about:blank',
-    ping: 'data:text/plain,',
-    websocket: 'data:text/plain,',
-    other: 'data:text/plain,',
-  };
-  return blanks[resourceType] || 'data:text/plain,';
 }
 
 // ---------------------------------------------------------------------------
@@ -1814,6 +2091,11 @@ function parseFilterList(text) {
   const genericCosmeticExceptionDomains = [];
   const scriptletRules = [];
   const scriptletExceptions = [];
+  // `@@…$redirect-rule` lines, with their text: they act on other filters'
+  // redirects — usually another list's — so the build resolves them once
+  // every list is parsed (`resolveRedirectExceptions`). Until then they are
+  // neither rules nor skips.
+  const redirectExceptions = [];
   const skippedRecords = []; // [{ reason, line }]
 
   for (const line of text.split('\n')) {
@@ -1827,6 +2109,8 @@ function parseFilterList(text) {
 
     if (parsed.type === 'network') {
       networkRules.push(parsed);
+    } else if (parsed.type === 'redirect-exception') {
+      redirectExceptions.push({ parsed, line: line.trim() });
     } else if (parsed.type === 'cosmetic-scope-exception') {
       if (parsed.scopes.includes('generichide') || parsed.scopes.includes('elemhide')) {
         genericCosmeticExceptionDomains.push(...parsed.domains);
@@ -1865,8 +2149,51 @@ function parseFilterList(text) {
     genericCosmeticExceptionDomains: dedupeDomains(genericCosmeticExceptionDomains),
     scriptletRules,
     scriptletExceptions,
+    redirectExceptions,
     skippedRecords,
   };
+}
+
+/**
+ * Sort a corpus's `@@…$redirect-rule` lines into the ones the compiler can
+ * apply and the ones it cannot, which go to their list's skip log now.
+ *
+ * @param {Array<{ skippedRecords: object[], redirectExceptions: object[] }>} parsedLists
+ * @returns {Array<object>} prepared exceptions for `conversionOptions.redirectExceptions`,
+ *   each carrying `source` (`{ skippedRecords, line }`) so that one which ends
+ *   up matching no redirect can be reported too (`reportUnmatchedRedirectExceptions`).
+ */
+function resolveRedirectExceptions(parsedLists) {
+  const usable = [];
+  for (const parsed of parsedLists) {
+    for (const { parsed: exception, line } of parsed.redirectExceptions ?? []) {
+      const prepared = prepareRedirectException(exception);
+      if (prepared.unusable) {
+        parsed.skippedRecords.push({ reason: prepared.unusable, line });
+        continue;
+      }
+      usable.push({ ...prepared, source: { skippedRecords: parsed.skippedRecords, line } });
+    }
+  }
+  return usable;
+}
+
+/**
+ * After every list is compiled: an exception that withheld nothing was
+ * written against a redirect this build does not ship. Say so in its own
+ * list's skip log rather than letting the line vanish.
+ */
+function reportUnmatchedRedirectExceptions(redirectExceptions) {
+  let unmatched = 0;
+  for (const exception of redirectExceptions) {
+    if (exception.matches > 0) continue;
+    unmatched += 1;
+    exception.source.skippedRecords.push({
+      reason: 'redirect-exception-unmatched: no redirect this build emits overlaps it, so there is nothing to withhold',
+      line: exception.source.line,
+    });
+  }
+  return unmatched;
 }
 
 /** Action types that carve an exception out of some other rule. */
@@ -1910,37 +2237,36 @@ function buildDNRRules(networkRules, conversionOptions = {}) {
 
   try {
     for (const parsed of networkRules) {
-      const rule = networkFilterToDNR(parsed, conversionOptions);
-      if (!rule) continue;
+      for (const rule of networkFilterToDNRRules(parsed, conversionOptions)) {
+        // The key must include priority and the FULL action payload. Keying on
+        // action.type alone collapsed `$removeparam=utm_source` with
+        // `$removeparam=utm_medium` (both `redirect`), so only the first
+        // parameter was ever stripped; omitting priority collapsed `||y.com^`
+        // with `||y.com^$important`, silently discarding the important flag.
+        const key = JSON.stringify({
+          uf: rule.condition.urlFilter || rule.condition.regexFilter,
+          rt: rule.condition.resourceTypes,
+          et: rule.condition.excludedResourceTypes,
+          id: rule.condition.initiatorDomains,
+          eid: rule.condition.excludedInitiatorDomains,
+          rd: rule.condition.requestDomains,
+          xrd: rule.condition.excludedRequestDomains,
+          rm: rule.condition.requestMethods,
+          xrm: rule.condition.excludedRequestMethods,
+          rh: rule.condition.responseHeaders,
+          dt: rule.condition.domainType,
+          cs: rule.condition.isUrlFilterCaseSensitive,
+          p: rule.priority,
+          a: rule.action,
+        });
+        if (seen.has(key)) {
+          droppedRecords.push({ reason: 'dedup: duplicate of another DNR rule (same condition+priority+action)', pattern: parsed.pattern });
+          continue;
+        }
+        seen.add(key);
 
-      // The key must include priority and the FULL action payload. Keying on
-      // action.type alone collapsed `$removeparam=utm_source` with
-      // `$removeparam=utm_medium` (both `redirect`), so only the first
-      // parameter was ever stripped; omitting priority collapsed `||y.com^`
-      // with `||y.com^$important`, silently discarding the important flag.
-      const key = JSON.stringify({
-        uf: rule.condition.urlFilter || rule.condition.regexFilter,
-        rt: rule.condition.resourceTypes,
-        et: rule.condition.excludedResourceTypes,
-        id: rule.condition.initiatorDomains,
-        eid: rule.condition.excludedInitiatorDomains,
-        rd: rule.condition.requestDomains,
-        xrd: rule.condition.excludedRequestDomains,
-        rm: rule.condition.requestMethods,
-        xrm: rule.condition.excludedRequestMethods,
-        rh: rule.condition.responseHeaders,
-        dt: rule.condition.domainType,
-        cs: rule.condition.isUrlFilterCaseSensitive,
-        p: rule.priority,
-        a: rule.action,
-      });
-      if (seen.has(key)) {
-        droppedRecords.push({ reason: 'dedup: duplicate of another DNR rule (same condition+priority+action)', pattern: parsed.pattern });
-        continue;
+        dnrRules.push(rule);
       }
-      seen.add(key);
-
-      dnrRules.push(rule);
     }
   } finally {
     _currentDropSink = prevSink;
@@ -2963,6 +3289,15 @@ async function buildFromVendoredLists(stagingDir) {
   }
   log(`\n🚫 ${corpusBadfilterKeys.size} distinct $badfilter directives collected corpus-wide\n`);
 
+  // `@@…$redirect-rule` works the same way: unbreak.txt writes its exceptions
+  // against redirects that other lists define.
+  const redirectExceptions = resolveRedirectExceptions(loadedLists.map(({ parsed }) => parsed));
+  log(`↩️  ${redirectExceptions.length} redirect exceptions collected corpus-wide\n`);
+
+  // Skip logs are written once every list is compiled: whether a redirect
+  // exception matched anything is only known then.
+  const skipLogs = [];
+
   // -------------------------------------------------------------------------
   // Phase 2 — suppress corpus-wide, then compile each list.
   // -------------------------------------------------------------------------
@@ -3017,6 +3352,7 @@ async function buildFromVendoredLists(stagingDir) {
 
       const { dnrRules, droppedRecords } = buildDNRRules(networkRules, {
         coverDocuments: SECURITY_LIST_IDS.has(list.id),
+        redirectExceptions,
       });
 
       // A security list that cannot block a navigation is not doing its job.
@@ -3044,12 +3380,13 @@ async function buildFromVendoredLists(stagingDir) {
         console.warn(`   ⚠️  ${list.id}: ${capacityOverflow} rules exceed shard capacity and will be dropped`);
       }
 
-      writeSkipLog(list.id, {
+      skipLogs.push({
+        listId: list.id,
         parseSkips: parsed.skippedRecords,
         dnrDrops: droppedRecords,
-        truncatedCount: truncatedCount + capacityOverflow,
-      }, stagingDir);
-      printSkipSummary(list.id, parsed.skippedRecords, droppedRecords, truncatedCount);
+        truncatedCount,
+        capacityOverflow,
+      });
 
       for (let i = 0; i < config.parts; i++) {
         const chunk = shardable.slice(i * MAX_PER_FILE, (i + 1) * MAX_PER_FILE);
@@ -3084,6 +3421,17 @@ async function buildFromVendoredLists(stagingDir) {
     throw new Error(`Failed to compile filter lists: ${failures.join(', ')}`);
   }
 
+  const unmatchedExceptions = reportUnmatchedRedirectExceptions(redirectExceptions);
+  log(`↩️  redirect exceptions: ${redirectExceptions.length - unmatchedExceptions} applied, ${unmatchedExceptions} matched no shipped redirect\n`);
+  for (const { listId, parseSkips, dnrDrops, truncatedCount, capacityOverflow } of skipLogs) {
+    writeSkipLog(listId, {
+      parseSkips,
+      dnrDrops,
+      truncatedCount: truncatedCount + capacityOverflow,
+    }, stagingDir);
+    printSkipSummary(listId, parseSkips, dnrDrops, truncatedCount);
+  }
+
   // Deduplicate generic selectors
   allCosmeticRules.generic = [...new Set(allCosmeticRules.generic)];
   // Deduplicate domain-specific
@@ -3115,6 +3463,12 @@ export {
   estimateRegexNfaCost,
   MAX_REGEX_NFA_COST,
   networkFilterToDNR,
+  networkFilterToDNRRules,
+  prepareRedirectException,
+  resolveRedirectExceptions,
+  reportUnmatchedRedirectExceptions,
+  MAX_INLINE_REDIRECT_BYTES,
+  RANKED_REDIRECT_STEP,
   buildSourceBundleFallback,
   orderRulesForSharding,
   parseFilterList,

@@ -155,6 +155,51 @@ for (const entry of resources) {
   });
 }
 
+test('every redirect in a compiled ruleset points at a file a page is allowed to load', { skip }, () => {
+  // `redirect.extensionPath` to a file that is missing, or present but not
+  // web-accessible, fails at request time: the page sees a network error
+  // where the filter asked for a stand-in. Nothing reports it.
+  const exposed = new Set((manifest.web_accessible_resources ?? [])
+    .flatMap((entry) => entry.resources ?? [])
+    .map((resource) => `/${resource.replace(/^\/+/, '')}`));
+  const used = new Set();
+  let redirects = 0;
+
+  for (const entry of resources) {
+    for (const rule of loadRules(entry)) {
+      if (rule.action?.type !== 'redirect') continue;
+      const where = `${entry.id} rule #${rule.id}`;
+      const redirect = rule.action.redirect ?? {};
+      if (redirect.transform) continue; // $removeparam
+      redirects++;
+      const types = rule.condition.resourceTypes;
+      const excluded = rule.condition.excludedResourceTypes ?? [];
+      assert.ok(!(types ?? []).includes('main_frame'), `${where}: a navigation must never be sent to a stand-in`);
+      if (!types) assert.ok(excluded.includes('main_frame'), `${where}: no type list, so main_frame must be excluded by name`);
+
+      if (redirect.extensionPath !== undefined) {
+        assert.match(redirect.extensionPath, /^\/web_accessible_resources\/[\w.-]+$/, where);
+        assert.ok(fs.existsSync(path.join(ROOT, redirect.extensionPath)), `${where}: ${redirect.extensionPath} is not in the package`);
+        assert.ok(exposed.has(redirect.extensionPath), `${where}: ${redirect.extensionPath} is not web-accessible in manifest.json`);
+        // XMLHttpRequest.responseURL would show the extension URL to the page.
+        assert.ok(!(types ?? []).includes('xmlhttprequest'), `${where}: an XHR must be answered inline`);
+        if (!types) assert.ok(excluded.includes('xmlhttprequest'), `${where}: an XHR must be answered inline`);
+        used.add(redirect.extensionPath);
+      } else {
+        assert.match(redirect.url ?? '', /^data:[a-z]+\/[a-z0-9.+-]+(;base64)?,/, `${where}: an inline redirect is a data: URL`);
+        assert.deepEqual(types, ['xmlhttprequest'], `${where}: only an XHR is answered inline`);
+      }
+    }
+  }
+
+  if (isSampleBuild()) return; // the sample rulesets carry no redirects
+  assert.ok(redirects > 500, `redirect rules in the build: ${redirects}`);
+  // Both directions. A file the rulesets point at must be exposed (above); a
+  // file nothing points at must not be — it would answer a probe for no gain.
+  assert.deepEqual([...exposed].filter((p) => !used.has(p)).sort(), [],
+    'manifest.json exposes a redirect resource that no compiled rule uses — remove it from web_accessible_resources');
+});
+
 test('malware.json blocks navigations (has a main_frame block)', { skip }, () => {
   // A security list that cannot block a navigation is not doing its job —
   // the malware ruleset once shipped 5,888 rules that only matched

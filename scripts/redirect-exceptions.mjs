@@ -1,0 +1,268 @@
+/**
+ * redirect-exceptions.mjs — "do not answer this one with a stand-in".
+ *
+ * uBO reads `@@||host/path$script,redirect-rule,domain=site` as: on `site`,
+ * a request to that URL which is blocked stays blocked — the stand-in a
+ * `$redirect=` filter would have served is withheld. The lists write these
+ * for the sites a stand-in breaks.
+ *
+ * DNR has no such action, but it has an ordering: at EQUAL priority a block
+ * beats a redirect. So for a redirect rule R and an exception E, a block rule
+ * whose condition is the overlap of the two, at R's own priority, takes the
+ * request away from R and leaves it blocked — which is what uBO does with it.
+ * Because the block's condition is never wider than R's, it cannot block
+ * anything R would not have redirected, and it loses to every allow R loses
+ * to.
+ *
+ * The overlap is worked out syntactically, at build time, from the two
+ * filters' texts. That is an approximation and it is deliberately one-sided:
+ * where the two cannot be shown to overlap, nothing is emitted and the
+ * redirect stands (the exception is reported as unmatched in the skip log).
+ *
+ * Pure functions over plain data; no imports. `scripts/build-rules.mjs`
+ * prepares the exceptions (`prepareRedirectException`) and calls
+ * `cancellationCondition` for each redirect rule it emits.
+ */
+
+// What ABP's `^` separator stands for: anything but a letter, a digit, or
+// one of `_ - . %` — or the end of the URL.
+const SEPARATOR = '(?:[^\\w\\-.%]|$)';
+
+const escapeRegex = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/** Is this pattern text a `/regex/` literal? Those are compared by text only. */
+const isRegexPattern = (pattern) => pattern.length > 1 && pattern.startsWith('/') && pattern.endsWith('/');
+
+/** `*`, or nothing at all: the pattern that matches every URL. */
+export const isMatchAllPattern = (pattern) => pattern === '' || pattern === '*';
+
+/**
+ * An ABP network pattern as a RegExp over a lower-cased URL, or null for a
+ * `/regex/` literal. A trailing `^` or `*` is dropped first: for the question
+ * asked here ("does A match what B matches") `…/gpt.js^` and `…/gpt.js` are
+ * the same filter.
+ */
+const regExpCache = new Map();
+function patternToRegExp(pattern) {
+  if (!regExpCache.has(pattern)) regExpCache.set(pattern, compilePattern(pattern));
+  return regExpCache.get(pattern);
+}
+
+function compilePattern(pattern) {
+  if (isRegexPattern(pattern)) return null;
+  let body = pattern.toLowerCase().replace(/[\^*]+$/, '');
+  let prefix = '';
+  let suffix = '';
+  if (body.startsWith('||')) {
+    prefix = '^[a-z][a-z0-9+.-]*://(?:[^/?#]*\\.)?';
+    body = body.slice(2);
+  } else if (body.startsWith('|')) {
+    prefix = '^';
+    body = body.slice(1);
+  }
+  if (body.endsWith('|')) {
+    suffix = '$';
+    body = body.slice(0, -1);
+  }
+  const source = body.split('').map((ch) => {
+    if (ch === '*') return '.*';
+    if (ch === '^') return SEPARATOR;
+    return escapeRegex(ch);
+  }).join('');
+  return new RegExp(prefix + source + suffix);
+}
+
+/**
+ * URLs that pattern `b` certainly matches — the shortest one, and for a
+ * pattern with wildcards two variants that differ in what the wildcard
+ * stood for. Null when no sample can be built (a `/regex/` literal).
+ */
+const sampleCache = new Map();
+function sampleUrls(pattern) {
+  if (!sampleCache.has(pattern)) sampleCache.set(pattern, buildSampleUrls(pattern));
+  return sampleCache.get(pattern);
+}
+
+function buildSampleUrls(pattern) {
+  if (isRegexPattern(pattern) || isMatchAllPattern(pattern)) return null;
+  const fill = (wildcard) => {
+    let body = pattern.toLowerCase().replace(/\|$/, '');
+    let url;
+    if (body.startsWith('||')) {
+      url = `https://${body.slice(2)}`;
+    } else if (body.startsWith('|')) {
+      url = body.slice(1);
+    } else {
+      // A plain substring can sit anywhere, on any host.
+      body = body.startsWith('/') ? body : `/${body}`;
+      url = `https://unrelated.invalid${body}`;
+    }
+    return url.replaceAll('*', wildcard).replaceAll('^', '/');
+  };
+  return pattern.includes('*') ? [fill('aa'), fill('zz9')] : [fill('')];
+}
+
+/**
+ * Does pattern `a` match every URL pattern `b` matches?
+ *
+ * Answered from the texts alone, and "no" whenever it cannot be shown:
+ *  - `a` matches everything;
+ *  - the two are the same text (trailing `^`/`*` aside);
+ *  - `a`, as a regular expression, matches the URLs `b` is built around.
+ */
+export function patternCovers(a, b) {
+  if (isMatchAllPattern(a)) return true;
+  if (isMatchAllPattern(b)) return false;
+  const trim = (p) => p.toLowerCase().replace(/[\^*]+$/, '');
+  if (trim(a) === trim(b)) return true;
+  const re = patternToRegExp(a);
+  const samples = sampleUrls(b);
+  if (!re || !samples) return false;
+  return samples.every((url) => re.test(url));
+}
+
+/** Is `host` the domain `domain` or one of its subdomains? */
+const hostWithin = (host, domain) => host === domain || host.endsWith(`.${domain}`);
+
+/**
+ * The hosts both lists agree on, where either list may name a parent of an
+ * entry in the other. `null` means "no constraint" on that side.
+ */
+function intersectDomains(ruleDomains, exceptionDomains) {
+  if (!ruleDomains) return exceptionDomains;
+  if (!exceptionDomains) return ruleDomains;
+  const out = [];
+  for (const domain of exceptionDomains) {
+    if (ruleDomains.some((r) => hostWithin(domain, r)) && !out.includes(domain)) out.push(domain);
+  }
+  for (const domain of ruleDomains) {
+    if (exceptionDomains.some((e) => hostWithin(domain, e)) && !out.includes(domain)) out.push(domain);
+  }
+  return out;
+}
+
+/**
+ * Which of the two URL patterns is the overlap of a redirect's filter and an
+ * exception: `'rule'` when the exception is at least as wide (the rule's own
+ * filter stands), `'exception'` when the exception is the narrower one and
+ * can be written as a `urlFilter`, null when neither covers the other.
+ * Remembered per pair of patterns — lists repeat both.
+ */
+const overlapCache = new Map();
+function urlOverlap(rulePattern, exception) {
+  const key = `${rulePattern}\n${exception.pattern}\n${exception.urlFilter ? 1 : 0}`;
+  let overlap = overlapCache.get(key);
+  if (overlap === undefined) {
+    if (patternCovers(exception.pattern, rulePattern)) overlap = 'rule';
+    else if (exception.urlFilter && patternCovers(rulePattern, exception.pattern)) overlap = 'exception';
+    else overlap = null;
+    overlapCache.set(key, overlap);
+  }
+  return overlap;
+}
+
+const nonEmpty = (list) => (Array.isArray(list) && list.length > 0 ? list : null);
+const union = (a = [], b = []) => [...new Set([...a, ...b])];
+
+/**
+ * The condition of the block rule that withholds redirect rule `rule` where
+ * exception `exception` applies, or null when the two do not overlap (or the
+ * overlap cannot be written as one DNR condition).
+ *
+ * @param {object} rule       `{ condition, pattern, resourceName, important }`
+ *   — the DNR condition just emitted for a redirect, the filter's own ABP
+ *   pattern, and the canonical name of the resource it serves.
+ * @param {object} exception  as returned by `prepareRedirectException`:
+ *   `{ pattern, urlFilter, resourceName, types, excludedTypes, thirdParty,
+ *      initiatorDomains, excludedInitiatorDomains, requestDomains,
+ *      excludedRequestDomains, requestMethods, excludedRequestMethods }`,
+ *   lists null when the exception does not constrain that side.
+ */
+export function cancellationCondition(rule, exception) {
+  // An $important redirect is not undone by an ordinary exception.
+  if (rule.important) return null;
+  // `redirect-rule=<name>` excepts that resource only; a bare `redirect-rule`
+  // excepts them all.
+  if (exception.resourceName !== null && exception.resourceName !== rule.resourceName) return null;
+
+  // --- URL ----------------------------------------------------------------
+  // Decided before anything is copied: nearly every pair of filters is about
+  // different URLs, and this runs for each redirect against each exception.
+  const overlap = urlOverlap(rule.pattern, exception);
+  if (overlap === null) return null;
+  const condition = structuredClone(rule.condition);
+  if (overlap === 'exception') {
+    delete condition.regexFilter;
+    condition.urlFilter = exception.urlFilter;
+  }
+
+  // --- request types ------------------------------------------------------
+  if (exception.types) {
+    const wanted = exception.types;
+    let types;
+    if (condition.resourceTypes) {
+      types = condition.resourceTypes.filter((t) => wanted.includes(t));
+    } else {
+      const excluded = condition.excludedResourceTypes ?? [];
+      types = wanted.filter((t) => t !== 'main_frame' && !excluded.includes(t));
+    }
+    if (types.length === 0) return null;
+    condition.resourceTypes = types;
+    delete condition.excludedResourceTypes;
+  } else if (exception.excludedTypes) {
+    if (condition.resourceTypes) {
+      const types = condition.resourceTypes.filter((t) => !exception.excludedTypes.includes(t));
+      if (types.length === 0) return null;
+      condition.resourceTypes = types;
+    } else {
+      condition.excludedResourceTypes = union(condition.excludedResourceTypes, exception.excludedTypes);
+    }
+  }
+
+  // --- first/third party ----------------------------------------------------
+  if (exception.thirdParty !== null) {
+    const wanted = exception.thirdParty ? 'thirdParty' : 'firstParty';
+    if (condition.domainType && condition.domainType !== wanted) return null;
+    condition.domainType = wanted;
+  }
+
+  // --- where the request comes from, and where it goes ------------------------
+  for (const [field, excludedField] of [
+    ['initiatorDomains', 'excludedInitiatorDomains'],
+    ['requestDomains', 'excludedRequestDomains'],
+  ]) {
+    const excluded = union(condition[excludedField], exception[excludedField] ?? []);
+    let domains = intersectDomains(nonEmpty(condition[field]), exception[field]);
+    if (domains) {
+      // An entry both named and excluded is excluded; do not ship it.
+      domains = domains.filter((d) => !excluded.some((x) => hostWithin(d, x)));
+      if (domains.length === 0) return null;
+      condition[field] = domains;
+    }
+    if (excluded.length > 0) condition[excludedField] = excluded;
+  }
+
+  // --- methods ----------------------------------------------------------------
+  if (exception.requestMethods) {
+    const methods = condition.requestMethods
+      ? condition.requestMethods.filter((m) => exception.requestMethods.includes(m))
+      : exception.requestMethods;
+    if (methods.length === 0) return null;
+    condition.requestMethods = [...methods];
+    if (condition.excludedRequestMethods) {
+      condition.requestMethods = condition.requestMethods.filter((m) => !condition.excludedRequestMethods.includes(m));
+      if (condition.requestMethods.length === 0) return null;
+      delete condition.excludedRequestMethods;
+    }
+  }
+  if (exception.excludedRequestMethods) {
+    if (condition.requestMethods) {
+      condition.requestMethods = condition.requestMethods.filter((m) => !exception.excludedRequestMethods.includes(m));
+      if (condition.requestMethods.length === 0) return null;
+    } else {
+      condition.excludedRequestMethods = union(condition.excludedRequestMethods, exception.excludedRequestMethods);
+    }
+  }
+
+  return condition;
+}

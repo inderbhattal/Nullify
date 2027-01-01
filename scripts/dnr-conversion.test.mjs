@@ -1,16 +1,26 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
 import {
   parseLine,
   networkFilterToDNR,
+  networkFilterToDNRRules,
   parseFilterList,
   applyBadfilterSuppression,
   buildDNRRules,
   splitPatternAndOptions,
   estimateRegexNfaCost,
   MAX_REGEX_NFA_COST,
+  MAX_INLINE_REDIRECT_BYTES,
+  RANKED_REDIRECT_STEP,
+  DNR_PRIORITY,
 } from './build-rules.mjs';
+
+const RESOURCE_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../web_accessible_resources');
 
 /**
  * Golden-file suite for ABP filter line -> DNR rule conversion.
@@ -978,6 +988,306 @@ test('$redirect= outranks a co-matching plain block but not an allow', () => {
   // working placeholder.
   assert.ok(redirect.priority > plainBlock.priority, 'redirect must beat a plain block');
   assert.ok(allow.priority > redirect.priority, 'an exception must still beat the redirect');
+});
+
+// ---------------------------------------------------------------------------
+// $redirect= serves a real resource
+// ---------------------------------------------------------------------------
+//
+// Every `$redirect=` used to compile to an empty `data:` body chosen by request
+// type, whatever resource the filter named: `redirect=google-ima.js` served an
+// empty script, `redirect=noopmp4-1s` a zero-byte "video". A page that calls
+// the API it expected, or plays the clip, finds out at once.
+
+/** Every DNR rule one filter line compiles to, ids stripped. */
+function convertAll(line) {
+  const parsed = parseLine(line);
+  assert.equal(parsed?.type, 'network', `${line} must parse as a network filter`);
+  return networkFilterToDNRRules(parsed).map(({ id, ...rest }) => {
+    assert.ok(Number.isInteger(id) && id > 0, `${line}: rule id must be a positive integer`);
+    return rest;
+  });
+}
+const toFile = (file) => ({ type: 'redirect', redirect: { extensionPath: `/web_accessible_resources/${file}` } });
+const inlineOf = (file, mime) => {
+  const bytes = fs.readFileSync(path.join(RESOURCE_DIR, file));
+  return `data:${mime}${bytes.length === 0 ? ',' : `;base64,${bytes.toString('base64')}`}`;
+};
+
+test('$redirect= points at the file the filter names, by name or by alias', () => {
+  assert.deepEqual(convertAll('||ads.example.com^$script,redirect=noopjs'), [{
+    priority: DNR_PRIORITY.REDIRECT,
+    condition: { urlFilter: '||ads.example.com^', isUrlFilterCaseSensitive: false, resourceTypes: ['script'] },
+    action: toFile('noop.js'),
+  }]);
+  for (const [line, file] of [
+    ['||ads.example.com^$script,redirect=noop.js', 'noop.js'],
+    ['||imasdk.googleapis.com/js/sdkloader/ima3.js$script,redirect=google-ima.js', 'google-ima.js'],
+    ['||imasdk.googleapis.com/js/sdkloader/ima3.js$script,redirect=google-ima3', 'google-ima.js'],
+    ['||pagead2.googlesyndication.com/pagead/js/adsbygoogle.js$script,redirect=googlesyndication_adsbygoogle.js', 'googlesyndication_adsbygoogle.js'],
+    ['||googletagmanager.com/gtm.js$script,redirect=googletagmanager_gtm.js', 'google-analytics_analytics.js'],
+    ['||example.com/fab.js$script,redirect=fuckadblock.js-3.2.0', 'nofab.js'],
+    ['||ads.example.com^$image,redirect=1x1.gif', '1x1.gif'],
+    ['||ads.example.com^$image,redirect=32x32.png', '32x32.png'],
+    ['||ads.example.com^$media,redirect=noopmp4-1s', 'noop-1s.mp4'],
+    ['||ads.example.com^$media,redirect=noopmp3-0.1s', 'noop-0.1s.mp3'],
+    ['||ads.example.com^$frame,redirect=noopframe', 'noop.html'],
+    ['||ads.example.com^$css,redirect=noop.css', 'noop.css'],
+  ]) {
+    const rules = convertAll(line);
+    assert.equal(rules.length, 1, line);
+    assert.deepEqual(rules[0].action, toFile(file), line);
+    assert.ok(fs.existsSync(path.join(RESOURCE_DIR, file)), `${file} must exist`);
+  }
+  // The single-rule entry point returns the same first rule.
+  assert.deepEqual(
+    convert('||ads.example.com^$script,redirect=noopjs').action,
+    toFile('noop.js'),
+  );
+});
+
+test('the filter\'s own request types are kept as written — a script stand-in may answer an image', () => {
+  // uBO serves whatever the author asked for; `$xhr,redirect=noopjs` is how a
+  // list answers a fetch() of an ad script.
+  const [rule] = convertAll('||ads.example.com^$image,redirect=nooptext');
+  assert.deepEqual(rule.condition.resourceTypes, ['image']);
+  assert.deepEqual(rule.action, toFile('noop.txt'));
+  const [object] = convertAll('||ads.example.com^$object,redirect=noopjs');
+  assert.deepEqual(object.condition.resourceTypes, ['object']);
+});
+
+test('an XHR is answered inline, never from an extension URL', () => {
+  // `XMLHttpRequest.responseURL` and `Response.url` show where a redirect
+  // ended. An extension path there reads `chrome-extension://…`; uBO makes
+  // the same exception for the same reason.
+  const text = convertAll('||ads.example.com/track$xhr,redirect=nooptext');
+  assert.equal(text.length, 1);
+  assert.deepEqual(text[0].condition.resourceTypes, ['xmlhttprequest']);
+  assert.deepEqual(text[0].action, { type: 'redirect', redirect: { url: 'data:text/plain;base64,Cg==' } });
+  assert.equal(text[0].action.redirect.url, inlineOf('noop.txt', 'text/plain'), 'the body is the file\'s');
+
+  for (const [token, file, mime] of [
+    ['noopvast-3.0', 'noop-vast3.xml', 'text/xml'],
+    ['noopvmap-1.0', 'noop-vmap1.xml', 'text/xml'],
+    ['noopjson', 'noop.json', 'application/json'],
+    ['noopjs', 'noop.js', 'text/javascript'],
+    ['1x1.gif', '1x1.gif', 'image/gif'],
+  ]) {
+    const [rule] = convertAll(`||ads.example.com^$xhr,redirect=${token}`);
+    assert.equal(rule.action.redirect.url, inlineOf(file, mime), token);
+    assert.equal(rule.action.redirect.extensionPath, undefined, token);
+  }
+});
+
+test('a filter naming XHR among other types splits: the file for the rest, the inline body for XHR', () => {
+  const rules = convertAll('||pagead2.googlesyndication.com/pagead/js/adsbygoogle.js$script,xhr,redirect=googlesyndication_adsbygoogle.js');
+  assert.equal(rules.length, 2);
+  assert.deepEqual(rules[0].condition.resourceTypes, ['script']);
+  assert.deepEqual(rules[0].action, toFile('googlesyndication_adsbygoogle.js'));
+  assert.deepEqual(rules[1].condition.resourceTypes, ['xmlhttprequest']);
+  assert.equal(rules[1].action.redirect.url, inlineOf('googlesyndication_adsbygoogle.js', 'text/javascript'));
+  assert.equal(rules[0].condition.urlFilter, rules[1].condition.urlFilter);
+  assert.equal(rules[0].priority, rules[1].priority);
+});
+
+test('a large stand-in is not inlined: an XHR for it gets an empty body of the same type', () => {
+  const ima = fs.statSync(path.join(RESOURCE_DIR, 'google-ima.js')).size;
+  assert.ok(ima > MAX_INLINE_REDIRECT_BYTES, 'the IMA stand-in is the large one');
+  const [rule] = convertAll('||imasdk.googleapis.com/js/sdkloader/ima3.js$xhr,redirect=google-ima.js');
+  assert.equal(rule.action.redirect.url, 'data:text/javascript,');
+  // Everything else the lists name fits.
+  for (const file of fs.readdirSync(RESOURCE_DIR)) {
+    if (file === 'google-ima.js' || file === 'README.md') continue;
+    assert.ok(fs.statSync(path.join(RESOURCE_DIR, file)).size <= MAX_INLINE_REDIRECT_BYTES, `${file} would not be inlined`);
+  }
+});
+
+test('a typeless $redirect= answers every request type except the navigation', () => {
+  // As uBO does. A DNR condition that lists exclusions no longer leaves
+  // main_frame out by default, so it has to be named.
+  const rules = convertAll('||ads.example.com^$redirect=noopjs,domain=site.example');
+  assert.equal(rules.length, 2);
+  assert.deepEqual(rules[0], {
+    priority: DNR_PRIORITY.REDIRECT,
+    condition: {
+      urlFilter: '||ads.example.com^',
+      isUrlFilterCaseSensitive: false,
+      excludedResourceTypes: ['main_frame', 'xmlhttprequest'],
+      initiatorDomains: ['site.example'],
+    },
+    action: toFile('noop.js'),
+  });
+  assert.deepEqual(rules[1].condition.resourceTypes, ['xmlhttprequest']);
+  assert.deepEqual(rules[1].condition.initiatorDomains, ['site.example']);
+  assert.equal(rules[1].action.redirect.url, inlineOf('noop.js', 'text/javascript'));
+
+  // The filter's own exclusions are kept alongside.
+  const negated = convertAll('||ads.example.com^$~image,~xhr,redirect=noopjs');
+  assert.equal(negated.length, 1, 'XHR was excluded by the filter, so no inline twin');
+  assert.deepEqual(negated[0].condition.excludedResourceTypes, ['image', 'xmlhttprequest', 'main_frame']);
+});
+
+test('a $redirect= rule never answers a navigation', () => {
+  // An extension path as the target of a main_frame redirect would navigate
+  // the tab to a page of ours.
+  for (const line of [
+    '||ads.example.com^$doc,redirect=noop.html',
+    '||ads.example.com^$document,redirect=noopjs',
+    '||ads.example.com^$popup,redirect=noop.html',
+  ]) {
+    const { droppedRecords, dnrRules } = buildDNRRules([parseLine(line)]);
+    assert.deepEqual(dnrRules, [], line);
+    assert.match(droppedRecords[0].reason, /^redirect-navigation:/, line);
+  }
+  // Named together with other types, the navigation is simply left out.
+  const mixed = convertAll('||ads.example.com^$doc,frame,redirect=noop.html');
+  assert.deepEqual(mixed.map((r) => r.condition.resourceTypes), [['sub_frame']]);
+  const all = convertAll('||ads.example.com^$all,redirect=noop.txt');
+  for (const rule of all) {
+    assert.ok(!(rule.condition.resourceTypes ?? []).includes('main_frame'), '$all minus the document');
+  }
+  assert.deepEqual(all.map((r) => r.condition.resourceTypes.length).sort(), [1, 10]);
+});
+
+test('`empty` is an empty body of the type that was asked for', () => {
+  const xhr = convertAll('*$xhr,domain=site.example,redirect=empty,to=ads.example.net');
+  assert.equal(xhr.length, 1);
+  assert.equal(xhr[0].action.redirect.url, 'data:text/plain,');
+
+  const typeless = convertAll('||ads.example.com^$redirect=empty,domain=site.example');
+  const byTarget = Object.fromEntries(typeless.map((r) => [
+    r.action.redirect.extensionPath ?? r.action.redirect.url,
+    r.condition.resourceTypes ?? `not:${r.condition.excludedResourceTypes.join(',')}`,
+  ]));
+  assert.deepEqual(byTarget, {
+    '/web_accessible_resources/empty': 'not:main_frame,xmlhttprequest,script,stylesheet,sub_frame',
+    'data:text/plain,': ['xmlhttprequest'],
+    '/web_accessible_resources/noop.js': ['script'],
+    '/web_accessible_resources/noop.css': ['stylesheet'],
+    '/web_accessible_resources/noop.html': ['sub_frame'],
+  });
+  assert.equal(typeless[0].action.redirect.extensionPath, '/web_accessible_resources/empty', 'the general rule comes first');
+
+  const script = convertAll('||ads.example.com^$script,image,redirect=empty');
+  assert.deepEqual(script.map((r) => [r.condition.resourceTypes, r.action.redirect.extensionPath]), [
+    [['script'], '/web_accessible_resources/noop.js'],
+    [['image'], '/web_accessible_resources/empty'],
+  ]);
+});
+
+test('`none` blocks with no stand-in, at the priority where it outranks one', () => {
+  // uBO: `redirect=none` is a block whose "redirect" is nothing, and it wins
+  // over ordinary redirects. At equal priority DNR prefers block to redirect.
+  assert.deepEqual(convertAll('||adsco.re^$script,redirect=none,domain=poophq.com|veev.to'), [{
+    priority: DNR_PRIORITY.REDIRECT,
+    condition: {
+      urlFilter: '||adsco.re^',
+      isUrlFilterCaseSensitive: false,
+      resourceTypes: ['script'],
+      initiatorDomains: ['poophq.com', 'veev.to'],
+    },
+    action: { type: 'block' },
+  }]);
+  const redirect = convert('||adsco.re^$script,redirect=noopjs');
+  const none = convert('||adsco.re^$script,redirect=none');
+  assert.equal(none.priority, redirect.priority);
+  assert.equal(convert('||adsco.re^$script,important,redirect=none').priority, DNR_PRIORITY.IMPORTANT_REDIRECT);
+});
+
+test('an unknown resource name drops the rule, under a reason of its own', () => {
+  const { dnrRules, droppedRecords } = buildDNRRules([
+    parseLine('||ads.example.com^$script,redirect=no-such-resource.js'),
+    parseLine('||ads.example.com^$script,redirect='),
+  ]);
+  assert.deepEqual(dnrRules, []);
+  assert.equal(droppedRecords.length, 2);
+  assert.match(droppedRecords[0].reason, /^redirect-unknown-resource: "no-such-resource\.js"/);
+  assert.match(droppedRecords[1].reason, /^redirect-unknown-resource: ""/);
+  assert.equal(droppedRecords[0].pattern, '||ads.example.com^');
+});
+
+test('uBO\'s `:N` rank is read off the name, and a ranked redirect outranks an unranked one', () => {
+  // The lists rank a specific stand-in so it wins over a site-wide noop:
+  //   */fuckadblock.$script,redirect=fuckadblock.js-3.2.0:5
+  //   *$script,3p,redirect=noop.js,domain=shorttrick.in
+  // At one priority, which of the two Chrome applies is unspecified.
+  const unranked = convert('*$script,3p,redirect=noop.js,domain=shorttrick.in');
+  const ranked = convert('*/fuckadblock.$script,redirect=fuckadblock.js-3.2.0:5');
+  assert.deepEqual(ranked.action, toFile('nofab.js'), 'the rank is not part of the name');
+  assert.equal(unranked.priority, DNR_PRIORITY.REDIRECT);
+  assert.equal(ranked.priority, DNR_PRIORITY.REDIRECT + RANKED_REDIRECT_STEP);
+  assert.ok(ranked.priority > unranked.priority);
+
+  // One step, and the number it lands on is the allow band's: DNR settles
+  // that tie for the allow (allow > block > redirect), so an exception still
+  // wins — and so does the important block above it.
+  assert.equal(ranked.priority, DNR_PRIORITY.ALLOW);
+  assert.equal(convert('@@*/fuckadblock.$script').priority, ranked.priority);
+  assert.ok(convert('*/fuckadblock.$script,important').priority > ranked.priority);
+  assert.ok(ranked.priority > convert('*/fuckadblock.$script').priority, 'and a plain block still loses to it');
+
+  // Two tiers: any positive rank is "ranked"; zero and negative are not.
+  for (const [rank, step] of [['', 0], [':0', 0], [':-1', 0], [':5', 1], [':6', 1], [':10', 1]]) {
+    const [rule] = convertAll(`||ads.example.com^$script,redirect=noopjs${rank}`);
+    assert.deepEqual(rule.action, toFile('noop.js'), rank);
+    assert.equal(rule.priority, DNR_PRIORITY.REDIRECT + step * RANKED_REDIRECT_STEP, rank);
+  }
+  const important = convert('||ads.example.com^$script,important,redirect=nobab2.js:10');
+  assert.equal(important.priority, DNR_PRIORITY.IMPORTANT_REDIRECT + RANKED_REDIRECT_STEP);
+  assert.equal(important.priority, DNR_PRIORITY.IMPORTANT_ALLOW, 'again the allow band of its importance');
+  assert.equal(convert('@@||ads.example.com^$script,important').priority, important.priority);
+
+  // Every rule a ranked filter emits carries the rank, the inline twin included.
+  const split = convertAll('||ads.example.com^$script,xhr,redirect=noopjs:5');
+  assert.deepEqual(split.map((r) => r.priority), [3, 3]);
+  // `none:5` is a block at that priority: it withholds ranked stand-ins too.
+  const none = convert('||adsco.re^$script,redirect=none:5,domain=poophq.com');
+  assert.deepEqual(none.action, { type: 'block' });
+  assert.equal(none.priority, DNR_PRIORITY.REDIRECT + RANKED_REDIRECT_STEP);
+});
+
+test('the `$empty` and `$mp4` shorthands are the redirects they abbreviate', () => {
+  // They were ignored ("no resource library"), which shipped a plain block.
+  assert.deepEqual(convertAll('||ads.example.com^$script,empty'), convertAll('||ads.example.com^$script,redirect=empty'));
+  const mp4 = convertAll('||ads.example.com/clip$mp4');
+  assert.equal(mp4.length, 1);
+  assert.deepEqual(mp4[0].condition.resourceTypes, ['media'], '$mp4 implies the media type');
+  assert.deepEqual(mp4[0].action, toFile('noop-1s.mp4'));
+});
+
+test('an exception written with $redirect= or $redirect-rule is never a network allow', () => {
+  // uBO reads both as "do not redirect here"; the request stays blocked.
+  // Compiled as an allow it would switch blocking off for the URL instead.
+  for (const line of [
+    '@@||googletagmanager.com/gtm.js$script,redirect-rule,domain=site.example',
+    '@@||googletagmanager.com/gtm.js$script,redirect-rule=googletagmanager_gtm.js:5,domain=site.example',
+    '@@||ads.example.com^$script,redirect=noopjs',
+    '@@||ads.example.com^$script,empty',
+  ]) {
+    const parsed = parseLine(line);
+    assert.equal(parsed.type, 'redirect-exception', line);
+    assert.equal(networkFilterToDNR(parsed), null, `${line} must not convert on its own`);
+    assert.deepEqual(networkFilterToDNRRules(parsed), [], line);
+  }
+});
+
+test('a redirect in a navigation-blocking list still leaves the document alone', () => {
+  // `coverDocuments` pins every type, main_frame included, on a security
+  // list's typeless blocks. A redirect there must not inherit that.
+  const rules = networkFilterToDNRRules(parseLine('||bad.example^$redirect=noopjs'), { coverDocuments: true });
+  assert.deepEqual(rules[0].condition.excludedResourceTypes, ['main_frame', 'xmlhttprequest']);
+  assert.equal(rules[0].condition.resourceTypes, undefined);
+});
+
+test('(didn\'t re-break) an exception still beats a redirect, and a plain block still loses to it', () => {
+  const redirect = convert('||ads.example.com^$script,redirect=noopjs');
+  assert.ok(convert('@@||ads.example.com^$script').priority > redirect.priority);
+  assert.ok(redirect.priority > convert('||ads.example.com^$script').priority);
+  // $removeparam is still a transform, untouched by any of this.
+  assert.deepEqual(convert('||example.com^$removeparam=utm_source').action, {
+    type: 'redirect',
+    redirect: { transform: { queryTransform: { removeParams: ['utm_source'] } } },
+  });
 });
 
 test('$removeparam stays in the block band so a co-matching block wins the tie', () => {

@@ -8,7 +8,13 @@ import { fileURLToPath } from 'node:url';
 
 import {
   parseLine,
+  parseFilterList,
+  buildDNRRules,
   networkFilterToDNR,
+  prepareRedirectException,
+  resolveRedirectExceptions,
+  reportUnmatchedRedirectExceptions,
+  DNR_PRIORITY,
   buildSourceBundleFallback,
   verifySriHash,
   effectiveListLimit,
@@ -635,6 +641,8 @@ function artifactlessCheckout() {
     if (name.endsWith('.js')) copy(path.join('src', 'shared', name));
   }
   copy(path.join('scripts', 'build-rules.mjs'));
+  copy(path.join('scripts', 'redirect-exceptions.mjs'));
+  copy('web_accessible_resources');
   copy(path.join('scripts', 'filter-lists.lock.json'));
   copy(path.join('scripts', 'filter-lists'));
   copy('manifest.json');
@@ -686,4 +694,188 @@ test('5.14 (didn\'t re-break): the sample build still runs without the artifact'
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+// ---------------------------------------------------------------------------
+// `@@…$redirect-rule` — an exception to a redirect, resolved across lists
+// ---------------------------------------------------------------------------
+// uBO reads it as "here, do not serve the stand-in; the request stays
+// blocked". The lists write it for sites a stand-in breaks, and they write it
+// in unbreak.txt against redirects that filters.txt defines — so, like
+// $badfilter, it only works corpus-wide. Before there were real stand-ins the
+// lines were dropped as an unsupported option, which was harmless: every
+// redirect served the same empty body.
+
+/** Compile `lists` (id → text) the way the build does: parse all, then convert each. */
+function compileWithRedirectExceptions(lists) {
+  const parsed = Object.fromEntries(Object.entries(lists).map(([id, text]) => [id, parseFilterList(text)]));
+  const redirectExceptions = resolveRedirectExceptions(Object.values(parsed));
+  const rules = {};
+  for (const [id, list] of Object.entries(parsed)) {
+    rules[id] = buildDNRRules(list.networkRules, { redirectExceptions }).dnrRules
+      .map(({ id: _id, ...rest }) => rest);
+  }
+  const unmatched = reportUnmatchedRedirectExceptions(redirectExceptions);
+  return { parsed, rules, redirectExceptions, unmatched };
+}
+
+test('a redirect exception in one list withholds another list\'s redirect — there, and only there', () => {
+  const { rules, parsed, unmatched } = compileWithRedirectExceptions({
+    filters: '||ads.example/lib.js$script,redirect=googlesyndication_adsbygoogle.js\n||ads.example/lib.js$script',
+    unbreak: '@@||ads.example/lib.js$script,redirect-rule,domain=broken.example',
+  });
+
+  // The exception compiles to nothing in its own list…
+  assert.deepEqual(rules.unbreak, []);
+  assert.deepEqual(parsed.unbreak.skippedRecords, [], 'and is not a skip: it was applied');
+  assert.equal(unmatched, 0);
+
+  // …and to a block beside the redirect it withholds.
+  const redirect = rules.filters.find((r) => r.action.type === 'redirect');
+  const blocks = rules.filters.filter((r) => r.action.type === 'block');
+  const withheld = blocks.find((r) => r.priority === DNR_PRIORITY.REDIRECT);
+  assert.ok(redirect && withheld, 'a redirect, and the block that withholds it');
+  assert.deepEqual(withheld.condition, {
+    urlFilter: '||ads.example/lib.js',
+    isUrlFilterCaseSensitive: false,
+    resourceTypes: ['script'],
+    initiatorDomains: ['broken.example'],
+  });
+  // DNR at equal priority: allow > block > redirect. So on broken.example the
+  // request is blocked, as uBO leaves it; everywhere else the redirect stands;
+  // and an allow would still beat both.
+  assert.equal(withheld.priority, redirect.priority);
+  assert.ok(DNR_PRIORITY.ALLOW > withheld.priority);
+  assert.equal(redirect.condition.initiatorDomains, undefined, 'the redirect itself is untouched');
+  assert.equal(rules.filters.filter((r) => r.action.type === 'allow').length, 0, 'never a network allow');
+});
+
+test('a redirect exception never blocks more than the redirect it withholds', () => {
+  // The exception is wider than the redirect on every axis: host-wide,
+  // typeless, unscoped. What ships is the redirect's own condition.
+  const { rules } = compileWithRedirectExceptions({
+    filters: '||ads.example/lib.js$script,3p,redirect=noopjs,domain=a.example|b.example',
+    unbreak: '@@||ads.example^$redirect-rule',
+  });
+  const withheld = rules.filters.find((r) => r.action.type === 'block');
+  const redirect = rules.filters.find((r) => r.action.type === 'redirect');
+  assert.deepEqual(withheld.condition, redirect.condition);
+});
+
+test('an exception naming a resource excepts that resource only', () => {
+  const lists = (token) => ({
+    filters: '||ads.example/lib.js$script,redirect=noopjs',
+    unbreak: `@@||ads.example/lib.js$script,redirect-rule=${token},domain=broken.example`,
+  });
+  assert.equal(compileWithRedirectExceptions(lists('noopjs')).rules.filters.length, 2, 'same resource, by alias');
+  assert.equal(compileWithRedirectExceptions(lists('noop.js:5')).rules.filters.length, 2, 'a rank does not change which resource');
+  const other = compileWithRedirectExceptions(lists('google-ima.js'));
+  assert.equal(other.rules.filters.length, 1, 'another resource\'s exception leaves this redirect alone');
+  assert.equal(other.unmatched, 1);
+});
+
+test('a redirect exception that matches nothing is reported in its own list\'s skip log', () => {
+  const { parsed, rules, unmatched } = compileWithRedirectExceptions({
+    filters: '||ads.example/lib.js$script,redirect=noopjs',
+    unbreak: '@@||googletagmanager.com/gtm.js$script,redirect-rule,domain=site.example',
+  });
+  assert.equal(unmatched, 1);
+  assert.equal(rules.filters.length, 1, 'nothing was withheld');
+  assert.deepEqual(parsed.unbreak.skippedRecords.map((r) => [r.reason.split(':')[0], r.line]), [
+    ['redirect-exception-unmatched', '@@||googletagmanager.com/gtm.js$script,redirect-rule,domain=site.example'],
+  ]);
+  assert.deepEqual(parsed.filters.skippedRecords, []);
+});
+
+test('a redirect exception the build cannot write down exactly is refused, not widened', () => {
+  const refused = (line) => {
+    const prepared = prepareRedirectException(parseLine(line));
+    assert.ok(prepared.unusable, `${line} must be refused`);
+    return prepared.unusable.split(':')[0];
+  };
+  // Would need one block per redirect in the corpus.
+  assert.equal(refused('@@*$xhr,redirect-rule,method=head,domain=site.example'), 'redirect-exception-wildcard');
+  // An entity is not a DNR domain. Dropping it would leave the exception unscoped.
+  assert.equal(refused('@@||ads.example/lib.js$xhr,redirect-rule,domain=carousell.*'), 'redirect-exception-entity');
+  // Dropping an excluded entity would apply the exception where it says not to.
+  assert.equal(refused('@@||ads.example/lib.js$redirect-rule,domain=~site.*'), 'redirect-exception-entity');
+  assert.equal(refused('@@||ads.example/lib.js$redirect-rule=no-such-resource'), 'redirect-exception-unknown-resource');
+
+  // A mixed list keeps its literal entries: narrower, never wider.
+  const mixed = prepareRedirectException(parseLine('@@||ads.example/lib.js$redirect-rule,domain=site.example|carousell.*'));
+  assert.deepEqual(mixed.initiatorDomains, ['site.example']);
+
+  const { parsed } = compileWithRedirectExceptions({
+    unbreak: '@@*$xhr,redirect-rule,domain=site.example\n@@||ads.example/x$redirect-rule,domain=carousell.*',
+  });
+  assert.deepEqual(parsed.unbreak.skippedRecords.map((r) => r.reason.split(':')[0]),
+    ['redirect-exception-wildcard', 'redirect-exception-entity']);
+});
+
+test('prepareRedirectException reads the exception\'s own scope', () => {
+  const prepared = prepareRedirectException(parseLine(
+    '@@||securepubads.g.doubleclick.net/tag/js/gpt.js$script,3p,redirect-rule=googletagservices_gpt.js:5,from=WebMD.com|~m.webmd.com'));
+  assert.equal(prepared.pattern, '||securepubads.g.doubleclick.net/tag/js/gpt.js');
+  assert.equal(prepared.urlFilter, '||securepubads.g.doubleclick.net/tag/js/gpt.js');
+  assert.equal(prepared.resourceName, 'googletagservices_gpt.js');
+  assert.deepEqual(prepared.types, ['script']);
+  assert.equal(prepared.thirdParty, true);
+  assert.deepEqual(prepared.initiatorDomains, ['webmd.com']);
+  assert.deepEqual(prepared.excludedInitiatorDomains, ['m.webmd.com']);
+  assert.equal(prepared.matches, 0);
+
+  const bare = prepareRedirectException(parseLine('@@||outbrain.com^$redirect-rule,domain=stuff.co.nz'));
+  assert.equal(bare.resourceName, null, 'a bare redirect-rule excepts every resource');
+  assert.equal(bare.types, null);
+});
+
+// ---------------------------------------------------------------------------
+// The vendored snapshots, compiled
+// ---------------------------------------------------------------------------
+
+test('every $redirect= filter in the vendored lists compiles to a resource this project has', () => {
+  const parsed = FILTER_LISTS.map((list) => ({
+    id: list.id,
+    list: parseFilterList(fs.readFileSync(vendoredListPath(list.id), 'utf8')),
+  }));
+  const redirectExceptions = resolveRedirectExceptions(parsed.map((p) => p.list));
+
+  const targets = new Map();
+  let redirectFilters = 0;
+  const refused = [];
+  for (const { id, list } of parsed) {
+    redirectFilters += list.networkRules.filter((r) => !r.exception && r.options.redirect !== null).length;
+    const { dnrRules, droppedRecords } = buildDNRRules(list.networkRules, { redirectExceptions });
+    for (const drop of droppedRecords) {
+      if (/^redirect-(unknown-resource|navigation)/.test(drop.reason)) refused.push(`${id}: ${drop.pattern} — ${drop.reason}`);
+    }
+    for (const rule of dnrRules) {
+      const redirect = rule.action.redirect;
+      if (rule.action.type !== 'redirect' || redirect.transform) continue;
+      assert.equal(typeof (redirect.extensionPath ?? redirect.url), 'string');
+      if (redirect.url) assert.match(redirect.url, /^data:[a-z]+\/[a-z0-9.+-]+(;base64)?,/, 'inline redirects are data: URLs');
+      const key = redirect.extensionPath ?? 'inline';
+      targets.set(key, (targets.get(key) ?? 0) + 1);
+      assert.ok(!(rule.condition.resourceTypes ?? []).includes('main_frame'), `${id}: a redirect answers a navigation`);
+      if (!rule.condition.resourceTypes) {
+        assert.ok(rule.condition.excludedResourceTypes?.includes('main_frame'),
+          `${id}: a typeless redirect must exclude the navigation explicitly`);
+      }
+      if (redirect.extensionPath) {
+        assert.ok(!(rule.condition.resourceTypes ?? []).includes('xmlhttprequest'), `${id}: an XHR sent to a packaged file`);
+        assert.ok(fs.existsSync(path.join(REPO_ROOT, redirect.extensionPath)), `${redirect.extensionPath} does not exist`);
+      }
+    }
+  }
+
+  assert.deepEqual(refused, [], 'a list names a resource the table lacks, or redirects only a navigation');
+  assert.ok(redirectFilters > 800, `expected the snapshots to carry redirect filters, saw ${redirectFilters}`);
+  // The stand-in most filters ask for, and the one that used to be an empty script.
+  assert.ok(targets.get('/web_accessible_resources/google-ima.js') > 150);
+  assert.ok(targets.get('/web_accessible_resources/noop-1s.mp4') > 20);
+  assert.ok(targets.get('inline') > 100);
+
+  // The exceptions that can be applied are, and the rest are accounted for.
+  const applied = redirectExceptions.filter((e) => e.matches > 0).length;
+  assert.ok(applied >= 10, `redirect exceptions applied: ${applied}`);
 });

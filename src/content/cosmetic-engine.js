@@ -43,11 +43,13 @@ import { isPageBlankingDeclaration } from '../shared/style-declarations.js';
 const randomStyleId = () => 'n' + Math.random().toString(36).slice(2, 10);
 const STYLE_ID = randomStyleId();
 const EXCEPTION_STYLE_ID = randomStyleId();
-// Hidden elements carry no marker attribute (§5.10, 2026-09). They used to be
-// stamped `__adblock_hidden__="1"`, and `_hideElement` read the stamp back as a
-// second dedupe: `document.querySelector('[__adblock_hidden__]')` detected the
-// blocker in one line, and a page that stamped its own ad containers had them
-// skipped as "already hidden". The `_hiddenElements` WeakSet is the only record.
+// Hidden elements carry no fixed marker attribute (§5.10, 2026-09). They used
+// to be stamped `__adblock_hidden__="1"`, and `_hideElement` read the stamp back
+// as a second dedupe: `document.querySelector('[__adblock_hidden__]')` detected
+// the blocker in one line, and a page that stamped its own ad containers had
+// them skipped as "already hidden". The `_hiddenElements` WeakSet is the only
+// record. (Under `attributeHides` an element is hidden *by* an attribute, whose
+// name is drawn per document and is never read back: see `_applyHide`.)
 
 // Error tracking for content script diagnostics
 const _errorStats = { errors: 0, lastError: null, proceduralFailures: 0 };
@@ -74,6 +76,34 @@ const ACTION_OPS = new Set(['remove-attr', 'remove-class', 'remove', 'others']);
 
 // `:style(` in a rule's text, in whatever case it was written.
 const STYLE_OP_REGEX = /:style\(/i;
+// ---------------------------------------------------------------------------
+// `attributeHides` — hiding by an attribute (see `_applyHide`).
+// ---------------------------------------------------------------------------
+
+// The shape of the name the service worker draws for a document
+// (`drawHideToken`). The name goes straight into `setAttribute`, so anything
+// else is not used: the engine then hides with an inline style, as it does
+// when it is given no name at all.
+const HIDE_TOKEN_SHAPE = /^[a-z][0-9][a-z0-9]{8}$/;
+
+// How often an element whose attribute the page took off is hidden again: at
+// most REHIDE_BURST times in any REHIDE_WINDOW_MS, per element (the times of
+// its last REHIDE_BURST put-backs are kept, and the oldest must be that long
+// ago).
+//
+// Two things take the attribute off. A renderer that rebuilds an element's
+// attributes from its own model (DOM morphing, a template re-render) does it
+// once per render, and renders follow input, timers or the network: a few a
+// second at the very most. A script that wants the element back takes it off
+// again after every put-back. Four in a second serve the first for as long
+// as the page lives, and hold the second to four rounds a second. The inline
+// style this replaces was put back zero times.
+//
+// A put-back is never automatic. The element is released and the rules are
+// asked again at the next run (`_watchHideToken`): the page may have taken
+// the attribute off because the node now holds other content.
+const REHIDE_BURST = 4;
+const REHIDE_WINDOW_MS = 1000;
 
 // How far up from a mutation the observer marks ancestors as cache-dirty, so
 // that container-evaluated operators reading downward are re-evaluated (§3.3).
@@ -337,7 +367,21 @@ function isDocScopedOp(op, arg) {
 // ---------------------------------------------------------------------------
 
 export class CosmeticEngine {
-  constructor() {
+  /**
+   * @param {object} [options]
+   * @param {string|null} [options.hideToken] `attributeHides`: the attribute
+   *   name whose `display:none` rule the service worker put into this
+   *   document's user-origin sheet. Given only by a worker that knows the
+   *   sheet is in. Without it elements are hidden by an inline style.
+   */
+  constructor({ hideToken = null } = {}) {
+    this._hideToken = typeof hideToken === 'string' && HIDE_TOKEN_SHAPE.test(hideToken) ? hideToken : null;
+    this._tokenObserver = null;
+    this._rehides = new WeakMap();  // element -> when it was last hidden again (at most REHIDE_BURST times)
+    // Elements this engine hid by the token and the page took the token off:
+    // hidden again only if a rule still matches, and within the allowance.
+    this._released = new WeakSet();
+    this._stopped = false;
     this._styleEl = null;
     this._exceptionStyleEl = null;
     this._observer = null;
@@ -1296,6 +1340,9 @@ export class CosmeticEngine {
     this._observer = null;
     this._attrObserver?.disconnect();
     this._attrObserver = null;
+    this._tokenObserver?.disconnect();
+    this._tokenObserver = null;
+    this._stopped = true;
     clearTimeout(this._proceduralDebounce);
     this._proceduralDebounce = null;
     if (this._cacheSweepInterval) {
@@ -1333,10 +1380,21 @@ export class CosmeticEngine {
     if (el === document.documentElement || el === document.head || el === document.body) return;
     if (this._exceptions.has(el.className) || this._isExcepted(el)) return;
 
+    // `attributeHides` — the page took the token off this element, and a rule
+    // matches it still (or again). Hidden again while its allowance lasts;
+    // it was counted when it was first hidden, and is not counted twice.
+    const again = this._released.has(el);
+    if (again && !this._mayRehide(el)) return;
+
     // Mark synchronously: the rAF flush never runs in hidden tabs, so dedupe
     // must not wait for it (§5.27).
     this._hiddenElements.add(el);
     this._hideQueue.add(el);
+    if (again) {
+      this._released.delete(el);
+      this._triggerRaf();
+      return;
+    }
     this._hiddenCount++;
     
     const hit = this._selectorHits.get(selector) || { count: 0, action: 'hide' };
@@ -1371,10 +1429,7 @@ export class CosmeticEngine {
       this._rafId = null;
       
       // Process hiding
-      for (const target of this._hideQueue) {
-        target.style.setProperty('display', 'none', 'important');
-        target.style.setProperty('visibility', 'hidden', 'important');
-      }
+      for (const target of this._hideQueue) this._applyHide(target);
       this._hideQueue.clear();
 
       // Process removal
@@ -1383,6 +1438,88 @@ export class CosmeticEngine {
       }
       this._removeQueue.clear();
     });
+  }
+
+  /**
+   * Hide one element.
+   *
+   * Without a token: an inline `display: none !important`, as always. The
+   * page can read it, and can take it off, after which this engine never
+   * looks at the element again (`_hiddenElements`).
+   *
+   * With a token (`attributeHides`): the attribute, and nothing else. The rule
+   * that hides whatever carries it is in the user-origin sheet the service
+   * worker inserted for this document, which outranks everything the page can
+   * write, inline `!important` included, and is in no list the page can read.
+   * What the page can see is an attribute whose name is this document's alone.
+   */
+  _applyHide(el) {
+    const token = this._hideToken;
+    if (token === null) {
+      el.style.setProperty('display', 'none', 'important');
+      el.style.setProperty('visibility', 'hidden', 'important');
+      return;
+    }
+    // Watched before the first write, so that nothing taken off is missed.
+    this._watchHideToken();
+    el.setAttribute(token, '');
+  }
+
+  /**
+   * Watch the token, so that an element the page takes it off is looked at
+   * again. Started with the first hide: a document in which nothing is hidden
+   * observes nothing.
+   *
+   * The attribute is not simply put back. A page takes it off for two reasons
+   * that look the same from here: to get a hidden ad back, and because it has
+   * rebuilt the node for other content, attributes and all. Putting it back
+   * unasked would keep ordinary content hidden for good, since an element
+   * this engine has hidden is not looked at again. So the element is released
+   * (it is no longer "hidden"), its cached verdicts are dropped, and a run is
+   * scheduled: a rule that still matches hides it again through
+   * `_hideElement`, within the allowance, and if none does it stays as the
+   * page left it. Until that run the element is displayed: the debounce of
+   * the scheduler and a frame. With the inline style this replaces, it stayed
+   * displayed for good.
+   *
+   * The observer is told of this engine's own writes as well. Those records
+   * find the attribute in place and are passed over.
+   */
+  _watchHideToken() {
+    if (this._tokenObserver || this._stopped) return;
+    const token = this._hideToken;
+    this._tokenObserver = new MutationObserver((mutations) => {
+      let released = false;
+      for (const { target } of mutations) {
+        if (!this._hiddenElements.has(target) || target.hasAttribute(token)) continue;
+        this._hiddenElements.delete(target);
+        this._released.add(target);
+        this._markDirty(target);
+        released = true;
+      }
+      if (released) this._scheduleProceduralRun();
+    });
+    this._tokenObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: [token],
+      subtree: true,
+    });
+  }
+
+  /** Count one more hide of a released element; false when it has had REHIDE_BURST in the last REHIDE_WINDOW_MS. */
+  _mayRehide(el) {
+    const now = performance.now();
+    let times = this._rehides.get(el);
+    if (!times) {
+      times = [];
+      this._rehides.set(el, times);
+    }
+    if (times.length >= REHIDE_BURST) {
+      if (now - times[0] < REHIDE_WINDOW_MS) return false;
+      times.shift();
+    }
+    times.push(now);
+    return true;
   }
 
   /** Check if any exception selector matches this element. */

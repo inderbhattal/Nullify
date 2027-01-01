@@ -8,4 +8,5 @@ detectors.localhost##+js(no-set-timeout-if, __probeTimerNeedle)
 detectors.localhost##+js(no-set-interval-if, __probeIntervalNeedle)
 detectors.localhost##+js(no-fetch-if, __probe-fetch-blocked)
 detectors.localhost##.probe-user-hidden
+detectors.localhost##.probe-user-procedural:has-text(procedural bait)
 ||detectors.localhost^*/bait/user-blocked.js$script

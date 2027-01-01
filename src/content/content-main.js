@@ -131,7 +131,7 @@ async function main() {
     throw new Error(`GET_INIT_DATA failed: ${initRes.error}`);
   }
 
-  const { isAllowed, cssText, earlyCssApplied } = initRes || {};
+  const { isAllowed, cssText, earlyCssApplied, hideToken } = initRes || {};
 
   if (isAllowed === true) return;
 
@@ -172,7 +172,11 @@ async function main() {
   
   if (!hasProcedural && !hasExceptions) return;
 
-  engine = new CosmeticEngine();
+  // `attributeHides` — the worker names the attribute whose hide rule it has
+  // inserted into this document, and names it only when Chrome has fulfilled
+  // that insertion. Without a name the engine hides with an inline style, as
+  // before.
+  engine = new CosmeticEngine({ hideToken });
   engine.init(finalRules, true);
 
   if (document.readyState === 'loading') {

@@ -27,7 +27,7 @@
  *   sleep     a timer the probes may use that no rule on the page can match
  */
 
-export const FIXTURE_VERSION = 7;
+export const FIXTURE_VERSION = 8;
 
 /** Marker strings the user filters in user-filters.txt key on. */
 export const MARKERS = Object.freeze({
@@ -37,6 +37,7 @@ export const MARKERS = Object.freeze({
   intervalNeedle: '__probeIntervalNeedle',
   fetchPath: '__probe-fetch-blocked',
   userHiddenClass: 'probe-user-hidden',
+  userProceduralClass: 'probe-user-procedural',
   userBlockedScript: 'user-blocked.js',
 });
 
@@ -1007,8 +1008,15 @@ export async function probeBaitElements({ win, doc, sleep }) {
   userEl.textContent = '\u00a0';
   host.appendChild(userEl);
   made.push(['user-cosmetic-rule', userEl]);
+  // A hide no style sheet can do (`:has-text()`): a blocker has to find this
+  // element and hide it itself, and how it does that is what a page can read.
+  const proceduralEl = doc.createElement('div');
+  proceduralEl.className = `${MARKERS.userProceduralClass} bait-size`;
+  proceduralEl.textContent = 'procedural bait';
+  host.appendChild(proceduralEl);
+  made.push(['user-procedural-rule', proceduralEl]);
 
-  await sleep(700); // cosmetic CSS arrives asynchronously
+  await sleep(700); // cosmetic CSS arrives asynchronously, and a procedural hide a frame later still
 
   const elements = {};
   for (const [key, el] of made) {
@@ -1021,6 +1029,9 @@ export async function probeBaitElements({ win, doc, sleep }) {
       display: style.display,
       visibility: style.visibility,
       inlineStyle: el.getAttribute('style'),
+      // The page gave these elements a class and at most an id.
+      addedAttributes: (typeof el.getAttributeNames === 'function' ? el.getAttributeNames() : [])
+        .filter((name) => !['class', 'id', 'style'].includes(name)),
       removed: !el.isConnected,
     };
   }
@@ -1032,16 +1043,23 @@ export async function probeBaitElements({ win, doc, sleep }) {
     parent: el.parentNode ? el.parentNode.nodeName.toLowerCase() : null,
   }));
   const inlineHidden = Object.keys(elements).filter((key) => elements[key].inlineStyle);
+  const attributeHidden = Object.keys(elements).filter((key) => elements[key].addedAttributes.length > 0);
   const details = {
     elements,
     pageVisibleStyleElements: foreignStyles,
     hiddenByInlineStyle: inlineHidden,
+    hiddenByAttribute: attributeHidden,
     userCosmeticRuleActive: elements['user-cosmetic-rule'].hidden,
+    userProceduralRuleActive: elements['user-procedural-rule'].hidden,
   };
   const hiddenBait = BAIT_ELEMENTS.map(([key]) => key).filter((key) => elements[key].hidden);
   const evidence = [];
   if (foreignStyles.length > 0) evidence.push(`${foreignStyles.length} injected <style> element(s) readable by the page`);
   if (inlineHidden.length > 0) evidence.push(`inline style on ${inlineHidden.join(', ')}`);
+  if (attributeHidden.length > 0) {
+    evidence.push(`attribute the page did not set on ${attributeHidden
+      .map((key) => `${key} (${elements[key].addedAttributes.join(', ')})`).join(', ')}`);
+  }
   if (hiddenBait.length === 0 && evidence.length === 0) {
     return result(id, title, 'pass', 'no bait element is hidden and nothing was added to the DOM', details);
   }

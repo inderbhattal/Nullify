@@ -64,6 +64,7 @@ import {
   probeOpenerReach,
   REACH_WATCHER,
   REACH_MARKS,
+  probeBaitElements,
   probeHeadScriptRace,
   probeNativeShape,
   probeStackTraces,
@@ -485,7 +486,9 @@ test('the user-filter compiler accepts every suggested line', {
   assert.deepEqual(compiled.droppedLines, [], 'a dropped line is a probe that can never run');
   assert.deepEqual(compiled.scriptletRules.map((rule) => rule.name).sort(), [...TRAP_KEYS].sort());
   for (const rule of compiled.scriptletRules) assert.deepEqual(rule.domains, [FIXTURE_HOSTNAME]);
-  assert.deepEqual(compiled.cosmeticRules.domainSpecific, { [FIXTURE_HOSTNAME]: [`.${MARKERS.userHiddenClass}`] });
+  assert.deepEqual(compiled.cosmeticRules.domainSpecific, {
+    [FIXTURE_HOSTNAME]: [`.${MARKERS.userHiddenClass}`, `.${MARKERS.userProceduralClass}:has-text(procedural bait)`],
+  });
   assert.equal(compiled.dnrRules.length, 1);
   assert.deepEqual(compiled.dnrRules[0].condition.resourceTypes, ['script']);
   assert.ok(compiled.dnrRules[0].condition.urlFilter.endsWith(`/bait/${MARKERS.userBlockedScript}`));
@@ -1659,6 +1662,10 @@ test('pasted into My Filters, the lines reach the fixture page and no other', {
   assert.equal(init.error, undefined);
   assert.equal(init.isAllowed, false);
   assert.ok(init.cssText.includes(`.${MARKERS.userHiddenClass}`), 'the cosmetic line reaches the page');
+  // The procedural line reaches it as a rule for the engine, not as CSS.
+  const procedural = `.${MARKERS.userProceduralClass}:has-text(procedural bait)`;
+  assert.deepEqual(init.cosmeticRules.domainSpecific.map((rule) => rule.selector), [procedural]);
+  assert.equal(init.cssText.includes(MARKERS.userProceduralClass), false);
 
   const userRules = [...chrome.declarativeNetRequest._dynamic.values()]
     .filter((rule) => String(rule.condition?.urlFilter || '').includes(MARKERS.userBlockedScript));
@@ -1666,4 +1673,67 @@ test('pasted into My Filters, the lines reach the fixture page and no other', {
   assert.equal(userRules[0].action.type, 'block');
 
   hooks.cancelPendingStatsPersistForTest();
+});
+
+// ---------------------------------------------------------------------------
+// The bait probe: how an element was hidden
+// ---------------------------------------------------------------------------
+
+test('bait-elements tells an inline style from an attribute the page did not set', async () => {
+  // A blocker that hides by hand has two ways that a page can read. The probe
+  // reports which one it met, on the element only a procedural filter hides.
+  async function run(hideProcedural) {
+    const made = [];
+    const doc = {
+      getElementById: () => null,
+      body: { appendChild: (el) => { el.isConnected = true; made.push(el); } },
+      createElement: (tag) => {
+        const attributes = new Map();
+        return {
+          tagName: tag.toUpperCase(),
+          className: '',
+          id: '',
+          textContent: '',
+          isConnected: false,
+          offsetHeight: 250,
+          offsetParent: {},
+          attributes,
+          getAttribute: (name) => attributes.get(name) ?? null,
+          getAttributeNames: () => ['class', ...attributes.keys()],
+        };
+      },
+      querySelectorAll: () => [],
+    };
+    const hiddenBy = (el, name) => el.attributes.has(name);
+    const win = {
+      getComputedStyle: (el) => ({
+        display: hiddenBy(el, 'style') || hiddenBy(el, 'k4x9q2m7ab') ? 'none' : 'block',
+        visibility: 'visible',
+      }),
+    };
+    const sleep = async () => {
+      const target = made.find((el) => el.className.includes(MARKERS.userProceduralClass));
+      assert.ok(target, 'the probe makes an element for the procedural filter');
+      assert.match(target.textContent, /procedural bait/, 'with the text the filter line looks for');
+      hideProcedural(target);
+    };
+    return probeBaitElements({ win, doc, sleep });
+  }
+
+  const inline = await run((el) => el.attributes.set('style', 'display: none !important;'));
+  assert.equal(inline.status, 'detected');
+  assert.deepEqual(inline.details.hiddenByInlineStyle, ['user-procedural-rule']);
+  assert.deepEqual(inline.details.hiddenByAttribute, []);
+  assert.equal(inline.details.userProceduralRuleActive, true);
+
+  const byAttribute = await run((el) => el.attributes.set('k4x9q2m7ab', ''));
+  assert.equal(byAttribute.status, 'detected', 'an attribute is readable too, and is reported');
+  assert.deepEqual(byAttribute.details.hiddenByInlineStyle, []);
+  assert.deepEqual(byAttribute.details.hiddenByAttribute, ['user-procedural-rule']);
+  assert.deepEqual(byAttribute.details.elements['user-procedural-rule'].addedAttributes, ['k4x9q2m7ab']);
+  assert.match(byAttribute.summary, /attribute the page did not set on user-procedural-rule \(k4x9q2m7ab\)/);
+
+  const untouched = await run(() => {});
+  assert.equal(untouched.status, 'pass');
+  assert.equal(untouched.details.userProceduralRuleActive, false);
 });

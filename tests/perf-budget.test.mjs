@@ -501,6 +501,9 @@ const COSMETIC_MODES = {
   'flags-unset': null,
   // `selector:style(…)` rules go into the sheet (src/background/style-rules.js).
   'style-rules': { declarativeStyleRules: true },
+  // The engine hides by an attribute, whose rule the worker inserts on its own.
+  'attribute-hides': { attributeHides: true },
+  'style-rules+attribute-hides': { declarativeStyleRules: true, attributeHides: true },
 };
 
 /** What src/content/content-main.js asks of a reply before it constructs the engine. */
@@ -527,6 +530,10 @@ async function measureCosmetic(flags) {
   site['style-only.example.org'] = ['html:style(overflow: visible !important)', '#wall:style(display: none !important)'];
   // One of them beside a rule that needs the engine.
   site['mixed.example.org'] = ['body:style(overflow: auto !important)', 'div:has-text(Sponsored)'];
+  // A hide for the engine on a host that is inserted no sheet: generic hiding
+  // is off for it, and it has no CSS of its own.
+  site['no-sheet.example.org'] = ['div:has-text(Ad)'];
+  sources.easylist.cosmetic.genericExcludedDomains = ['no-sheet.example.org'];
   const w = await bootWorker(ROOT, { flags, sources });
   await settle(20);
   w.newDocument = answerLikeAFreshPage(w.chrome);
@@ -534,13 +541,18 @@ async function measureCosmetic(flags) {
   const generic = Buffer.byteLength((await w.chrome.storage.local.get('genericCss')).genericCss || '');
 
   const measured = {};
-  for (const [host, url] of [['style-only-host', 'https://style-only.example.org/'], ['mixed-host', 'https://mixed.example.org/']]) {
+  const hosts = [
+    ['style-only-host', 'https://style-only.example.org/', generic],
+    ['mixed-host', 'https://mixed.example.org/', generic],
+    ['no-sheet-host', 'https://no-sheet.example.org/', 0],
+  ];
+  for (const [host, url, shared] of hosts) {
     await navigate(w, db, { url });
     const visit = await navigate(w, db, { url });
     const rules = resolvePageRules(visit.reply);
     measured[`${host}.chrome-calls`] = { value: visit.callCount, detail: visit.calls };
     // The generic sheet is the same text in every mode, and not this budget's.
-    measured[`${host}.insert-css.page-bytes`] = { value: visit.insertCssBytes - generic, detail: `${visit.insertCssBytes} B inserted, ${generic} B of it the generic sheet` };
+    measured[`${host}.insert-css.page-bytes`] = { value: visit.insertCssBytes - shared, detail: `${visit.insertCssBytes} B inserted, ${shared} B of it the generic sheet` };
     measured[`${host}.reply.bytes`] = { value: visit.replyBytes, detail: visit.fields };
     measured[`${host}.procedural-rules`] = { value: rules.domainSpecific.length };
     measured[`${host}.engine-constructed`] = { value: needsEngine(rules) ? 1 : 0 };
@@ -561,7 +573,7 @@ async function measureCosmetic(flags) {
 }
 
 const COSMETIC_BUDGETS = {
-  // What ships. Recorded at 4022473, before either flag existed.
+  // What ships. Recorded before either flag existed.
   'flags-unset': {
     'style-only-host.chrome-calls': { recorded: 4 },
     'style-only-host.insert-css.page-bytes': { recorded: 0 },
@@ -577,13 +589,20 @@ const COSMETIC_BUDGETS = {
     'mixed-host.engine-constructed': { recorded: 1 },
     'mixed-host.unconfirmed-reply.bytes': { recorded: 931 },
     'mixed-host.stored-bundle.bytes': { recorded: 760 },
+    'no-sheet-host.chrome-calls': { recorded: 3 },
+    'no-sheet-host.insert-css.page-bytes': { recorded: 0 },
+    'no-sheet-host.reply.bytes': { recorded: 497 },
+    'no-sheet-host.procedural-rules': { recorded: 1 },
+    'no-sheet-host.engine-constructed': { recorded: 1 },
+    'no-sheet-host.unconfirmed-reply.bytes': { recorded: 497 },
+    'no-sheet-host.stored-bundle.bytes': { recorded: 388 },
   },
   // The same calls. For a document whose sheet is confirmed in, the rules
   // move from the reply (twice over: the JSON copy and the binary one) into
   // the sheet, where each is some forty bytes. One whose sheet is not
   // confirmed is sent what it is sent without the flag. The store holds both
   // forms, which is the second set of rules and the text: 220 and 441 bytes
-  // more for these two hosts.
+  // more for the first two hosts (ten for the format's longer name alone).
   'style-rules': {
     'style-only-host.chrome-calls': { recorded: 4 },
     'style-only-host.insert-css.page-bytes': { recorded: 97 },
@@ -599,6 +618,64 @@ const COSMETIC_BUDGETS = {
     'mixed-host.engine-constructed': { recorded: 1 },
     'mixed-host.unconfirmed-reply.bytes': { recorded: 931 },
     'mixed-host.stored-bundle.bytes': { recorded: 1201 },
+    'no-sheet-host.chrome-calls': { recorded: 3 },
+    'no-sheet-host.insert-css.page-bytes': { recorded: 0 },
+    'no-sheet-host.reply.bytes': { recorded: 497 },
+    'no-sheet-host.procedural-rules': { recorded: 1 },
+    'no-sheet-host.engine-constructed': { recorded: 1 },
+    'no-sheet-host.unconfirmed-reply.bytes': { recorded: 497 },
+    'no-sheet-host.stored-bundle.bytes': { recorded: 398 },
+  },
+  // A frame the engine hides in costs one more insertion, of 36 bytes: the
+  // token's rule, on its own. Its reply carries the token (25 bytes). A frame
+  // the engine does not hide in, like the style-only host here, is what it
+  // was. A frame with a hide for the engine and no sheet had no insertion at
+  // all and now has that one.
+  'attribute-hides': {
+    'style-only-host.chrome-calls': { recorded: 4 },
+    'style-only-host.insert-css.page-bytes': { recorded: 0 },
+    'style-only-host.reply.bytes': { recorded: 995 },
+    'style-only-host.procedural-rules': { recorded: 2 },
+    'style-only-host.engine-constructed': { recorded: 1 },
+    'style-only-host.unconfirmed-reply.bytes': { recorded: 1009 },
+    'style-only-host.stored-bundle.bytes': { recorded: 828 },
+    'mixed-host.chrome-calls': { recorded: 5 },
+    'mixed-host.insert-css.page-bytes': { recorded: 36 },
+    'mixed-host.reply.bytes': { recorded: 942 },
+    'mixed-host.procedural-rules': { recorded: 2 },
+    'mixed-host.engine-constructed': { recorded: 1 },
+    'mixed-host.unconfirmed-reply.bytes': { recorded: 931 },
+    'mixed-host.stored-bundle.bytes': { recorded: 760 },
+    'no-sheet-host.chrome-calls': { recorded: 4 },
+    'no-sheet-host.insert-css.page-bytes': { recorded: 36 },
+    'no-sheet-host.reply.bytes': { recorded: 522 },
+    'no-sheet-host.procedural-rules': { recorded: 1 },
+    'no-sheet-host.engine-constructed': { recorded: 1 },
+    'no-sheet-host.unconfirmed-reply.bytes': { recorded: 497 },
+    'no-sheet-host.stored-bundle.bytes': { recorded: 388 },
+  },
+  'style-rules+attribute-hides': {
+    'style-only-host.chrome-calls': { recorded: 4 },
+    'style-only-host.insert-css.page-bytes': { recorded: 97 },
+    'style-only-host.reply.bytes': { recorded: 178 },
+    'style-only-host.procedural-rules': { recorded: 0 },
+    'style-only-host.engine-constructed': { recorded: 0 },
+    'style-only-host.unconfirmed-reply.bytes': { recorded: 1009 },
+    'style-only-host.stored-bundle.bytes': { recorded: 1048 },
+    'mixed-host.chrome-calls': { recorded: 5 },
+    'mixed-host.insert-css.page-bytes': { recorded: 68 },
+    'mixed-host.reply.bytes': { recorded: 538 },
+    'mixed-host.procedural-rules': { recorded: 1 },
+    'mixed-host.engine-constructed': { recorded: 1 },
+    'mixed-host.unconfirmed-reply.bytes': { recorded: 931 },
+    'mixed-host.stored-bundle.bytes': { recorded: 1201 },
+    'no-sheet-host.chrome-calls': { recorded: 4 },
+    'no-sheet-host.insert-css.page-bytes': { recorded: 36 },
+    'no-sheet-host.reply.bytes': { recorded: 522 },
+    'no-sheet-host.procedural-rules': { recorded: 1 },
+    'no-sheet-host.engine-constructed': { recorded: 1 },
+    'no-sheet-host.unconfirmed-reply.bytes': { recorded: 497 },
+    'no-sheet-host.stored-bundle.bytes': { recorded: 398 },
   },
 };
 
@@ -775,6 +852,9 @@ const ENGINE_BUDGETS = {
   // 1,381 still have a rule that needs the engine. The other 101 have none
   // left and construct it for their exceptions, which it has no use for.
   'style-rules': { 'scopes-with-procedural-rules.engine-constructed': { recorded: 1482, margin: 75 } },
+  // How an element is hidden does not decide whether the engine is needed.
+  'attribute-hides': { 'scopes-with-procedural-rules.engine-constructed': { recorded: 2766, margin: 140 } },
+  'style-rules+attribute-hides': { 'scopes-with-procedural-rules.engine-constructed': { recorded: 1482, margin: 75 } },
 };
 
 for (const [mode, flags] of Object.entries(COSMETIC_MODES)) {
@@ -915,8 +995,8 @@ const NEEDS_DIST = HAVE_DIST ? false : 'dist/ has not been built (npm run build:
 // the worker-flags series (`quietStats` and the four after it), so that the
 // margin stays room for what comes next and is not spent on what is known.
 const BUNDLE_BUDGETS = {
-  'service-worker.js': { recorded: 225410, margin: 8192 },
-  'content.js': { recorded: 55228, margin: 4096 },
+  'service-worker.js': { recorded: 226539, margin: 8192 },
+  'content.js': { recorded: 56365, margin: 4096 },
   'popup.js': { recorded: 5896, margin: 1024 },
   'options.js': { recorded: 23835, margin: 2048 },
   'youtube-shield.js': { recorded: 11145, margin: 1024 },

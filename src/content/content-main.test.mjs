@@ -48,7 +48,8 @@ async function moduleBody() {
 /** Records every call the engine receives, so ordering can be asserted. */
 class FakeEngine {
   static instances = [];
-  constructor() {
+  constructor(options) {
+    this.options = options;
     this.calls = [];
     this.rules = null;
     FakeEngine.instances.push(this);
@@ -415,6 +416,47 @@ test('a page with no procedural rules still short-circuits (§5.20 didn\'t re-br
   });
   await run(env);
   assert.equal(FakeEngine.instances.length, 0);
+});
+
+// ---------------------------------------------------------------------------
+// `attributeHides` — the engine is told the attribute it hides by when the
+// worker's reply names one, which it does only for a document whose token
+// rule it has inserted.
+// ---------------------------------------------------------------------------
+
+test('attributeHides: the token in a reply that says the sheet is in reaches the engine', async () => {
+  const env = makeEnv({
+    hostname: 'example.test',
+    initRes: {
+      isAllowed: false,
+      earlyCssApplied: true,
+      hideToken: 'k4x9q2m7ab',
+      rules: { generic: [], domainSpecific: ['div:has-text(Ad)'], exceptions: [] },
+    },
+  });
+  await run(env);
+  assert.equal(FakeEngine.instances.length, 1);
+  // Prior code: the engine is constructed with nothing, and hides inline.
+  // (The options object is made in the page's realm: compared by its parts.)
+  assert.deepEqual(Object.keys(FakeEngine.instances[0].options), ['hideToken']);
+  assert.equal(FakeEngine.instances[0].options.hideToken, 'k4x9q2m7ab');
+});
+
+test('attributeHides: the engine is given the token the reply names, and none when it names none', async () => {
+  const rules = { generic: [], domainSpecific: ['div:has-text(Ad)'], exceptions: [] };
+  for (const [reply, expected] of [
+    [{ isAllowed: false, rules }, null],                                           // the flag off: no such field
+    [{ isAllowed: false, earlyCssApplied: true, rules }, null],                    // nothing was inserted for a token
+    // The worker names a token when the insertion of its rule was fulfilled,
+    // which is not the same insertion as the sheet's: it is passed on as told.
+    [{ isAllowed: false, earlyCssApplied: false, hideToken: 'k4x9q2m7ab', rules }, 'k4x9q2m7ab'],
+    [{ isAllowed: false, hideToken: 'k4x9q2m7ab', rules }, 'k4x9q2m7ab'],
+  ]) {
+    const env = makeEnv({ hostname: 'example.test', initRes: reply });
+    await run(env);
+    assert.equal(FakeEngine.instances.length, 1);
+    assert.equal(FakeEngine.instances[0].options?.hideToken ?? null, expected, JSON.stringify(reply));
+  }
 });
 
 // ---------------------------------------------------------------------------

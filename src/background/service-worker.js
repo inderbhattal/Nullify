@@ -673,6 +673,11 @@ const FEATURE_DEFAULTS = Object.freeze({
   // the procedural engine no longer applies it as inline styles
   // (./style-rules.js). OFF for the release that introduces it.
   declarativeStyleRules: false,
+  // Cosmetic stealth, part 2 — the procedural engine hides an element by
+  // setting an attribute whose name is drawn per document, and the rule that
+  // answers to it rides in the user-origin sheet (`injectEarlyCss`), instead
+  // of writing an inline style. OFF for the release that introduces it.
+  attributeHides: false,
 });
 let cachedFeatureFlags = { ...FEATURE_DEFAULTS };
 // The stored object as read, before defaults are applied: the only place that
@@ -7048,6 +7053,19 @@ async function handleMessage(message, sender) {
       if (earlyCssApplied !== null) {
         responseData.earlyCssApplied = earlyCssApplied;
       }
+      // `attributeHides` — the name this document's engine hides by. Told
+      // only from the record of this document's own token insertion, which
+      // is made when Chrome has fulfilled it: the rule that answers to the
+      // name is then in the document, whatever became of the sheet. Every
+      // other reply says nothing, and the engine then hides with an inline
+      // style as it always has.
+      if (isFeatureEnabled('attributeHides')) {
+        const hideToken = hideTokenOf(senderDocumentId(sender));
+        if (hideToken !== null) {
+          responseData.hideToken = hideToken;
+          hideTokenCounts.told += 1;
+        }
+      }
 
       // Present only under the flag, so with it off the reply is byte-for-byte
       // what it was. Always a string: empty means "nothing to run here".
@@ -7363,6 +7381,11 @@ async function handleMessage(message, sender) {
           other: { ...earlySheetsHandedOver.other },
           joins: earlySheetJoins,
         },
+        // `attributeHides` — insertions of a document's token rule that
+        // Chrome fulfilled and refused, and how many replies told a token.
+        // Those insertions name a document; `refused` is where a browser run
+        // sees whether Chrome takes that for every kind of frame.
+        hideTokens: { ...hideTokenCounts },
       };
     }
     case 'CLEAR_ERROR_REPORT': {
@@ -7937,9 +7960,33 @@ function isEarlyCssApplied(documentId) {
   return documentId !== null && earlyCssDocuments.has(documentId);
 }
 
+// `attributeHides` — documentId -> { tabId, token }, for every document whose
+// token rule was inserted and the insertion fulfilled (see `injectEarlyCss`).
+// Bounded like the record of sheets; losing an entry costs that document's
+// engine the token, and it then hides with an inline style.
+const hideTokens = new Map();
+// For GET_ERROR_REPORT: insertions of a token's rule that Chrome fulfilled and
+// refused, and replies that told a document its token.
+const hideTokenCounts = { inserted: 0, refused: 0, told: 0 };
+
+/** The attribute name whose rule is in this document, or null. */
+function hideTokenOf(documentId) {
+  return (documentId === null ? undefined : hideTokens.get(documentId))?.token ?? null;
+}
+
+function recordHideToken(tabId, documentId, token) {
+  if (!hideTokens.has(documentId) && hideTokens.size >= MAX_EARLY_CSS_FRAMES) {
+    hideTokens.delete(hideTokens.keys().next().value);
+  }
+  hideTokens.set(documentId, { tabId, token });
+}
+
 function clearEarlyCssForTab(tabId) {
   for (const [documentId, record] of earlyCssDocuments) {
     if (record.tabId === tabId) earlyCssDocuments.delete(documentId);
+  }
+  for (const [documentId, record] of hideTokens) {
+    if (record.tabId === tabId) hideTokens.delete(documentId);
   }
   // Insertions that are still out for the tab: nobody will ask about them.
   for (const [documentId, pending] of earlyCssPending) {
@@ -8051,6 +8098,70 @@ const earlySheetsHandedOver = {
   other: { inserted: 0, refused: 0, bytes: 0 },
 };
 
+// ---------------------------------------------------------------------------
+// `attributeHides` — hiding by an attribute instead of an inline style.
+//
+// The procedural engine hides an element by writing `display: none
+// !important` onto it. The page can read that (`getAttribute('style')`, a
+// `style` mutation record) and take it off again, after which the engine
+// never looks at the element a second time. With the flag on the engine sets
+// an attribute instead, and the rule that hides whatever carries it is where
+// a page can neither read nor override it: a user-origin sheet of its own,
+// inserted below beside the early sheet.
+//
+// Its own insertion, and not a line of the early sheet, for two reasons. The
+// early sheet is text the worker did not write; a rule at its end is only a
+// rule if everything before it ended where it should, and "inserted" says
+// nothing about that. And the early sheet stays the same text from frame to
+// frame, which is what lets it be kept (`earlySheetText`).
+//
+// The attribute's name is drawn here, once per document, and is only ever
+// given to the document whose token insertion Chrome fulfilled (see
+// GET_INIT_DATA): a name with no rule behind it would hide nothing. It is not a secret, since
+// a page can read it off any element the engine has hidden. What it buys is
+// that no two documents share one, so there is no name to probe for.
+// ---------------------------------------------------------------------------
+const HIDE_TOKEN_FIRST = 'abcdefghijklmnopqrstuvwxyz';
+const HIDE_TOKEN_SECOND = '0123456789';
+const HIDE_TOKEN_REST = HIDE_TOKEN_FIRST + HIDE_TOKEN_SECOND;
+
+/**
+ * Ten characters, `[a-z][0-9][a-z0-9]{8}`. A letter first, so that it is an
+ * attribute name and a CSS identifier as it stands. A digit second, so that it
+ * can never spell an attribute a browser acts on (`spellcheck`, `onkeypress`):
+ * none of those has a digit there.
+ */
+function drawHideToken() {
+  const random = crypto.getRandomValues(new Uint8Array(10));
+  let token = HIDE_TOKEN_FIRST[random[0] % HIDE_TOKEN_FIRST.length]
+    + HIDE_TOKEN_SECOND[random[1] % HIDE_TOKEN_SECOND.length];
+  for (let i = 2; i < random.length; i++) token += HIDE_TOKEN_REST[random[i] % HIDE_TOKEN_REST.length];
+  return token;
+}
+
+// The last step of a rule that acts on its element and hides nothing.
+const PROCEDURAL_STEPS_THAT_DO_NOT_HIDE = new Set(['remove', 'remove-attr', 'remove-class', 'style']);
+
+/**
+ * Can this procedural rule make the engine hide an element? Every rule can,
+ * except one that ends by taking something away or restyling (the engine's
+ * `ACTION_OPS`, and `:style()`, after which it does not hide). In doubt the
+ * answer is yes: a token nobody uses costs forty bytes of sheet.
+ */
+function proceduralRuleCanHide(rule) {
+  const plan = Array.isArray(rule?.plan) ? rule.plan : null;
+  const last = plan?.[plan.length - 1];
+  return !(last?.type === 'op' && PROCEDURAL_STEPS_THAT_DO_NOT_HIDE.has(String(last.op).toLowerCase()));
+}
+
+/** Will the engine of a frame on `hostname`, given `bundle`, have anything to hide? */
+function frameHidesProcedurally(hostname, bundle) {
+  if ((bundle.rules?.domainSpecific || []).some(proceduralRuleCanHide)) return true;
+  // The generic procedural rules travel in the reply under the same condition.
+  return !shouldSkipGenericCosmeticForHostname(hostname, cachedGenericCosmeticExcludedDomains)
+    && cachedGenericProceduralRules.some(proceduralRuleCanHide);
+}
+
 async function performEarlyInjection(tabId, frameId, urlStr, documentId = null, frameType = undefined) {
   if (documentId === null) {
     // No document to speak for: inserted all the same, recorded for no one.
@@ -8115,6 +8226,17 @@ async function injectEarlyCss(tabId, frameId, urlStr, documentId, frameType) {
   const styleCss = bundle.sheet ? bundle.sheet.styleCss : null;
   const cssText = sheet.text;
 
+  // `attributeHides` — the attribute this document's engine will hide by.
+  // Only for a document that can be named, and only where the engine has
+  // something to hide: every other frame costs what it always cost. A
+  // document that commits a second time (it came back from the back/forward
+  // cache, or was prerendered and is now shown) keeps the token it has: its
+  // engine was told that one, and is not asked again.
+  const hideToken = documentId !== null && isFeatureEnabled('attributeHides') && frameHidesProcedurally(hostname, bundle)
+    ? (hideTokenOf(documentId) ?? drawHideToken())
+    : null;
+
+  let sheetInsertion = null;
   if (cssText) {
     // Told apart by what the commit says its frame is; a commit that does not
     // say (before Chrome 106, and the tests' own) is the top when its frame is 0.
@@ -8127,7 +8249,7 @@ async function injectEarlyCss(tabId, frameId, urlStr, documentId, frameType) {
     // only on the fulfilled path. An awaited `.catch(() => {})` resolves for
     // a failed injection too, and a record placed after it would report
     // `true` for a frame that has no CSS.
-    await chrome.scripting.insertCSS({
+    sheetInsertion = chrome.scripting.insertCSS({
       target: { tabId, frameIds: [frameId] },
       css: cssText,
       origin: 'USER',
@@ -8136,6 +8258,27 @@ async function injectEarlyCss(tabId, frameId, urlStr, documentId, frameType) {
       () => { handedOver.refused += 1; }
     );
   }
+  let tokenInsertion = null;
+  if (hideToken !== null) {
+    // The token's rule, alone, into the document by its id and not into the
+    // frame: the token is told to this document, and by frame "fulfilled"
+    // would mean the rule is in whatever document the frame shows by then.
+    // That Chrome refuses an insertion for a document that is gone is what
+    // its documentation says of `documentIds`; no browser run has shown it
+    // here, and `hideTokens.refused` in GET_ERROR_REPORT is where one would.
+    tokenInsertion = chrome.scripting.insertCSS({
+      target: { tabId, documentIds: [documentId] },
+      css: `[${hideToken}]{display:none!important}`,
+      origin: 'USER',
+    }).then(
+      () => { hideTokenCounts.inserted += 1; recordHideToken(tabId, documentId, hideToken); },
+      () => { hideTokenCounts.refused += 1; }
+    );
+  }
+  // Both are out before either is waited for. Without the flag there is one,
+  // awaited where it always was.
+  if (sheetInsertion) await sheetInsertion;
+  if (tokenInsertion) await tokenInsertion;
 }
 
 /**

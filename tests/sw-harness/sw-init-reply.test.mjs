@@ -26,7 +26,7 @@ import { loadServiceWorker, samplePackagedSources } from './sw-loader.mjs';
 // Every field the content script reads (src/content/content-main.js `main`,
 // and `resolvePageRules`, which it hands the reply to).
 const READ_BY_THE_PAGE = [
-  'isAllowed', 'cssText', 'earlyCssApplied', 'scriptlets',
+  'isAllowed', 'cssText', 'earlyCssApplied', 'hideToken', 'scriptlets',
   'cosmeticRules', 'cosmeticRulesBinary', 'genericProceduralRules',
 ];
 const PAGE = 'https://example.com/';
@@ -86,7 +86,7 @@ test('the fields the reply is limited to are the ones the content script reads',
   // ...and every other place the reply goes.
   assert.equal(main.match(/\binitRes\b(?!\??\.)/g).length, 4,
     'the declaration, the assignment, one destructuring and one hand-over to resolvePageRules');
-  assert.match(main, /const \{ isAllowed, cssText, earlyCssApplied \} = initRes \|\| \{\};/);
+  assert.match(main, /const \{ isAllowed, cssText, earlyCssApplied, hideToken \} = initRes \|\| \{\};/);
   assert.match(main, /const finalRules = resolvePageRules\(initRes\);/);
   assert.match(transport, /const \{\s*cosmeticRules,\s*cosmeticRulesBinary,\s*genericProceduralRules,\s*\} = response \|\| \{\};/);
   // And the sheet is only ever used behind this test.

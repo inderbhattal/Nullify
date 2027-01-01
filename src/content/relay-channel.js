@@ -15,27 +15,51 @@
  *     string.
  *
  * `deliver()` reports whether a boot took the specs. When it did not — no
- * boot in this frame, or one that could not read them — the content script
- * asks the worker to inject the way it always has.
+ * boot in this frame, one that could not read them, or a page that has since
+ * erased every listener on the document — the content script asks the worker
+ * to inject the way it always has.
+ *
+ * Before that, a boot may already have run some of the frame's specs from a
+ * table. It says which, on a name derived from ours, and `ranEarly()` hands
+ * that on so the worker's injection can leave them out.
  */
 
-import { GREETING, RELAY_HOOK, ROLE_BOOT, ROLE_RELAY, partnerName, randomChannelName } from '../shared/scriptlet-channel.js';
+import {
+  EARLY_RUN_MAX_CHARS, EARLY_RUN_MAX_ENTRIES, GREETING, RELAY_HOOK, ROLE_BOOT, ROLE_RELAY,
+  earlyNoticeName, partnerName, randomChannelName,
+} from '../shared/scriptlet-channel.js';
 
 /**
  * Greet the boot and wait for it within `document_start`.
  *
  * @param {object} env This world's global.
- * @returns {{ deliver: (payload: string) => boolean }}
+ * @returns {{ deliver: (payload: string) => boolean, ranEarly: () => string[]|null }}
  */
 export function startRelay(env) {
   const doc = env.document;
   const own = randomChannelName(env.crypto);
+  const noticeName = earlyNoticeName(own);
   const CustomEventCtor = env.CustomEvent;
 
   let heard = false;
   let spent = false;
   let listening = false;
   let observer = null;
+  // What a boot says it ran from tables, each as the table delivered it.
+  const early = [];
+  let earlyChars = 0;
+  let earlyUnknown = false;
+
+  function onNotice(event) {
+    const payload = event.detail;
+    if (typeof payload !== 'string') return;
+    if (early.length >= EARLY_RUN_MAX_ENTRIES || earlyChars + payload.length > EARLY_RUN_MAX_CHARS) {
+      earlyUnknown = true; // more than this carries: say so rather than guess
+      return;
+    }
+    early.push(payload);
+    earlyChars += payload.length;
+  }
 
   const stopListening = () => {
     if (!listening) return;
@@ -48,13 +72,19 @@ export function startRelay(env) {
   };
 
   const greet = () => {
+    // A boot that hears this may run what tables left with it, and report it,
+    // while the greeting is still being dispatched: listen for that first.
+    doc.addEventListener(noticeName, onNotice);
     const cancelled = doc.dispatchEvent(
       new CustomEventCtor(GREETING, { detail: `${ROLE_RELAY}:${own}`, cancelable: true })
     ) === false;
     if (cancelled) {
-      // A boot took our name: it will accept the delivery on it.
+      // A boot took our name: it will accept the delivery on it, and until
+      // then tells us on `noticeName` what it runs.
       heard = true;
       stopListening();
+    } else {
+      doc.removeEventListener(noticeName, onNotice); // nobody there to tell us anything
     }
   };
 
@@ -84,11 +114,21 @@ export function startRelay(env) {
      * @returns {boolean} true only when a boot took it
      */
     deliver(payload) {
-      // Whatever happens next, nothing can meet us any more.
+      // Whatever happens next, nothing can meet us any more. A table runs only
+      // inside document_start, so nothing more is reported either.
       stopListening();
+      doc.removeEventListener(noticeName, onNotice);
       if (typeof payload !== 'string' || payload === '' || !heard || spent) return false;
       spent = true;
       return doc.dispatchEvent(new CustomEventCtor(own, { detail: payload, cancelable: true })) === false;
+    },
+    /**
+     * What a boot reported running from tables before the hand-over, each
+     * entry a JSON list of `[name, args]` pairs.
+     * @returns {string[]|null} null when it was more than a relay carries
+     */
+    ranEarly() {
+      return earlyUnknown ? null : early.slice();
     },
   };
 }
@@ -96,7 +136,9 @@ export function startRelay(env) {
 /**
  * Start the relay and leave the content script one way to reach it: a
  * non-enumerable function on this world's global, which removes itself when
- * called. The page's world cannot see it. If the relay cannot start, no hook
+ * called. It answers `true` when a boot took the specs, and otherwise
+ * `{ ran }`: what a boot had already run from tables (null if that is not
+ * known). The page's world cannot see it. If the relay cannot start, no hook
  * is left, and the content script reports the specs undelivered.
  *
  * @param {object} env This world's global.
@@ -114,7 +156,8 @@ export function installRelayHook(env) {
     writable: false,
     value: (payload) => {
       delete env[RELAY_HOOK];
-      return relay.deliver(payload);
+      if (relay.deliver(payload)) return true;
+      return { ran: relay.ranEarly() };
     },
   });
 }

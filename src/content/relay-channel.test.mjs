@@ -12,7 +12,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { makeDocument, makeWorld, settle } from '../../tests/helpers/fake-worlds.mjs';
-import { GREETING, RELAY_HOOK, ROLE_BOOT, ROLE_RELAY, ROLE_TABLE, encodeScriptletSpecs } from '../shared/scriptlet-channel.js';
+import {
+  EARLY_RUN_MAX_CHARS, EARLY_RUN_MAX_ENTRIES, GREETING, RELAY_HOOK, ROLE_BOOT, ROLE_RELAY, ROLE_TABLE,
+  earlyNoticeName, encodeScriptletSpecs,
+} from '../shared/scriptlet-channel.js';
 import { startBoot } from '../scriptlets/boot-channel.js';
 import { installRelayHook, startRelay } from './relay-channel.js';
 
@@ -55,8 +58,9 @@ for (const order of ['boot first', 'relay first']) {
     // until the parser touches the document.
     assert.equal(page.listenerCount(GREETING), 1, 'the boot\'s, still open to the rest of the batch');
     assert.equal(page.observerCount(), 1, 'and bounded by the boot\'s observer alone');
-    const channel = page.listenedTypes().find((type) => type !== GREETING);
+    const channel = page.listenedTypes().find((type) => /^[0-9a-f]{32}$/.test(type));
     assert.match(channel, /^[0-9a-f]{32}$/, 'the relay\'s random name');
+    const names = [earlyNoticeName(channel), channel]; // the relay's ear for what ran early, the boot's for the delivery
     for (const event of page.dispatched) {
       assert.equal(event.type, GREETING, 'greetings only: there is no answer event');
       assert.equal(typeof event.detail, 'string', 'only strings cross the world boundary');
@@ -66,7 +70,7 @@ for (const order of ['boot first', 'relay first']) {
 
     page.mutate(); // the parser inserts <head>
     await settle();
-    assert.deepEqual(page.listenedTypes(), [channel], 'before the page\'s first script only the random name is left');
+    assert.deepEqual(page.listenedTypes(), names, 'before the page\'s first script only the random name is left');
     assert.equal(page.observerCount(), 0);
 
     const before = page.dispatched.length;
@@ -81,7 +85,8 @@ for (const order of ['boot first', 'relay first']) {
     const { ran, relay } = bothIn(page, order);
     page.mutate();
     await settle();
-    const [channel] = page.listenedTypes();
+    const channel = page.listenedTypes().find((type) => /^[0-9a-f]{32}$/.test(type));
+    const names = [earlyNoticeName(channel), channel];
 
     // The page's scripts are running. It knows GREETING and every role; it
     // does not know the channel.
@@ -96,7 +101,7 @@ for (const order of ['boot first', 'relay first']) {
       'and a delivery on a name the page chose runs nothing');
     assert.equal(rawDispatch(page.doc, new CustomEvent(GREETING, { detail: PAYLOAD, cancelable: true })), true);
     assert.deepEqual(ran, []);
-    assert.deepEqual(page.listenedTypes(), [channel], 'the channel did not move, and nothing new is listening');
+    assert.deepEqual(page.listenedTypes(), names, 'the channel did not move, and nothing new is listening');
     assert.deepEqual(overheard.filter((detail) => /^[brt]:/.test(String(detail)) && !String(detail).endsWith(FORGED)), [],
       'the forged greetings provoked no greeting of ours');
 
@@ -182,6 +187,113 @@ test('a boot that cannot read the delivery leaves it unacknowledged', () => {
   const relay = startRelay(makeWorld(page));
   assert.equal(relay.deliver('not json'), false, 'so the worker is asked to inject instead');
   assert.deepEqual(ran, []);
+});
+
+// ---------------------------------------------------------------------------
+// What ran before the hand-over
+// ---------------------------------------------------------------------------
+
+const TABLE = 'b2'.repeat(16);
+const TABLE_PAYLOAD = '[["aopr",["_sp_"]]]';
+/** A table, scripted: greet, and deliver when the boot has taken the greeting. */
+function tableDelivers(page, name = TABLE, text = TABLE_PAYLOAD) {
+  if (rawDispatch(page.doc, greeting(ROLE_TABLE, name)) !== false) return false;
+  return rawDispatch(page.doc, new CustomEvent(name, { detail: text, cancelable: true })) === false;
+}
+const relayNameIn = (page) => page.dispatched.find((event) => /^r:/.test(event.detail)).detail.slice(2);
+
+for (const order of ['boot first', 'relay first']) {
+  test(`the relay is told what a table ran, and hands it back when its delivery is not taken (${order})`, () => {
+    const page = makeDocument();
+    const { ran, relay } = bothIn(page, order);
+    assert.equal(tableDelivers(page), true);
+    assert.deepEqual(ran, [['aopr', ['_sp_']]], 'run at document_start, with the relay heard');
+    assert.deepEqual(relay.ranEarly(), [TABLE_PAYLOAD]);
+
+    // The page calls document.open() before the worker has answered.
+    page.eraseListeners();
+    assert.equal(relay.deliver(PAYLOAD), false, 'nobody is left to take it');
+    assert.deepEqual(relay.ranEarly(), [TABLE_PAYLOAD], 'so the worker is told what to leave out');
+    assert.deepEqual(ran, [['aopr', ['_sp_']]]);
+  });
+}
+
+test('a table that delivered before the relay loaded is reported when the boot hears the relay', () => {
+  const page = makeDocument();
+  const ran = bootIn(page);
+  assert.equal(tableDelivers(page), true, 'taken and held');
+  assert.deepEqual(ran, []);
+  const relay = startRelay(makeWorld(page));
+  assert.deepEqual(ran, [['aopr', ['_sp_']]]);
+  assert.deepEqual(relay.ranEarly(), [TABLE_PAYLOAD], 'reported while the relay\'s own greeting was being dispatched');
+});
+
+test('the hook answers true when a boot took the specs, and otherwise says what had already run', () => {
+  const taken = makeDocument();
+  bootIn(taken);
+  const first = makeWorld(taken);
+  installRelayHook(first);
+  tableDelivers(taken);
+  assert.equal(first[RELAY_HOOK](PAYLOAD), true);
+
+  const erased = makeDocument();
+  bootIn(erased);
+  const second = makeWorld(erased);
+  installRelayHook(second);
+  tableDelivers(erased);
+  erased.eraseListeners();
+  assert.deepEqual(second[RELAY_HOOK](PAYLOAD), { ran: [TABLE_PAYLOAD] });
+
+  const alone = makeDocument();
+  const third = makeWorld(alone);
+  installRelayHook(third);
+  assert.deepEqual(third[RELAY_HOOK](PAYLOAD), { ran: [] }, 'no boot: nothing ran, the worker injects it all');
+});
+
+test('a relay carries a bounded report, and says so when it was told more', () => {
+  const tell = (page, to, detail) => rawDispatch(page.doc, new CustomEvent(earlyNoticeName(to), { detail }));
+
+  const byCount = makeDocument();
+  const one = bothIn(byCount, 'boot first').relay;
+  const name = relayNameIn(byCount);
+  tell(byCount, name, { not: 'a string' });
+  tell(byCount, FORGED, TABLE_PAYLOAD);
+  assert.deepEqual(one.ranEarly(), [], 'only strings, and only on its own name');
+  for (let i = 0; i < EARLY_RUN_MAX_ENTRIES; i++) tell(byCount, name, TABLE_PAYLOAD);
+  assert.equal(one.ranEarly().length, EARLY_RUN_MAX_ENTRIES);
+  tell(byCount, name, TABLE_PAYLOAD);
+  assert.equal(one.ranEarly(), null, 'one more than it carries: unknown, not a shorter list');
+
+  const bySize = makeDocument();
+  const two = bothIn(bySize, 'relay first').relay;
+  tell(bySize, relayNameIn(bySize), `["${'x'.repeat(EARLY_RUN_MAX_CHARS)}"]`);
+  assert.equal(two.ranEarly(), null);
+
+  const throughHook = makeDocument();
+  bootIn(throughHook);
+  const world = makeWorld(throughHook);
+  installRelayHook(world);
+  for (let i = 0; i <= EARLY_RUN_MAX_ENTRIES; i++) tell(throughHook, relayNameIn(throughHook), TABLE_PAYLOAD);
+  throughHook.eraseListeners();
+  assert.deepEqual(world[RELAY_HOOK](PAYLOAD), { ran: null });
+});
+
+test('a relay no boot has heard listens for no report', () => {
+  const page = makeDocument();
+  const relay = startRelay(makeWorld(page));
+  const name = relayNameIn(page);
+  assert.deepEqual(page.listenedTypes(), [GREETING], 'only the wait for a boot');
+  rawDispatch(page.doc, new CustomEvent(earlyNoticeName(name), { detail: TABLE_PAYLOAD }));
+  assert.deepEqual(relay.ranEarly(), [], 'nothing can have run early where no boot heard a relay');
+});
+
+test('after the hand-over the relay listens for nothing', () => {
+  const page = makeDocument();
+  const { relay } = bothIn(page, 'boot first');
+  const name = relayNameIn(page);
+  assert.ok(page.listenedTypes().includes(earlyNoticeName(name)), 'until then it can be told what ran');
+  relay.deliver(PAYLOAD);
+  assert.deepEqual(page.listenedTypes().filter((type) => type.startsWith(name)), []);
 });
 
 test('one delivery per document, and only a string is ever sent', () => {

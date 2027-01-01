@@ -84,6 +84,75 @@ async function life(previous, seed) {
 const done = ({ hooks, teardown }) => { hooks.cancelPendingStatsPersistForTest(); teardown(); };
 
 // ---------------------------------------------------------------------------
+// The fallback after a table has run
+// ---------------------------------------------------------------------------
+
+test('the fallback leaves out exactly what the frame\'s boot says it ran', async () => {
+  const loaded = await life(null, FLAG_ON);
+  const { chrome } = loaded;
+  const injections = scriptPageAnswers(chrome);
+
+  // The tables ran noeval and aopr at document_start; then the page called
+  // document.open() and the relay's delivery found nobody.
+  const reply = await undelivered(chrome, {
+    hostname: 'example.com',
+    ran: ['[["noeval",[]]]', '[["aopr",["_sp_"]]]'],
+  });
+  assert.deepEqual(reply, { ok: true });
+  assert.deepEqual(injected(injections), [[{ name: 'set-constant', args: ['adsEnabled', 'false'] }]],
+    'the one spec that had not run, once');
+  done(loaded);
+});
+
+test('everything ran early: the fallback injects nothing at all', async () => {
+  const loaded = await life(null, FLAG_ON);
+  const injections = scriptPageAnswers(loaded.chrome);
+  const all = '[["noeval",[]],["set-constant",["adsEnabled","false"]],["aopr",["_sp_"]]]';
+  assert.deepEqual(await undelivered(loaded.chrome, { hostname: 'example.com', ran: [all] }), { ok: true });
+  assert.equal(injections.length, 0, 'not even the bundle is loaded');
+  done(loaded);
+});
+
+test('a report that does not know what ran: nothing is injected, rather than something twice', async () => {
+  const loaded = await life(null, FLAG_ON);
+  const injections = scriptPageAnswers(loaded.chrome);
+  assert.deepEqual(await undelivered(loaded.chrome, { hostname: 'example.com', ranUnknown: true }), { ok: true });
+  assert.equal(injections.length, 0);
+  done(loaded);
+});
+
+test('what a renderer says ran can only take specs away: it adds nothing and names no other frame', async () => {
+  const loaded = await life(null, FLAG_ON);
+  const { chrome } = loaded;
+  const workerList = [
+    { name: 'noeval', args: [] },
+    { name: 'set-constant', args: ['adsEnabled', 'false'] },
+    { name: 'aopr', args: ['_sp_'] },
+  ];
+  const hostile = [
+    ['[["trusted-set-constant",["x","1"]],["noeval",["extra"]]]'], // specs the worker never listed
+    ['not json', '{"name":"noeval"}', '[["noeval"]]', '[[7,[]]]', '[null]'], // nothing readable
+    [{ name: 'noeval', args: [] }, 7, null], // not strings
+    Array.from({ length: 33 }, () => '[["noeval",[]]]'), // more entries than a relay carries
+    [`[["${'x'.repeat(262144)}",[]]]`], // more text than a relay carries
+    'noeval',
+    { 0: '[["noeval",[]]]', length: 1 },
+  ];
+  for (const ran of hostile) {
+    const injections = scriptPageAnswers(chrome);
+    assert.deepEqual(await undelivered(chrome, { hostname: 'example.com', ran }), { ok: true });
+    assert.deepEqual(injected(injections), [workerList], `the worker's own list, whole: ${JSON.stringify(ran).slice(0, 60)}`);
+    for (const injection of injections) assert.deepEqual(injection.target, { tabId: 7, frameIds: [0] });
+  }
+
+  // The only effect a well-formed list has is fewer specs in the sender's own frame.
+  const injections = scriptPageAnswers(chrome);
+  await undelivered(chrome, { hostname: 'example.com', ran: ['[["noeval",[]],["trusted-set-constant",["x","1"]]]'] });
+  assert.deepEqual(injected(injections), [workerList.slice(1)]);
+  done(loaded);
+});
+
+// ---------------------------------------------------------------------------
 // What the injection hands the page
 // ---------------------------------------------------------------------------
 

@@ -88,7 +88,9 @@ import {
 import { createYouTubeShieldSync } from './youtube-shield-sync.js';
 import { createScriptletRegistration } from './scriptlet-registration.js';
 import { compileScriptletTables } from './scriptlet-tables.js';
-import { encodeScriptletSpecs } from '../shared/scriptlet-channel.js';
+import {
+  EARLY_RUN_MAX_CHARS, EARLY_RUN_MAX_ENTRIES, encodeScriptletSpec, encodeScriptletSpecs,
+} from '../shared/scriptlet-channel.js';
 import { KNOWN_SCRIPTLET_NAMES } from '../shared/scriptlet-names.js';
 import { buildPersonas, detectChromeMajor } from '../shared/personas.js';
 import {
@@ -4921,6 +4923,43 @@ function knownScriptletsOnly(specs, { count }) {
 }
 
 /**
+ * `docStartScriptlets` — the specs a frame's boot reports having run from
+ * tables, out of a SCRIPTLETS_UNDELIVERED message. Everything here is
+ * renderer-supplied: each entry must be a string holding a JSON list of
+ * `[name, args]` pairs, within the bounds a relay keeps to. Anything else is
+ * read as "nothing ran", which is what a frame with no boot reports.
+ *
+ * @returns {Set<string>|null} encoded specs to leave out of the injection;
+ *   null when the report says it is not known what ran
+ */
+function earlyRunFromReport(payload) {
+  if (payload?.ranUnknown === true) return null;
+  const ran = new Set();
+  const told = payload?.ran;
+  if (!Array.isArray(told) || told.length > EARLY_RUN_MAX_ENTRIES) return ran;
+  let chars = 0;
+  for (const text of told) {
+    if (typeof text !== 'string') return ran;
+    chars += text.length;
+  }
+  if (chars > EARLY_RUN_MAX_CHARS) return ran;
+  for (const text of told) {
+    let pairs;
+    try {
+      pairs = JSON.parse(text);
+    } catch {
+      continue;
+    }
+    if (!Array.isArray(pairs)) continue;
+    for (const pair of pairs) {
+      if (!Array.isArray(pair) || typeof pair[0] !== 'string' || !Array.isArray(pair[1])) continue;
+      ran.add(encodeScriptletSpec({ name: pair[0], args: pair[1] }));
+    }
+  }
+  return ran;
+}
+
+/**
  * Inject scriptlets into a tab/frame via chrome.scripting.executeScript
  * in the MAIN world — this allows intercepting window-level properties.
  *
@@ -5703,7 +5742,14 @@ async function handleMessage(message, sender) {
       // recomputed here: nothing in the payload is run. With the flag off this
       // same injection is what GET_INIT_DATA performs for any content script
       // that asks, so a hostile renderer gains no capability it did not have.
+      //
+      // `payload.ran` is what the frame's boot says it had already run from
+      // tables. Those specs are left out, by their encoded form; the list can
+      // take specs away from the injection and can add nothing to it.
       if (!isFeatureEnabled('docStartScriptlets') || !sender.tab?.id) return { ok: false };
+      const ranEarly = earlyRunFromReport(payload);
+      // Not known what ran: inject nothing rather than run a spec twice.
+      if (ranEarly === null) return { ok: true };
       const hostname = resolveRequestHostname(sender, payload?.hostname);
       const [isAllowed, settings, scriptletRules] = await Promise.all([
         isHostnameAllowedCached(hostname),
@@ -5716,7 +5762,7 @@ async function handleMessage(message, sender) {
       const scriptletsToRun = knownScriptletsOnly(
         frameScriptlets({ hostname, settings, isTopFrame: (sender.frameId || 0) === 0, scriptletRules }),
         { count: false }
-      );
+      ).filter((spec) => !ranEarly.has(encodeScriptletSpec(spec)));
       if (scriptletsToRun.length > 0) {
         await injectScriptlets(sender.tab.id, sender.frameId || 0, scriptletsToRun);
       }

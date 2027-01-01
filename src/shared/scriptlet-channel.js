@@ -25,6 +25,9 @@
  *   4. A table delivers at once. The relay delivers when the worker has
  *      answered. A delivery is one cancelable event whose `detail` is the specs
  *      as a JSON string; the boot cancels it as the receipt.
+ *   5. Whatever the boot runs from a table it reports, as delivered, to every
+ *      relay it has heard, on a name derived from that relay's own
+ *      (`earlyNoticeName`).
  *
  * Steps 1 to 3 happen inside the `document_start` batch, before the page has
  * run a line. Nobody listens for GREETING past the document's first DOM
@@ -33,11 +36,13 @@
  * reaches no one.
  *
  * A spec runs at most once per document, whichever way it arrives. The boot
- * runs a table's specs only once a relay has been heard: a frame with a relay
- * that met the boot never falls back to the worker's own injection, and the
- * relay's later, complete list is deduplicated against the table's by the one
- * dispatcher. Without a relay the table's specs are dropped unrun, and the
- * fallback runs the whole list once.
+ * runs a table's specs only once a relay has been heard, and tells that relay
+ * what it ran. The relay's later, complete list is deduplicated against the
+ * table's by the one dispatcher. If that delivery is not taken — the page
+ * called `document.open()` and every listener on the document is gone, say —
+ * the content script passes what the relay was told to the worker, and the
+ * worker's own injection leaves exactly those specs out. Without a relay the
+ * table's specs are dropped unrun, and the fallback runs the whole list once.
  *
  * Only strings cross a world boundary, and nothing here is derived from the
  * extension: this module is bundled into MAIN-world scripts, so it names
@@ -50,6 +55,23 @@ export const GREETING = 'c7b1e09f';
 export const ROLE_BOOT = 'b';
 export const ROLE_RELAY = 'r';
 export const ROLE_TABLE = 't';
+
+/**
+ * The event on which the boot tells a relay what it has run from tables. Named
+ * after the relay's own name, which only the two of them hold.
+ * @param {string} name the relay's name
+ */
+export function earlyNoticeName(name) {
+  return `${name}.`;
+}
+
+/**
+ * How much of "what ran early" a relay carries and the worker reads. A frame's
+ * whole list is a few kilobytes at most; past these the relay says it cannot
+ * know, and the worker then injects nothing rather than risk a second run.
+ */
+export const EARLY_RUN_MAX_ENTRIES = 32;
+export const EARLY_RUN_MAX_CHARS = 262144;
 
 /** The isolated-world property the relay leaves for the content script. */
 export const RELAY_HOOK = '__scriptletRelay';

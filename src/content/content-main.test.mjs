@@ -584,6 +584,32 @@ for (const [label, hook] of [
   });
 }
 
+test('docStart: what a boot had already run travels with the report, and nothing else does', async () => {
+  const ran = ['[["aopr",["_sp_"]]]', '[["noeval",[]]]'];
+  const env = makeEnv({ hostname: 'news.example', initRes: { isAllowed: false, scriptlets: SPEC_PAYLOAD } });
+  env.context[RELAY_HOOK] = () => ({ ran });
+  await run(env);
+  assert.equal(JSON.stringify(env.state.sent[1]),
+    `{"type":"SCRIPTLETS_UNDELIVERED","payload":{"hostname":"news.example","ran":${JSON.stringify(ran)}}}`,
+    'the worker is told what to leave out of its own injection');
+});
+
+test('docStart: a relay that lost count says so, and the report carries no list', async () => {
+  const env = makeEnv({ hostname: 'news.example', initRes: { isAllowed: false, scriptlets: SPEC_PAYLOAD } });
+  env.context[RELAY_HOOK] = () => ({ ran: null });
+  await run(env);
+  assert.equal(JSON.stringify(env.state.sent[1]),
+    '{"type":"SCRIPTLETS_UNDELIVERED","payload":{"hostname":"news.example","ranUnknown":true}}');
+});
+
+test('docStart: a relay with nothing to report leaves the message as it was', async () => {
+  const env = makeEnv({ hostname: 'news.example', initRes: { isAllowed: false, scriptlets: SPEC_PAYLOAD } });
+  env.context[RELAY_HOOK] = () => ({ ran: [] });
+  await run(env);
+  assert.equal(JSON.stringify(env.state.sent[1]),
+    '{"type":"SCRIPTLETS_UNDELIVERED","payload":{"hostname":"news.example"}}');
+});
+
 test('docStart: an allowlisted page hands nothing over, whatever the reply carries', async () => {
   const env = makeEnv({ hostname: 'news.example', initRes: { isAllowed: true, scriptlets: SPEC_PAYLOAD } });
   const hookCalls = [];

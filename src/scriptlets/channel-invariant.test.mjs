@@ -9,13 +9,17 @@
  * ran from a table and then again from that injection has run twice — two
  * clicks, a timer adjusted twice.
  *
- * The rule that prevents it lives in the boot: a table's specs run only once a
- * relay has been heard. This file plays every order in which the boot, the
- * relay and up to two tables can load, with each of them absent, with the
- * document's first mutation falling before, between or after them, and with
- * the worker's reply arriving at the end or straight after the relay; and
- * checks, every time, that each spec the worker lists for the frame ran
- * exactly once, and that nothing of ours is left listening on the fixed name.
+ * Two rules prevent it. The boot runs a table's specs only once a relay has
+ * been heard, and it tells that relay what it ran, so that when the relay's
+ * delivery is not taken the worker's injection can leave exactly those specs
+ * out. This file plays every order in which the boot, the relay and up to two
+ * tables can load, with each of them absent, with the document's first
+ * mutation falling before, between or after them, with the worker's reply
+ * arriving at the end or straight after the relay, with every listener on the
+ * document erased at any point (`document.open()`), and with a delivery the
+ * boot cannot read; and checks, every time, that each spec the worker lists
+ * for the frame ran exactly once, and that nothing of ours is left listening
+ * on the fixed name.
  *
  * Real code throughout: boot-channel.js, relay-channel.js, table-runtime.js
  * and two dispatchers from registry.js, one per bundle.
@@ -66,23 +70,32 @@ const tableJson = (specs) => JSON.stringify({
  * null: not until the page gets going). `replyAfterRelay` delivers the
  * worker's reply as soon as the relay has loaded instead of at the end.
  */
-async function play({ order, mutateBefore = null, replyAfterRelay = false }) {
+async function play({ order, mutateBefore = null, replyAfterRelay = false, eraseBefore = null, unreadable = false }) {
   const page = makeDocument();
   current = { page, counts: new Map() };
-  const main = { ...makeWorld(page), location: { hostname: HOST } }; // the boot's world, and the tables'
+  const main = makeWorld(page); // the boot's world: the page's own
+  const user = { ...makeWorld(page), location: { hostname: HOST } }; // the tables': the user-script world
   const bootRun = createDispatcher().run;
   const fallbackRun = createDispatcher().run; // the boot-key bundle has its own guard
   let relay = null;
   let taken = null;
 
-  // content-main.js, when the worker has answered.
+  // content-main.js when the worker has answered, and the worker's fallback:
+  // everything it lists for the frame except what the relay says already ran.
   const handOver = () => {
-    taken = relay !== null && relay.deliver(PAYLOAD) === true;
-    if (!taken) for (const spec of FULL) fallbackRun(spec.name, spec.args);
+    taken = relay !== null && relay.deliver(unreadable ? '{not json' : PAYLOAD) === true;
+    if (taken) return;
+    const told = relay === null ? [] : relay.ranEarly();
+    assert.notEqual(told, null, 'nothing here is large enough to overflow what a relay carries');
+    const ran = new Set(told.flatMap((text) => JSON.parse(text).map(([name, args]) => encodeScriptletSpec({ name, args }))));
+    for (const spec of FULL) {
+      if (!ran.has(encodeScriptletSpec(spec))) fallbackRun(spec.name, spec.args);
+    }
   };
 
   for (let i = 0; i < order.length; i++) {
     if (mutateBefore === i) page.mutate();
+    if (eraseBefore === i) page.eraseListeners();
     await settle(); // the microtask checkpoint between two scripts
     const party = order[i];
     if (party === 'B') {
@@ -94,12 +107,14 @@ async function play({ order, mutateBefore = null, replyAfterRelay = false }) {
         handOver();
       }
     } else {
-      Object.defineProperty(main, TABLE_HANDOFF, { value: tableJson(TABLES[party]), configurable: true });
-      startTable(main);
-      assert.equal(TABLE_HANDOFF in main, false, 'the hand-off is gone before the table\'s script returns');
+      Object.defineProperty(user, TABLE_HANDOFF, { value: tableJson(TABLES[party]), configurable: true });
+      startTable(user);
+      assert.equal(TABLE_HANDOFF in user, false, 'the hand-off is gone before the table\'s script returns');
+      assert.equal(TABLE_HANDOFF in main, false, 'and it was never in the page\'s world');
     }
   }
   if (mutateBefore === order.length) page.mutate();
+  if (eraseBefore === order.length) page.eraseListeners();
   await settle();
   const early = new Map(current.counts);
   if (taken === null) handOver();
@@ -164,6 +179,54 @@ test('every spec runs exactly once, whatever loads, in whatever order, wherever 
   }
   assert.ok(scenarios > 500, `played ${scenarios} scenarios`);
   assert.ok(onNewPath > 100, `${onNewPath} of them were served by the boot`);
+});
+
+test('the page erases every listener on the document, or the delivery cannot be read: still exactly once', async () => {
+  // `document.open()` and a late `document.write()` remove every listener on
+  // the document, the boot's included, so the relay's delivery finds nobody
+  // and the worker injects. What the boot ran from a table before that must
+  // not run again; what it did not run must run once.
+  let scenarios = 0;
+  let afterAnEarlyRun = 0;
+  for (const parties of subsets(['B', 'R', 'T1', 'T2'])) {
+    for (const order of permutations(parties)) {
+      const positions = [...order.map((_, index) => index), order.length];
+      for (const eraseBefore of [null, ...positions]) {
+        for (const unreadable of [false, true]) {
+          if (eraseBefore === null && !unreadable) continue; // the first test plays those
+          for (const mutateBefore of [null, order.length]) {
+            for (const replyAfterRelay of (order.includes('R') ? [false, true] : [false])) {
+              const where = `${order.join(' ') || '(nothing)'} | listeners erased before #${eraseBefore} | `
+                + `${unreadable ? 'unreadable delivery' : 'good delivery'} | first mutation before #${mutateBefore} | `
+                + `reply ${replyAfterRelay ? 'after relay' : 'last'}`;
+              const { page, counts, early, taken } = await play({ order, mutateBefore, replyAfterRelay, eraseBefore, unreadable });
+              scenarios += 1;
+              if (early.size > 0 && taken === false) afterAnEarlyRun += 1;
+
+              for (const spec of FULL) {
+                assert.equal(counts.get(label(spec)) || 0, 1, `${label(spec)} ran ${counts.get(label(spec)) || 0} times: ${where}`);
+              }
+              assert.ok(!page.listenedTypes().includes(GREETING), `still listening on the fixed name: ${where}`);
+              assert.equal(page.observerCount(), 0, `an observer is still connected: ${where}`);
+              if (unreadable) assert.equal(taken, false, `an unreadable delivery is never taken: ${where}`);
+            }
+          }
+        }
+      }
+    }
+  }
+  assert.ok(scenarios > 1000, `played ${scenarios} scenarios`);
+  assert.ok(afterAnEarlyRun > 50, `${afterAnEarlyRun} of them fell back after a table had already run`);
+});
+
+test('the fallback after an early run injects only what the boot did not run', async () => {
+  // Boot, relay and both tables meet; the tables run A, TOUCH and B at
+  // document_start. Then the page calls document.open() before the worker
+  // answers. Only LATE is left for the worker's injection.
+  const { counts, early, taken } = await play({ order: ['B', 'R', 'T1', 'T2'], eraseBefore: 4 });
+  assert.equal(taken, false);
+  for (const spec of [A, TOUCH, B]) assert.equal(early.get(label(spec)), 1, `${label(spec)} ran early`);
+  for (const spec of FULL) assert.equal(counts.get(label(spec)), 1, `${label(spec)} ran once in all`);
 });
 
 test('in an uninterrupted batch a table\'s specs run before the worker has answered, in every order', async () => {

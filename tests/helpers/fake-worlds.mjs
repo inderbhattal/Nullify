@@ -88,6 +88,16 @@ export function makeDocument() {
     listenedTypes: () => [...listeners].filter(([, set]) => set.size > 0).map(([type]) => type),
     dispatched,
     observerCount: () => observers.size,
+    /**
+     * What `document.open()` (or a late `document.write()`) does: every event
+     * listener on the document is gone, whoever added it. Observers stay.
+     */
+    eraseListeners() {
+      for (const [type, set] of listeners) {
+        for (const listener of set) EventTarget.prototype.removeEventListener.call(doc, type, listener);
+        set.clear();
+      }
+    },
     mutate(record = { type: 'childList' }) {
       for (const observer of observers) {
         observer.records.push(record);

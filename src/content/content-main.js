@@ -65,8 +65,10 @@ function injectStyle(id, cssText, append = false) {
  * flag is on (scriptlet-relay.js), has already met the MAIN-world boot and
  * left a one-shot hook in this world; the string goes through it untouched.
  * If there is no hook, or no boot took the string, the worker is told and
- * injects the way it always has. It recomputes the specs itself: the message
- * carries only the hostname GET_INIT_DATA was already sent.
+ * injects the way it always has. It recomputes the specs itself. The message
+ * carries the hostname GET_INIT_DATA was already sent and, when a boot had
+ * already run part of the list from a table, that part as the relay was told
+ * it: the worker leaves those specs out, and can do nothing else with them.
  *
  * With the flag off the reply has no `scriptlets` field and this returns at
  * its first line.
@@ -75,16 +77,23 @@ function handOverScriptlets(payload) {
   if (typeof payload !== 'string' || payload === '') return;
 
   let taken = false;
+  let ran = [];
   try {
     const relay = globalThis[RELAY_HOOK];
-    taken = typeof relay === 'function' && relay(payload) === true;
+    const answer = typeof relay === 'function' ? relay(payload) : false;
+    taken = answer === true;
+    if (!taken && answer !== null && typeof answer === 'object') ran = answer.ran;
   } catch {
     taken = false;
   }
   if (taken) return;
 
+  const report = { hostname };
+  if (ran === null) report.ranUnknown = true;
+  else if (Array.isArray(ran) && ran.length > 0) report.ran = ran;
+
   try {
-    Promise.resolve(chrome.runtime.sendMessage({ type: 'SCRIPTLETS_UNDELIVERED', payload: { hostname } }))
+    Promise.resolve(chrome.runtime.sendMessage({ type: 'SCRIPTLETS_UNDELIVERED', payload: report }))
       .catch(() => { /* SW asleep or context invalidated */ });
   } catch { /* same, thrown synchronously */ }
 }

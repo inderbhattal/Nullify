@@ -13,12 +13,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { makeDocument, makeWorld, settle } from '../../tests/helpers/fake-worlds.mjs';
-import { GREETING, ROLE_BOOT, ROLE_RELAY, ROLE_TABLE, partnerName } from '../shared/scriptlet-channel.js';
+import { GREETING, ROLE_BOOT, ROLE_RELAY, ROLE_TABLE, earlyNoticeName, partnerName } from '../shared/scriptlet-channel.js';
 import { realmMayBePrepared, startBoot } from './boot-channel.js';
 
 globalThis.window = globalThis;
 
 const RELAY = 'a1'.repeat(16);
+const RELAY_2 = 'd4'.repeat(16);
 const TABLE = 'b2'.repeat(16);
 const TABLE_2 = 'c3'.repeat(16);
 const FORGED = 'f0'.repeat(16);
@@ -318,24 +319,75 @@ test('a scriptlet that touches the DOM as it runs does not end the wait for the 
   assert.deepEqual(page.listenedTypes(), [RELAY, TABLE_2]);
 });
 
-test('an unreadable relay delivery: refused while nothing has run here, taken once something has', () => {
-  // Refused means the worker runs the whole list through its own injection,
-  // with its own double-execution guard. That may only happen while this
-  // boot has run nothing.
+test('an unreadable relay delivery is never acknowledged, whatever has already run here', () => {
+  // Unacknowledged means the worker injects the frame's list itself. It may,
+  // even after a table's specs have run here: the relay was told which, and
+  // the worker leaves exactly those out.
   const untouched = makeDocument();
   const first = boot(untouched);
   greet(untouched, ROLE_RELAY, RELAY);
-  assert.equal(rawDispatch(untouched.doc, delivery(RELAY, 'not json')), true, 'refused: the fallback runs everything, once');
+  assert.equal(rawDispatch(untouched.doc, delivery(RELAY, 'not json')), true);
   assert.deepEqual(first.ran, []);
 
   const touched = makeDocument();
+  const told = [];
+  rawListen(touched.doc, earlyNoticeName(RELAY), (event) => told.push(event.detail));
   const second = boot(touched);
   greet(touched, ROLE_RELAY, RELAY);
   greet(touched, ROLE_TABLE, TABLE);
   deliver(touched, TABLE, ['aopr', ['_sp_']]);
-  assert.equal(rawDispatch(touched.doc, delivery(RELAY, 'not json')), false,
-    'taken: a fallback now would run the table\'s spec a second time');
+  assert.equal(rawDispatch(touched.doc, delivery(RELAY, 'not json')), true, 'refused here too');
   assert.deepEqual(second.ran, [['aopr', ['_sp_']]]);
+  assert.deepEqual(told, [payload(['aopr', ['_sp_']])], 'the relay knows what must not be injected again');
+
+  // The worker's list speaks for the frame from here on: a table that loads
+  // after the relay has tried is acknowledged, and not run.
+  assert.equal(greet(touched, ROLE_TABLE, TABLE_2), true);
+  assert.equal(deliver(touched, TABLE_2, ['noeval', []]), true);
+  assert.deepEqual(second.ran, [['aopr', ['_sp_']]]);
+  assert.equal(told.length, 1);
+});
+
+test('what the boot runs from a table it first reports to the relay, exactly as delivered', () => {
+  const page = makeDocument();
+  const events = [];
+  rawListen(page.doc, earlyNoticeName(RELAY), (event) => events.push(['told', event.detail, event.cancelable]));
+  startBoot(makeWorld(page), (name, args) => { events.push(['ran', name, args]); });
+
+  // One table before the relay, which is held, and one after it.
+  greet(page, ROLE_TABLE, TABLE);
+  deliver(page, TABLE, ['aopr', ['_sp_']]);
+  assert.deepEqual(events, [], 'nothing is run, and nothing reported, until a relay is heard');
+  greet(page, ROLE_RELAY, RELAY);
+  greet(page, ROLE_TABLE, TABLE_2);
+  deliver(page, TABLE_2, ['noeval', []], ['set', ['a', '1']]);
+
+  assert.deepEqual(events, [
+    ['told', payload(['aopr', ['_sp_']]), false],
+    ['ran', 'aopr', ['_sp_']],
+    ['told', payload(['noeval', []], ['set', ['a', '1']]), false],
+    ['ran', 'noeval', []],
+    ['ran', 'set', ['a', '1']],
+  ], 'told first and run second, as one string, on a name only that relay holds');
+  assert.ok(page.dispatched.every((event) => typeof event.detail === 'string'), 'only strings cross');
+});
+
+test('a relay that loads after another one is told what has already run', () => {
+  const page = makeDocument();
+  const told = { [RELAY]: [], [RELAY_2]: [] };
+  for (const name of [RELAY, RELAY_2]) rawListen(page.doc, earlyNoticeName(name), (event) => told[name].push(event.detail));
+  boot(page);
+  greet(page, ROLE_RELAY, RELAY);
+  greet(page, ROLE_TABLE, TABLE);
+  deliver(page, TABLE, ['aopr', ['_sp_']]);
+  greet(page, ROLE_RELAY, RELAY_2);
+  greet(page, ROLE_TABLE, TABLE_2);
+  deliver(page, TABLE_2, ['noeval', []]);
+
+  const first = payload(['aopr', ['_sp_']]);
+  const second = payload(['noeval', []]);
+  assert.deepEqual(told[RELAY], [first, second]);
+  assert.deepEqual(told[RELAY_2], [first, second], 'whichever relay ends up reporting, it can say all of it');
 });
 
 // ---------------------------------------------------------------------------

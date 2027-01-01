@@ -30,14 +30,16 @@
  *
  * At most once. A table's specs run only when a relay has been heard; until
  * then they are held, and if the wait ends without one they are dropped,
- * unrun. That is what keeps a spec from running twice: a frame whose relay met
- * this boot gets a receipt for the relay's delivery and so never the worker's
- * fallback injection, and a frame without one has run nothing here when the
- * fallback runs everything.
+ * unrun. Whatever is run from a table is reported to the relay first, as it
+ * was delivered. So when the relay's own delivery is not taken — the page
+ * called `document.open()` and every listener on the document is gone, or the
+ * delivery could not be read — the worker's injection can leave out exactly
+ * what ran here, and a frame without a relay has run nothing here when that
+ * injection runs everything.
  */
 
 import {
-  GREETING, ROLE_BOOT, ROLE_RELAY, ROLE_TABLE, partnerName, randomChannelName,
+  GREETING, ROLE_BOOT, ROLE_RELAY, ROLE_TABLE, earlyNoticeName, partnerName, randomChannelName,
 } from '../shared/scriptlet-channel.js';
 
 // Language natives, taken from this realm as the bundle loads.
@@ -101,6 +103,7 @@ export function startBoot(env, run) {
   let dispatch;
   let readDetail;
   let preventDefault;
+  let CustomEventCtor;
   let greetingEvent;
   let Observer;
   let observe;
@@ -114,10 +117,11 @@ export function startBoot(env, run) {
     addListener = targetProto.addEventListener;
     removeListener = targetProto.removeEventListener;
     dispatch = targetProto.dispatchEvent;
-    readDetail = getOwnPropertyDescriptor(env.CustomEvent.prototype, 'detail').get;
+    CustomEventCtor = env.CustomEvent;
+    readDetail = getOwnPropertyDescriptor(CustomEventCtor.prototype, 'detail').get;
     preventDefault = env.Event.prototype.preventDefault;
     const own = randomChannelName(env.crypto);
-    greetingEvent = new env.CustomEvent(GREETING, { detail: `${ROLE_BOOT}:${own}`, cancelable: true });
+    greetingEvent = new CustomEventCtor(GREETING, { detail: `${ROLE_BOOT}:${own}`, cancelable: true });
     Observer = env.MutationObserver;
     if (typeof Observer === 'function') {
       observe = Observer.prototype.observe;
@@ -132,9 +136,12 @@ export function startBoot(env, run) {
 
   let listening = false;
   let observer = null;
-  let relayHeard = false;
-  let ranEarly = false;
-  let held = [];
+  // A relay has handed over, or tried to: from here the worker's list speaks
+  // for this frame, and nothing a table brings is run any more.
+  let relayDelivered = false;
+  const relays = []; // the names of the relays heard
+  let held = []; // { specs, payload } from tables, waiting for a relay
+  const ranEarly = []; // the payloads run from tables, as they were delivered
 
   const detailOf = (event) => {
     try {
@@ -153,6 +160,20 @@ export function startBoot(env, run) {
     // Whatever those scriptlets did to the DOM was ours, not the page's: it
     // must not end the wait for a party that has not loaded yet.
     if (observer !== null) ReflectApply(takeRecords, observer, []);
+  };
+
+  const tell = (relayName, payload) => {
+    try {
+      ReflectApply(dispatch, doc, [new CustomEventCtor(earlyNoticeName(relayName), { detail: payload })]);
+    } catch { /* that relay then reports nothing run here */ }
+  };
+
+  // Told first, run second: a spec that was reported and then somehow not run
+  // is missed once; one that ran unreported could run twice.
+  const runFromTable = (entry) => {
+    ranEarly[ranEarly.length] = entry.payload;
+    for (let i = 0; i < relays.length; i++) tell(relays[i], entry.payload);
+    runSpecs(entry.specs);
   };
 
   const stopGreeting = () => {
@@ -182,25 +203,23 @@ export function startBoot(env, run) {
       const readable = isArray(specs);
 
       if (role === ROLE_RELAY) {
-        // Unacknowledged, the worker runs the whole list through its own
-        // injection. That is right while nothing has run here, and must not
-        // happen once something has.
-        if (!readable && !ranEarly) return;
+        relayDelivered = true;
+        // Unacknowledged, the worker injects this frame's list itself, minus
+        // what the relay was told ran here.
+        if (!readable) return;
         ReflectApply(preventDefault, event, []);
         ReflectApply(removeListener, doc, [name, onDelivery]);
-        if (readable) runSpecs(specs);
+        runSpecs(specs);
         return;
       }
 
       if (!readable) return;
       ReflectApply(preventDefault, event, []);
       ReflectApply(removeListener, doc, [name, onDelivery]);
-      if (relayHeard) {
-        ranEarly = true;
-        runSpecs(specs);
-      } else if (listening) {
-        held[held.length] = specs;
-      }
+      if (relayDelivered) return;
+      const entry = { specs, payload };
+      if (relays.length !== 0) runFromTable(entry);
+      else if (listening) held[held.length] = entry;
     };
     ReflectApply(addListener, doc, [name, onDelivery]);
   };
@@ -216,14 +235,14 @@ export function startBoot(env, run) {
     if (name === null) return; // our own greeting, or not one at all
     ReflectApply(preventDefault, event, []); // the sender reads this as "heard"
     openChannel(name, role);
-    if (role === ROLE_RELAY && !relayHeard) {
-      relayHeard = true;
+    if (role !== ROLE_RELAY) return;
+    // A relay that loads after another one is told what has run so far.
+    for (let i = 0; i < ranEarly.length; i++) tell(name, ranEarly[i]);
+    relays[relays.length] = name;
+    if (relays.length === 1) {
       const waiting = held;
       held = [];
-      for (let i = 0; i < waiting.length; i++) {
-        ranEarly = true;
-        runSpecs(waiting[i]);
-      }
+      for (let i = 0; i < waiting.length; i++) runFromTable(waiting[i]);
     }
   }
 

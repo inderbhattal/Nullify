@@ -556,7 +556,32 @@ async function syncScriptletRegistration() {
 async function loadScriptletTables({ userOnly }) {
   const userRules = await getStorageOrDefault(StorageKeys.USER_SCRIPTLET_RULES, []);
   const listRules = userOnly ? [] : await db.getAllScriptletRules();
-  return compileScriptletTables({ listRules, userRules, mayRun: mayRunScriptlet }).shards;
+  const { shards, stats } = compileScriptletTables({ listRules, userRules, mayRun: mayRunScriptlet });
+  noteScriptletTableBound(stats, userOnly);
+  return shards;
+}
+
+// What the last compile of each kind of table left to the late path at the
+// compiler's bound (`MAX_ENTITY_WORK` in scriptlet-tables.js), in this worker
+// life: null until that kind has been compiled. The lists' tables and the
+// user's are counted apart there, and the user's is often compiled alone.
+const scriptletTableBound = { lists: null, user: null };
+
+/**
+ * Keep what a compile counted at its bound, for GET_SCRIPTLET_PATH_STATUS, and
+ * leave an entry in the error report when it met the bound: the rules it left
+ * out still run, by the late path, but later than the user may think.
+ */
+function noteScriptletTableBound(stats, userOnly) {
+  const user = stats.userCapped;
+  const lists = stats.entityCapped + stats.exclusionCapped - user;
+  scriptletTableBound.user = user;
+  if (!userOnly) scriptletTableBound.lists = lists;
+  const met = userOnly ? user : lists + user;
+  if (met > 0) {
+    reportError('scriptlet:tableBound', new Error(
+      `The scriptlet-table compile met its bound: ${met} ${userOnly ? 'of the user\'s ' : ''}entries were left to the late path`));
+  }
 }
 /**
  * Is anything registered, built from the rules as they are, and are its
@@ -7357,7 +7382,10 @@ async function handleMessage(message, sender) {
       const flag = docStartFlagState();
       if (flag !== 'on') return { flag };
       await getScriptletRegistration().settled();
-      return { flag, ...getScriptletRegistration().tableStatus() };
+      // `capped`: what the compiles of this worker life left out at their
+      // bound. Absent when that is nothing, or when nothing was compiled.
+      const capped = (scriptletTableBound.lists ?? 0) + (scriptletTableBound.user ?? 0);
+      return { flag, ...getScriptletRegistration().tableStatus(), ...(capped > 0 ? { capped } : {}) };
     }
 
     case 'GET_ERROR_REPORT': {

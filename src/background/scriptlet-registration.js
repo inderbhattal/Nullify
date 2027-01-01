@@ -63,7 +63,7 @@
  * each script with its code, and the tables are megabytes. So one more user
  * script is registered beside them, matching a host that cannot exist, whose
  * whole code is a comment: the ids of the tables, a hash of their exclusions,
- * and which rules they were built from. It lives in the same store as what it
+ * which rules they were built from, and which compiler wrote them. It lives in the same store as what it
  * describes, so Chrome clearing user scripts on an update clears it too, and
  * a worker start reads that one script and nothing else.
  *
@@ -90,7 +90,7 @@
  */
 
 import { TABLE_CLEANUP_SOURCE } from '../shared/scriptlet-channel.js';
-import { TABLE_ID_PREFIX, contentHash, isMatchPatternHost } from './scriptlet-tables.js';
+import { TABLE_COMPILER, TABLE_ID_PREFIX, contentHash, isMatchPatternHost } from './scriptlet-tables.js';
 
 export const SCRIPTLET_BOOT_SCRIPT_ID = 'nullify-scriptlet-boot';
 export const SCRIPTLET_RELAY_SCRIPT_ID = 'nullify-scriptlet-relay';
@@ -414,7 +414,7 @@ export function createScriptletRegistration({
     };
   }
 
-  /** The record of what is registered: `{ ids, x, frames, src?, usr?, dropped? }`, or null when there is none. */
+  /** The record of what is registered: `{ ids, x, frames, c, src?, usr?, dropped? }`, or null when there is none. */
   async function readStamp(api) {
     const found = await api.getScripts({ ids: [SCRIPTLET_TABLE_STAMP_ID] });
     const code = found?.[0]?.js?.[0]?.code;
@@ -427,7 +427,7 @@ export function createScriptletRegistration({
   }
 
   async function writeStamp(api, stamp, { exists }) {
-    const js = [{ code: `/*${JSON.stringify({ ...stamp, frames: TABLE_FRAMES })}*/` }];
+    const js = [{ code: `/*${JSON.stringify({ ...stamp, frames: TABLE_FRAMES, c: TABLE_COMPILER })}*/` }];
     if (exists) {
       await api.update([{ id: SCRIPTLET_TABLE_STAMP_ID, js }]);
     } else {
@@ -573,9 +573,15 @@ export function createScriptletRegistration({
     // registered, not even its stamp, so it is replaced whole whatever the
     // tokens say.
     const unvouched = store.get()?.redo === true;
-    // Registered for other frames than these (`TABLE_FRAMES`): not a change
-    // to the rules, so no token has moved, and still not what is wanted.
-    const otherFrames = stamp !== null && stamp.frames !== TABLE_FRAMES;
+    // Registered for other frames than these (`TABLE_FRAMES`), or written by
+    // another compiler than this one (`TABLE_COMPILER`; a stamp that names
+    // none is from before the number was kept, which is compiler 1). Neither
+    // is a change to the rules, so no token has moved, and still what is
+    // registered is not what this build would register: it is replaced whole.
+    // That is what gives an update its one recompile where Chrome did not
+    // clear the user scripts itself.
+    const otherBuild = stamp !== null
+      && (stamp.frames !== TABLE_FRAMES || (stamp.c ?? 1) !== TABLE_COMPILER);
 
     /**
      * Fail closed. A table that cannot be kept right — rules that will not
@@ -603,7 +609,7 @@ export function createScriptletRegistration({
       throw err;
     };
 
-    if (stamp !== null && listCurrent && userCurrent && !retry && !unvouched && !otherFrames) {
+    if (stamp !== null && listCurrent && userCurrent && !retry && !unvouched && !otherBuild) {
       if (stamp.x === x) return; // the steady state: one small read, no write
       try {
         if (stamp.ids.length > 0) {
@@ -628,7 +634,7 @@ export function createScriptletRegistration({
 
     // Only the user's table, if only the user's rules have moved and the rest
     // is known to be current.
-    const onlyUser = stamp !== null && listCurrent && !userCurrent && stamp.dropped !== true && !unvouched && !otherFrames;
+    const onlyUser = stamp !== null && listCurrent && !userCurrent && stamp.dropped !== true && !unvouched && !otherBuild;
     let shards;
     try {
       shards = await loadTables({ userOnly: onlyUser });
@@ -651,7 +657,7 @@ export function createScriptletRegistration({
       }
     };
 
-    if (stamp === null || unvouched || otherFrames) {
+    if (stamp === null || unvouched || otherBuild) {
       await replaceAll();
       return;
     }

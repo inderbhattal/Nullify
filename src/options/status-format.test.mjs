@@ -398,6 +398,20 @@ test('scriptlet path: allowed says so, with the number of tables', async () => {
   assert.match(scriptletPathStatusText({ flag: 'on', available: true }), /0 tables registered/);
 });
 
+test('scriptlet path: what the table compile left out at its bound is said, and only then', async () => {
+  const { scriptletPathStatusText } = await import('./status-format.js');
+  const plain = 'Early scriptlets: user scripts are allowed, 65 tables registered.';
+  for (const capped of [undefined, 0, -3, 'many', null]) {
+    assert.equal(scriptletPathStatusText({ flag: 'on', available: true, tables: 65, capped }), plain, String(capped));
+  }
+  assert.equal(scriptletPathStatusText({ flag: 'on', available: true, tables: 65, capped: 1 }),
+    `${plain} The compile of the tables met its bound: 1 entry was left out and arrives with the page's first message.`);
+  assert.equal(scriptletPathStatusText({ flag: 'on', available: true, tables: 65, capped: 101 }),
+    `${plain} The compile of the tables met its bound: 101 entries were left out and arrive with the page's first message.`);
+  assert.doesNotMatch(scriptletPathStatusText({ flag: 'on', available: false, tables: 0, capped: 7 }), /bound/,
+    'without tables there is no compile to speak of');
+});
+
 test('scriptlet path: not allowed names both switches and says nothing is lost', async () => {
   const { scriptletPathStatusText } = await import('./status-format.js');
   for (const available of [false, null, undefined]) {

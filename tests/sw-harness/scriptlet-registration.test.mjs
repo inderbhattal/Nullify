@@ -1225,3 +1225,68 @@ test('tables removed because they could not be kept right say which frames too: 
   await second.registration.syncTables();
   assert.deepEqual(userScriptCalls(chrome), ['getScripts']);
 });
+
+// ---------------------------------------------------------------------------
+// Which compiler wrote the tables
+// ---------------------------------------------------------------------------
+
+test('tables another compiler wrote are replaced whole on the first sync, though rules and exclusions are as their stamp says', async () => {
+  const { TABLE_COMPILER } = await import('../../src/background/scriptlet-tables.js');
+  assert.ok(Number.isInteger(TABLE_COMPILER) && TABLE_COMPILER >= 2);
+  // A stamp that names no compiler is one from before the number was kept
+  // (that is compiler 1), and one that names another is another's.
+  for (const earlier of [undefined, TABLE_COMPILER - 1, TABLE_COMPILER + 1]) {
+    const chrome = makeChromeStub();
+    await setupTables({ chrome }).registration.syncTables();
+    const { c, ...rest } = stampOf(chrome);
+    assert.equal(c, TABLE_COMPILER, 'the stamp says which compiler wrote what it lists');
+    const asItWas = earlier === undefined ? rest : { ...rest, c: earlier };
+    chrome._userScripts._registered.get(SCRIPTLET_TABLE_STAMP_ID).js = [{ code: `/*${JSON.stringify(asItWas)}*/` }];
+    chrome.calls.clear();
+
+    const second = setupTables({ chrome });
+    await second.registration.syncTables();
+    assert.deepEqual(userScriptCalls(chrome), ['getScripts', 'unregister', 'register', 'register'], `stamp compiler ${earlier}`);
+    assert.equal(stampOf(chrome).c, TABLE_COMPILER);
+    assert.deepEqual(second.ctx.errors, []);
+
+    chrome.calls.clear();
+    await setupTables({ chrome }).registration.syncTables();
+    assert.deepEqual(userScriptCalls(chrome), ['getScripts'], 'and then it is the steady state');
+  }
+});
+
+test('another compiler\'s tables are not patched up: a change to the user\'s rules alone replaces every table too', async () => {
+  const { TABLE_COMPILER } = await import('../../src/background/scriptlet-tables.js');
+  const chrome = makeChromeStub();
+  const first = setupTables({ chrome });
+  await first.registration.syncTables();
+  const { c, ...rest } = stampOf(chrome);
+  assert.equal(c, TABLE_COMPILER);
+  chrome._userScripts._registered.get(SCRIPTLET_TABLE_STAMP_ID).js = [{ code: `/*${JSON.stringify(rest)}*/` }];
+  const before = tableIds(chrome);
+
+  const second = setupTables({ chrome });
+  await second.registration.noteRulesChanged({ userOnly: true });
+  chrome.calls.clear();
+  await second.registration.syncTables();
+  assert.deepEqual(userScriptCalls(chrome), ['getScripts', 'unregister', 'register', 'register'],
+    'not an unregister of the user\'s table and a register of one');
+  assert.deepEqual(second.ctx.loads.slice(-1), ['all'], 'every table was compiled');
+  assert.equal(tableIds(chrome).length, before.length);
+});
+
+test('tables removed because they could not be kept right say which compiler too: no second attempt on that account', async () => {
+  const { TABLE_COMPILER } = await import('../../src/background/scriptlet-tables.js');
+  const chrome = makeChromeStub();
+  const first = setupTables({ chrome });
+  first.ctx.failLoad = new Error('IndexedDB is gone');
+  await first.registration.syncTables();
+  assert.equal(stampOf(chrome).dropped, true);
+  assert.equal(stampOf(chrome).c, TABLE_COMPILER);
+
+  chrome.calls.clear();
+  await setupTables({ chrome }).registration.syncTables();
+  assert.deepEqual(userScriptCalls(chrome), ['getScripts']);
+});
+

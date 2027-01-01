@@ -17,6 +17,7 @@ import {
   INTERIOR_PUBLIC_SUFFIXES,
   MAX_ENTITY_WORK,
   MAX_HOST_LENGTH,
+  TABLE_COMPILER,
   TABLE_ID_PREFIX,
   compileScriptletTables,
   describeHost,
@@ -43,6 +44,18 @@ const FIXED_CORPUS_IDS = {
     'nullify-scriptlet-table-6-1d579627f6b1cf48',
     'nullify-scriptlet-table-7-0444294d6acbf158',
     'nullify-scriptlet-table-user-3415099dd262bbe8',
+  ],
+  // Entity scopes entered under the hosts the rules name.
+  2: [
+    'nullify-scriptlet-table-0-012028efa053c86a',
+    'nullify-scriptlet-table-1-4c6ec50e229d42bb',
+    'nullify-scriptlet-table-2-82a9981837557569',
+    'nullify-scriptlet-table-3-f85e1da060e31429',
+    'nullify-scriptlet-table-4-fb8df3fbd05873a6',
+    'nullify-scriptlet-table-5-9c6f7ca3d7c816c4',
+    'nullify-scriptlet-table-6-1d579627f6b1cf48',
+    'nullify-scriptlet-table-7-0444294d6acbf158',
+    'nullify-scriptlet-table-user-3958aed08b2e66e1',
   ],
 };
 
@@ -291,8 +304,8 @@ test('what stays on the late path is counted, not silently lost', () => {
   });
   const { steps, ...counted } = stats;
   assert.deepEqual(counted, {
-    unknown: 1, untrusted: 1, genericList: 2, entityScopes: 3, unexpressible: 3,
-    excludedPairs: 0, exclusionCapped: 0, userEntityExclusion: 1, pairs: 2,
+    unknown: 1, untrusted: 1, genericList: 2, entityScopes: 3, entityPairs: 0, entityCapped: 0,
+    unexpressible: 3, excludedPairs: 0, exclusionCapped: 0, userCapped: 0, userEntityExclusion: 1, pairs: 2,
   });
   assert.ok(steps > 0, 'and the steps taken are counted');
   assert.equal(shards.length, 1, 'no user table: nothing of the user\'s could go early');
@@ -422,6 +435,323 @@ test('the fixture\'s user filters take the early path', () => {
   assert.equal(lookupPayload(tableOf(shards[0]), 'detectors.localhost'), encodeScriptletSpecs(userRules),
     'every line, so the head-script race is decided at document_start');
   assert.equal(stats.pairs, lines.length);
+});
+
+// ---------------------------------------------------------------------------
+// Entity scopes: entered under the hosts the rules themselves name
+// ---------------------------------------------------------------------------
+
+test('an entity scope is entered under each host the rules name for it, and under no other', () => {
+  const { shards, stats } = compileScriptletTables({
+    shardCount: 1,
+    listRules: [
+      rule('aopr', ['fmovies.*'], ['entity']),
+      // A scope names its host and each parent up to the registrable domain.
+      rule('noeval', ['www.fmovies.to', 'fmovies.co.uk']),
+      // So does an exclusion, on any rule.
+      rule('aopw', ['other.test'], ['x'], ['shop.fmovies.ps']),
+      // And a rule that will never run still says its host exists.
+      rule('no-such-scriptlet', ['fmovies.se']),
+    ],
+  });
+  const [shard] = shards;
+  assert.deepEqual(Object.keys(tableOf(shard).h).sort(),
+    ['fmovies.co.uk', 'fmovies.ps', 'fmovies.se', 'fmovies.to', 'other.test', 'www.fmovies.to']);
+  assert.deepEqual(names(shard, 'fmovies.to'), ['aopr']);
+  assert.deepEqual(names(shard, 'www.fmovies.to'), ['aopr', 'noeval']);
+  assert.deepEqual(names(shard, 'cdn.fmovies.co.uk'), ['aopr', 'noeval']);
+  assert.deepEqual(names(shard, 'fmovies.ps'), ['aopr']);
+  assert.deepEqual(names(shard, 'shop.fmovies.ps'), ['aopr'], 'the exclusion was another rule\'s');
+  assert.deepEqual(names(shard, 'fmovies.se'), ['aopr']);
+  assert.deepEqual(names(shard, 'fmovies.net'), [], 'nothing names it: the late path delivers there');
+  assert.deepEqual(shard.matches, ['*://*.fmovies.co.uk/*', '*://*.fmovies.ps/*', '*://*.fmovies.se/*',
+    '*://*.fmovies.to/*', '*://*.other.test/*']);
+  assert.equal(stats.entityScopes, 0);
+  assert.equal(stats.entityPairs, 4);
+  assert.equal(stats.pairs, 7, 'three literal pairs and the four above');
+});
+
+test('an entity nothing names a host for stays on the late path, and is counted', () => {
+  const { shards, stats } = compileScriptletTables({
+    shardCount: 1,
+    listRules: [rule('aopr', ['watchseries.*', 'fmovies.*'], ['a']), rule('noeval', ['fmovies.to'])],
+  });
+  assert.deepEqual(tableOf(shards[0]).h, { 'fmovies.to': [0, 1] });
+  assert.equal(stats.entityScopes, 1);
+  assert.equal(stats.entityPairs, 1);
+});
+
+test('the exclusions of an entity rule are resolved for each host it is entered under', () => {
+  const { shards, stats } = compileScriptletTables({
+    shardCount: 1,
+    listRules: [
+      rule('aopr', ['name.*'], ['a'], ['sub.name.*', 'name.de', 'unrelated.test', 'deep.name.to']),
+      rule('noeval', ['name.to', 'name.de', 'name.co.uk']),
+    ],
+  });
+  const table = tableOf(shards[0]);
+  assert.deepEqual(table.h['name.to'], [[0, 'deep.name.to', 'sub.name.to'], 1]);
+  assert.deepEqual(table.h['name.co.uk'], [[0, 'sub.name.co.uk'], 1], 'the entity exclusion, under this host\'s suffix');
+  assert.deepEqual(table.h['name.de'], [1], 'excluded by name: the entity rule never applies there');
+  assert.equal(stats.excludedPairs, 1);
+  assert.equal(stats.entityPairs, 2);
+});
+
+test('an entity that is also excluded is entered nowhere', () => {
+  const { shards, stats } = compileScriptletTables({
+    shardCount: 1,
+    listRules: [rule('aopr', ['name.*', 'example.com'], ['a'], ['name.*']), rule('noeval', ['name.to', 'www.name.org'])],
+  });
+  const table = tableOf(shards[0]);
+  assert.deepEqual(table.s, ['["aopr",["a"]]', '["noeval",[]]']);
+  assert.deepEqual(table.h, { 'example.com': [0], 'name.to': [1], 'www.name.org': [1] });
+  assert.equal(stats.excludedPairs, 2);
+  assert.equal(stats.entityPairs, 0);
+});
+
+test('a public suffix names no entity, and a host below one names its own', () => {
+  const { shards, stats } = compileScriptletTables({
+    shardCount: 1,
+    listRules: [
+      rule('aopr', ['blogspot.*', 'github.*', 'co.*'], ['a suffix is no entity']),
+      rule('aopw', ['x.*'], ['the label below it is']),
+      rule('noeval', ['blogspot.com', 'a.x.blogspot.com', 'github.io', 'co.uk', '192.168.1.10', 'localhost']),
+    ],
+  });
+  const [shard] = shards;
+  assert.equal(stats.entityScopes, 3, '`entityKeys` gives a public suffix no key, and the hosts below it other ones');
+  assert.deepEqual(tableOf(shard).s, ['["aopw",["the label below it is"]]', '["noeval",[]]']);
+  assert.deepEqual(tableOf(shard).h['x.blogspot.com'], [0]);
+  assert.deepEqual(names(shard, 'x.blogspot.com'), ['aopw']);
+  assert.deepEqual(names(shard, 'a.x.blogspot.com'), ['aopw', 'noeval']);
+  assert.deepEqual(names(shard, 'blogspot.com'), ['noeval']);
+  assert.deepEqual(names(shard, 'y.blogspot.com'), []);
+});
+
+test('an entity of two labels is entered under its own hosts, and the one above it under its own', () => {
+  const { shards } = compileScriptletTables({
+    shardCount: 1,
+    listRules: [
+      rule('aopr', ['www.google.*'], ['two labels']),
+      rule('aopw', ['google.*'], ['one']),
+      rule('noeval', ['maps.www.google.co.uk', 'www.google.com']),
+    ],
+  });
+  const [shard] = shards;
+  assert.deepEqual(Object.keys(tableOf(shard).h).sort(),
+    ['google.co.uk', 'google.com', 'maps.www.google.co.uk', 'www.google.co.uk', 'www.google.com']);
+  assert.deepEqual(names(shard, 'google.com'), ['aopw']);
+  assert.deepEqual(names(shard, 'www.google.com'), ['aopr', 'aopw', 'noeval']);
+  assert.deepEqual(names(shard, 'news.google.co.uk'), ['aopw']);
+  assert.deepEqual(names(shard, 'www.google.co.uk'), ['aopr', 'aopw']);
+  assert.deepEqual(names(shard, 'maps.www.google.co.uk'), ['aopr', 'aopw', 'noeval']);
+  assert.deepEqual(names(shard, 'www.google.de'), [], 'not named');
+});
+
+test('an entity rule stops at a suffix below its host, and holds again on a host below that suffix', () => {
+  const { shards } = compileScriptletTables({
+    shardCount: 1,
+    listRules: [
+      rule('aopr', ['amazonaws.*'], ['above']),
+      rule('aopw', ['bucket.*'], ['below']),
+      rule('noeval', ['console.amazonaws.com', 'a.bucket.s3.amazonaws.com', 'amazonaws.s3.amazonaws.com']),
+    ],
+  });
+  const [shard] = shards;
+  const table = tableOf(shard);
+  assert.deepEqual(table.h['amazonaws.com'], [[0, 's3.amazonaws.com']]);
+  assert.deepEqual(table.h['amazonaws.s3.amazonaws.com'], [0, 2], '`amazonaws.*` again, under another suffix');
+  assert.deepEqual(table.h['bucket.s3.amazonaws.com'], [1]);
+  assert.deepEqual(names(shard, 'console.amazonaws.com'), ['aopr', 'noeval']);
+  assert.deepEqual(names(shard, 's3.amazonaws.com'), []);
+  assert.deepEqual(names(shard, 'other.s3.amazonaws.com'), [], '`entityKeys` gives it `other.*` only');
+  assert.deepEqual(names(shard, 'a.bucket.s3.amazonaws.com'), ['aopw', 'noeval']);
+  assert.deepEqual(names(shard, 'x.amazonaws.s3.amazonaws.com'), ['aopr', 'noeval']);
+});
+
+test('a rule that names a host both ways is entered there once, in either order', () => {
+  const both = (domains) => compileScriptletTables({
+    shardCount: 1,
+    listRules: [rule('aopr', domains, ['both'], ['x.fmovies.to'])],
+  });
+  const { shards, stats } = both(['fmovies.*', 'fmovies.to', 'www.fmovies.ps']);
+  assert.deepEqual(tableOf(shards[0]).h, {
+    'fmovies.ps': [0], 'fmovies.to': [[0, 'x.fmovies.to']], 'www.fmovies.ps': [0],
+  });
+  assert.equal(stats.pairs, 3);
+  assert.equal(stats.entityPairs, 1, 'fmovies.ps; fmovies.to was the rule\'s own');
+  assert.deepEqual(tableOf(both(['www.fmovies.ps', 'fmovies.to', 'fmovies.*']).shards[0]), tableOf(shards[0]));
+});
+
+test('the order hosts are named in moves no id', () => {
+  const compile = (naming) => compileScriptletTables({
+    shardCount: 4,
+    listRules: [
+      rule('aopr', ['fmovies.*', 'dood.*'], ['a']),
+      rule('noeval', naming),
+      rule('aopw', ['other.test'], ['b'], [...naming].reverse()),
+    ],
+  }).shards.map((shard) => shard.id);
+  const hosts = ['fmovies.to', 'dood.la', 'fmovies.ps', 'www.dood.pm', 'fmovies.co.uk', 'b.example.org', 'dood.ws'];
+  const first = compile(hosts);
+  assert.deepEqual(compile([...hosts].reverse()), first);
+  assert.deepEqual(compile([...hosts].sort()), first);
+});
+
+test('an entity with hundreds of hosts: one spec, one entry a host, every one in its own domain\'s table', () => {
+  const hosts = Array.from({ length: 300 }, (_, i) => `many.tld${i}`);
+  const { shards, stats } = compileScriptletTables({
+    shardCount: 16,
+    listRules: [rule('aopr', ['many.*'], ['m'], ['shop.many.*']), rule('noeval', hosts.map((host) => `www.${host}`))],
+  });
+  assert.equal(stats.entityPairs, 300);
+  const keys = keysOf(shards);
+  for (const host of hosts) {
+    assert.equal(keys.get(host), keys.get(`www.${host}`), `${host} and its www are in one table`);
+    assert.deepEqual(names(keys.get(host), host), ['aopr']);
+    assert.deepEqual(names(keys.get(host), `shop.${host}`), []);
+    assert.deepEqual(names(keys.get(host), `www.${host}`), ['aopr', 'noeval']);
+  }
+  for (const shard of shards) assert.equal(tableOf(shard).s.filter((spec) => spec.startsWith('["aopr"')).length, 1);
+});
+
+test('entity scopes do not multiply without end: past the bound the rules left over keep the late path', () => {
+  // 500 rules for one entity and 250 hosts named for it: 125,000 pairs asked
+  // for by 501 rules. Lists do not look like this; a compile that did what
+  // this asks would build millions of entries on the worker's only thread.
+  const hosts = Array.from({ length: 250 }, (_, i) => `many.tld${i}`);
+  const entityRules = (tag) => Array.from({ length: 500 }, (_, i) => rule('aopr', ['many.*'], [`${tag}${i}`]));
+  const listRules = [rule('noeval', hosts), ...entityRules('k')];
+  assert.equal(MAX_ENTITY_WORK, 100_000);
+
+  const { shards, stats } = compileScriptletTables({ listRules, shardCount: 4 });
+  assert.equal(stats.entityPairs, MAX_ENTITY_WORK);
+  assert.equal(stats.entityCapped, 100, 'four hundred rules went in whole; the hundred after them not at all');
+  const specsOn = (all, host) => {
+    const shard = all.find((candidate) => candidate.matches.includes(`*://*.${host}/*`));
+    return JSON.parse(lookupPayload(tableOf(shard), host)).map(([name, args]) => `${name}:${args[0] ?? ''}`);
+  };
+  for (const host of ['many.tld0', 'many.tld249']) {
+    const specs = specsOn(shards, host);
+    assert.equal(specs.length, 401);
+    assert.ok(specs.includes('noeval:') && specs.includes('aopr:k0') && specs.includes('aopr:k399'));
+    assert.ok(!specs.includes('aopr:k400'), 'left to the reply, which brings it as before');
+  }
+
+  // Which hosts are reached before the bound does not depend on the order
+  // they were named in: the hosts of an entity are taken in sorted order.
+  // A hundred of the bound go to another entity first, so the four hundredth
+  // rule is cut short after 150 hosts: the first 150 as they sort.
+  const few = Array.from({ length: 100 }, (_, i) => `few.tld${i}`);
+  const cut = [rule('noeval', [...hosts].reverse()), rule('noeval', few), rule('nostif', ['few.*'], ['first']),
+    ...entityRules('k').slice(0, 400), rule('aopw', ['many.*'], ['after'])];
+  const reversed = compileScriptletTables({ listRules: cut, shardCount: 4 });
+  assert.equal(reversed.stats.entityPairs, MAX_ENTITY_WORK);
+  assert.equal(reversed.stats.entityCapped, 2, 'the rule the bound was met in, and the one after it');
+  const sorted = [...hosts].sort();
+  assert.ok(specsOn(reversed.shards, sorted[149]).includes('aopr:k399'));
+  assert.ok(!specsOn(reversed.shards, sorted[150]).includes('aopr:k399'), 'from the 151st host on, as they sort, it is left out');
+  assert.ok(specsOn(reversed.shards, sorted[249]).includes('aopr:k398'));
+
+  // The user's table counts for itself, and its count carries from one rule
+  // to the next as the lists' does.
+  const userRules = [rule('nostif', hosts.map((host) => `www.${host}`), ['u']), ...entityRules('u')];
+  const both = compileScriptletTables({ listRules, userRules, shardCount: 4 });
+  assert.equal(both.stats.entityPairs, 2 * MAX_ENTITY_WORK, 'each to its own bound');
+  assert.equal(both.stats.entityCapped, 200);
+  assert.equal(both.stats.userCapped, 100, 'and the compile says how much of that is the user\'s table\'s');
+  assert.equal(stats.userCapped, 0);
+  const user = both.shards.find((shard) => shard.kind === 'user');
+  const userSpecs = JSON.parse(lookupPayload(tableOf(user), 'www.many.tld7')).map(([name, args]) => `${name}:${args[0] ?? ''}`);
+  assert.equal(userSpecs.length, 401);
+  assert.ok(userSpecs.includes('aopr:u399') && !userSpecs.includes('aopr:u400'));
+  assert.deepEqual(both.shards.filter((shard) => shard.kind === 'list').map((shard) => shard.id), shards.map((shard) => shard.id));
+});
+
+test('a host a rule is tried under counts against the bound whether or not the rule is entered there', () => {
+  // One line that names 300 hosts and the entity they stand for: nothing is
+  // entered through the entity, and 300 of the bound is spent finding that out.
+  const hosts = Array.from({ length: 300 }, (_, i) => `own.t${i.toString(36)}`);
+  const spend = Array.from({ length: 333 }, (_, i) => rule('aopr', ['own.*', ...hosts], [`k${i}`]));
+  const { stats } = compileScriptletTables({
+    shardCount: 1,
+    listRules: [...spend, rule('aopw', ['own.*'], ['entered']), rule('nostif', ['own.*'], ['cut short'])],
+  });
+  assert.equal(stats.entityPairs, 100, 'what the 333 rules left of the bound');
+  assert.equal(stats.entityCapped, 2, 'the rule that ran into it, and the one after');
+});
+
+test('a scope that is an entity of no name, and a host of one label, name nothing', () => {
+  const { shards, stats } = compileScriptletTables({
+    shardCount: 1,
+    listRules: [
+      // `.*` reads as the entity of the empty name. No host stands for it,
+      // and certainly not the public suffix of one the rules do name.
+      rule('aopr', ['.*'], ['no name']),
+      // `localhost` is its own suffix: it stands for no entity, whatever an
+      // entity is called and whichever label its name ends in.
+      rule('aopw', ['localhos.*', 'localhost.*', 'x.localhost.*', 'intern.*'], ['near a single label']),
+      rule('noeval', ['fmovies.to', 'www.example.co.uk', 'localhost', 'internal', 'a.x.localhost.internal']),
+    ],
+    userRules: [rule('nostif', ['.*', 'localhos.*'], ['u']), rule('noeval', ['localhost', 'fmovies.to'])],
+  });
+  const [list, user] = shards.map(tableOf);
+  assert.deepEqual(Object.keys(list.h).sort(), ['a.x.localhost.internal', 'fmovies.to', 'internal', 'localhost',
+    'localhost.internal', 'www.example.co.uk', 'x.localhost.internal']);
+  // A host of two labels is another matter: under the label `internal`,
+  // `localhost.internal` stands for `localhost.*`.
+  assert.deepEqual(list.h['localhost.internal'], [0]);
+  assert.deepEqual(list.h['x.localhost.internal'], [0]);
+  assert.deepEqual(list.h.localhost, [1], 'and the single label gets its own rule and no other');
+  assert.deepEqual(list.h.internal, [1]);
+  assert.deepEqual(list.s, ['["aopw",["near a single label"]]', '["noeval",[]]']);
+  assert.deepEqual(user.h, { 'fmovies.to': [0], localhost: [0] });
+  assert.equal(stats.entityPairs, 2);
+  assert.equal(stats.entityScopes, 1 + 2 + 2, '`.*`; `localhos.*` and `intern.*`; and the user\'s two');
+});
+
+test('names do not cross: the user\'s hosts move no list table, and the lists\' hosts do not enter the user\'s', () => {
+  const listRules = [rule('aopr', ['fmovies.*', 'mine.*'], ['list']), rule('noeval', ['mine.to', 'other.test'])];
+  const userRules = [rule('aopw', ['fmovies.*', 'mine.*'], ['user']), rule('nostif', ['www.fmovies.to'], ['u'])];
+  const alone = compileScriptletTables({ listRules, shardCount: 4 });
+  const together = compileScriptletTables({ listRules, userRules, shardCount: 4 });
+  const ids = (shards, kind) => shards.filter((shard) => shard.kind === kind).map((shard) => shard.id);
+  assert.deepEqual(ids(together.shards, 'list'), ids(alone.shards, 'list'));
+  const list = keysOf(alone.shards);
+  assert.equal(list.has('fmovies.to'), false, 'only the user names it');
+  assert.deepEqual(names(list.get('mine.to'), 'mine.to'), ['aopr', 'noeval']);
+
+  const user = together.shards.find((shard) => shard.kind === 'user');
+  assert.deepEqual(tableOf(user).h, { 'fmovies.to': [0], 'www.fmovies.to': [1] }, 'and mine.to is the lists\' to name');
+  assert.deepEqual(user.matches, ['*://*.fmovies.to/*']);
+  // The registration module compiles the user's table alone when only the
+  // user's rules have moved. It has to come out the same.
+  assert.deepEqual(ids(compileScriptletTables({ userRules }).shards, 'user'), ids(together.shards, 'user'));
+});
+
+test('a user\'s entity scope stops at a public suffix; the host the user names beside it does not', () => {
+  const [user] = compileScriptletTables({
+    userRules: [
+      rule('aopr', ['amazonaws.com'], ['literal']),
+      rule('aopw', ['amazonaws.*'], ['entity'], ['private.amazonaws.com']),
+      rule('nostif', ['amazonaws.*', 'amazonaws.com'], ['both ways']),
+    ],
+  }).shards;
+  assert.deepEqual(tableOf(user).h, { 'amazonaws.com': [0, [1, 'private.amazonaws.com', 's3.amazonaws.com'], 2] });
+  assert.deepEqual(names(user, 'console.amazonaws.com'), ['aopr', 'aopw', 'nostif']);
+  assert.deepEqual(names(user, 'private.amazonaws.com'), ['aopr', 'nostif']);
+  assert.deepEqual(names(user, 'bucket.s3.amazonaws.com'), ['aopr', 'nostif'],
+    'the worker matches a user\'s literal host by plain suffix, and an entity through `entityKeys`');
+});
+
+test('a user rule with an entity exclusion stays late, whatever it is scoped to', () => {
+  const { shards, stats } = compileScriptletTables({
+    userRules: [rule('noeval', ['example.*', 'example.com'], [], ['shop.*']), rule('aopr', ['example.com'], ['a'])],
+  });
+  assert.deepEqual(tableOf(shards[0]).h, { 'example.com': [0] });
+  assert.deepEqual(tableOf(shards[0]).s, ['["aopr",["a"]]']);
+  assert.equal(stats.userEntityExclusion, 1);
+  assert.equal(stats.entityPairs, 0);
 });
 
 // ---------------------------------------------------------------------------
@@ -559,14 +889,20 @@ test('a fixed corpus compiles to the ids on record', () => {
   // An id ends in a hash of the table's match patterns and code, and a table
   // whose id moves is unregistered and registered again in every browser that
   // has the flag on. So a change that is meant to cost less and write the
-  // same must leave these alone. They were recorded with the compiler as it
-  // stood before the suffix barriers were looked up in a map and a rule's
-  // exclusions were indexed (8905b17).
-  //
-  // If a change is meant to alter what a table holds, record the new ids here
-  // in the same commit, and say there what changed.
+  // same must leave these alone. The ids under 1 were recorded with the
+  // compiler as it stood before the suffix barriers were looked up in a map
+  // and a rule's exclusions were indexed (8905b17).
   const { shards } = compileScriptletTables({ ...fixedCorpus(), shardCount: 8 });
-  assert.deepEqual(shards.map((shard) => shard.id), FIXED_CORPUS_IDS[1]);
+  assert.deepEqual(shards.map((shard) => shard.id), FIXED_CORPUS_IDS[TABLE_COMPILER],
+    'what the fixed corpus compiles to has changed. If that is meant, give the compiler a new number'
+    + ' (TABLE_COMPILER in src/background/scriptlet-tables.js) and record these ids under it: registered'
+    + ' tables are replaced when the number moves, and only then.');
+  // One number, one output: an entry rewritten in place would hide a change
+  // from every browser that has tables registered.
+  const recorded = Object.values(FIXED_CORPUS_IDS).map((ids) => ids.join());
+  assert.equal(new Set(recorded).size, recorded.length, 'two compiler numbers are on record with the same ids');
+  assert.deepEqual(Object.keys(FIXED_CORPUS_IDS).map(Number), Array.from({ length: TABLE_COMPILER }, (_, i) => i + 1),
+    'every number up to the current one is on record');
 });
 
 // ---------------------------------------------------------------------------
@@ -733,6 +1069,51 @@ test('one rule with many hosts and as many exclusions costs in proportion', () =
   // Indexed: each host and each exclusion once, two labels walked for each
   // of either, and the one exclusion each host is answered with.
   assert.ok(asList.small.steps >= 7 * 300, `${asList.small.steps} steps for 300 hosts and 300 indexed exclusions`);
+});
+
+test('what entity scopes ask of a compile grows in proportion to the rules and to what is entered', () => {
+  const hosts = (n) => Array.from({ length: n }, (_, i) => `n.t${i.toString(36)}`);
+  const shapes = {
+    // One line that names an entity and every host it stands for: each named
+    // host was looked for among the line's own scopes, one by one.
+    'an entity and its hosts on one line': (n) => [rule('noeval', ['n.*', ...hosts(n)])],
+    // Two lines for one entity, each excluding a host below every host named
+    // for it: every host entered read both lists through.
+    'entity rules with long exclusion lists': (n) => {
+      const excluded = hosts(n).map((host) => `a.${host}`);
+      return [rule('aopr', ['n.*'], ['k0'], excluded), rule('aopr', ['n.*'], ['k1'], excluded)];
+    },
+    // Many entities on one line, each with a host named by another line: each
+    // was looked for among the ones the line had already brought.
+    'many entities on one line': (n) => {
+      const names = Array.from({ length: n }, (_, i) => `e${i.toString(36)}`);
+      return [rule('noeval', names.map((name) => `${name}.t`)), rule('aopr', names.map((name) => `${name}.*`), ['x'])];
+    },
+  };
+  const entered = { 'an entity and its hosts on one line': 0, 'entity rules with long exclusion lists': 2, 'many entities on one line': 1 };
+  for (const [label, make] of Object.entries(shapes)) {
+    for (const as of ['listRules', 'userRules']) {
+      const { large } = assertInProportion(`${label}, as ${as}`, (n) => ({ [as]: make(n) }), 300);
+      assert.equal(large.out.stats.entityPairs, entered[label] * 600, `${label}, as ${as}`);
+      assert.equal(large.out.stats.entityCapped, 0);
+      assert.ok(large.steps < 600 * 24, `${label}, as ${as}: ${large.steps} steps at 600`);
+      assert.ok(large.steps >= 600 * 3, `${label}, as ${as}: every scope and every host tried is a step (${large.steps})`);
+    }
+  }
+
+  // The steps are a count here too. 500 hosts named for an entity a rule is
+  // scoped to, against the same rules with the scope renamed to an entity
+  // nothing is named for: what differs is one step for each host read as
+  // standing for the entity, and one for each the rule is then tried under.
+  const naming = rule('noeval', hosts(500));
+  const scoped = counted({ listRules: [naming, rule('aopr', ['n.*'], ['k'])] });
+  const unnamed = counted({ listRules: [naming, rule('aopr', ['zz-unnamed.*'], ['k'])] });
+  assert.equal(scoped.out.stats.entityPairs, 500);
+  assert.ok(scoped.steps - unnamed.steps >= 2 * 500, `${scoped.steps - unnamed.steps} more steps for 500 hosts named and tried`);
+  // And a host that stands under no entity is dropped before it costs one:
+  // two steps in the naming pass (it is read there as a scope and as a host)
+  // and one where it is entered.
+  assert.ok(unnamed.steps <= 3 * 500 + 16, `${unnamed.steps} steps for 500 hosts that name nothing`);
 });
 
 test('an exclusion of any length, under hosts of any depth, costs a bounded number of steps', () => {

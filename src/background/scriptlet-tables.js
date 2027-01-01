@@ -27,9 +27,23 @@
  *     covers the host removes the pair; one below the host travels with the
  *     entry; any other cannot matter. An entity exclusion (`~name.*`) is
  *     turned into the literal it means for that host's public suffix.
+ *   - Entity scopes (`name.*##+js(…)`). The worker applies one wherever
+ *     `name.<public suffix>` is the hostname or one of its parents up to the
+ *     registrable domain (`entityKeys`). No table can list every suffix, but
+ *     the rules name hosts themselves, and a rule scoped to `name.*` is
+ *     entered under each host they name that stands for it: `fmovies.to`,
+ *     once any rule mentions `fmovies.to` or a host below it, in a scope or
+ *     an exclusion. Under such a host the entry is the one the rule would
+ *     have had if it had named the host itself, which is what makes it exact:
+ *     `name.*` is the entity key of that host, and the pages whose
+ *     `entityKeys` hold it through that host are the pages a list rule keyed
+ *     on the host reaches. The lists' rules are entered under hosts the lists
+ *     name, the user's under hosts the user's rules name, so neither table
+ *     depends on the other's rules.
  *
  * Left on the late path, which still delivers them (the dispatcher dedupes):
- * entity scopes (`name.*##+js(…)`), domain-less list rules, hosts that are not
+ * an entity scope on every host the rules do not name (all of them, for an
+ * entity no rule names a host for), domain-less list rules, hosts that are not
  * plain lower-case hostnames, that no URL could have (`isMatchPatternHost`) or
  * that are longer than a name can be (`MAX_HOST_LENGTH`), user rules with an
  * entity exclusion, and what a compile would have to resolve past
@@ -39,8 +53,9 @@
  * and My Filters hold, so what it does is kept in proportion to what it is
  * given: a host is described once, a rule's scopes are read once, and its
  * exclusions are read for each of its hosts only while they are few
- * (`EXCLUSION_SCAN_LIMIT`), and indexed otherwise. The one thing that
- * multiplies by nature is counted and bounded (`MAX_ENTITY_WORK`).
+ * (`EXCLUSION_SCAN_LIMIT`), and indexed otherwise. What multiplies by nature,
+ * an entity against the hosts it stands for, is counted and bounded
+ * (`MAX_ENTITY_WORK`).
  * `stats.steps` is the count of what the loops here did, and
  * tests/sw-harness/scriptlet-tables.test.mjs pins that it grows in proportion.
  *
@@ -69,21 +84,44 @@ export const TABLE_ID_PREFIX = 'nullify-scriptlet-table-';
 export const DEFAULT_SHARD_COUNT = 64;
 
 /**
- * How much one compile resolves of what multiplies, for the lists' tables
+ * Bumped whenever what a compile writes for the same rules changes. The
+ * registration module keeps it in the tables' stamp, and replaces tables a
+ * compiler of another number wrote: they are still right, but they are not
+ * what this one would register, and nothing else would notice until the rules
+ * next change. (Chrome clears user scripts when an extension updates. Where it
+ * does not, a reloaded unpacked copy perhaps, this is what recompiles.)
+ *
+ * 1 stands for every build before the number was kept. tests/sw-harness/
+ * scriptlet-tables.test.mjs records what a fixed corpus compiles to under
+ * each number, and fails when that changes and this does not.
+ */
+export const TABLE_COMPILER = 2;
+
+/**
+ * How much one compile does of what multiplies, for the lists' tables
  * together and for the user's table on a count of its own.
  *
  * Everything else a compile does is in proportion to the rules it is given: a
  * host is described once, a rule's scopes and exclusions are read a fixed
- * number of times. An entity exclusion is the exception. `~name.*` stands for
- * a different host under every key of its rule, so a rule with many keys and
- * many such exclusions asks for their product, in work and in table bytes,
- * and the compile runs on the worker's only thread. Each entity exclusion
- * resolved to a host below a key counts one against this, for the rules whose
- * exclusions are indexed (more than `EXCLUSION_SCAN_LIMIT` of them; below
- * that a rule's keys bound it). No rule in the shipped lists asks for any.
- * Past it a pair that would need more is not entered: it keeps the late
- * path, which delivers it as it always has, and `stats.exclusionCapped`
- * counts it.
+ * number of times. An entity is the exception, twice over. As a scope,
+ * `name.*` is entered under every host named for it, so rules for one entity
+ * and hosts for it ask for their product. As an exclusion, `~name.*` stands
+ * for a different host under every key of its rule, and a rule with many keys
+ * and many such exclusions asks for theirs. In work and in table bytes, and
+ * the compile runs on the worker's only thread.
+ *
+ * So both are counted against this, by what is done and not by what is kept:
+ * one for each host a rule is tried under through an entity scope, whether it
+ * is then entered, found to be one the rule names itself, or excluded; and
+ * one for each entity exclusion resolved to a host below a key, for the rules
+ * whose exclusions are indexed (more than `EXCLUSION_SCAN_LIMIT` of them;
+ * below that a rule's keys bound it). The shipped lists come to a thousand
+ * or two, all of it hosts tried. Once it is spent nothing more is done that
+ * would count: a rule is entered under no further host through its entities
+ * (`stats.entityCapped` counts such rules), and a pair whose exclusions would
+ * need more is not entered (`stats.exclusionCapped`). All of that keeps the
+ * late path, which delivers it as it always has, and the worker says so where
+ * it reports on the tables.
  */
 export const MAX_ENTITY_WORK = 100_000;
 
@@ -164,6 +202,9 @@ function fnv1a(text, seed = 0x811c9dc5) {
   }
   return hash >>> 0;
 }
+
+/** One more UTF-16 code unit into a label's hash. Thirty bits, so it stays a small integer. */
+const labelHash = (hash, unit) => (Math.imul(hash, 31) + unit) & 0x3fffffff;
 
 /** 64 bits of content hash as 16 hex digits: two FNV passes from different seeds. */
 export function contentHash(text) {
@@ -453,6 +494,12 @@ function finishTable(table, label) {
  * @param {(rule: object, origin: 'list'|'user') => boolean} [input.mayRun] the worker's trust gate
  * @returns {{ shards: Array<{id: string, kind: 'list'|'user', matches: string[], code: string,
  *   hosts: number, specs: number}>, stats: Record<string, number> }}
+ *   `stats` counts what was left out and why, and what went in: `pairs` is
+ *   every rule entered under a host, `entityPairs` those of them entered
+ *   through an entity scope, `entityScopes` the entity scopes no host is
+ *   named for, which stay on the late path whole, `entityCapped` and
+ *   `exclusionCapped` what `MAX_ENTITY_WORK` left there, and `userCapped` how
+ *   much of that is the user's table's.
  */
 export function compileScriptletTables({
   listRules = [],
@@ -461,8 +508,9 @@ export function compileScriptletTables({
   mayRun = () => true,
 } = {}) {
   const stats = {
-    unknown: 0, untrusted: 0, genericList: 0, entityScopes: 0, unexpressible: 0,
-    excludedPairs: 0, exclusionCapped: 0, userEntityExclusion: 0, pairs: 0, steps: 0,
+    unknown: 0, untrusted: 0, genericList: 0, entityScopes: 0, entityPairs: 0, entityCapped: 0,
+    unexpressible: 0, excludedPairs: 0, exclusionCapped: 0, userCapped: 0, userEntityExclusion: 0, pairs: 0,
+    steps: 0,
   };
   // What each kind of table has left of MAX_ENTITY_WORK, and the steps taken
   // for it. Apart, so that the user's table is the same whether or not the
@@ -499,8 +547,156 @@ export function compileScriptletTables({
   const literalDomains = (rule) => (Array.isArray(rule.domains) ? rule.domains : [])
     .filter((domain) => typeof domain === 'string' && domain !== '');
 
+  /**
+   * The hosts a set of rules names for the entities among its scopes, by the
+   * entity's name: `fmovies` -> `{ hosts: ['fmovies.co.uk', 'fmovies.to'] }`,
+   * sorted. Only entities with a host are in it.
+   *
+   * A literal hostname anywhere in the rules, in a scope or an exclusion of
+   * any rule, names itself and each parent up to its registrable domain:
+   * `www.fmovies.to` names `www.fmovies.to` for `www.fmovies.*` and
+   * `fmovies.to` for `fmovies.*`. Those are exactly the hosts and the keys
+   * `entityKeys` pairs up, so a host found here for `name.*` is one the
+   * worker's lookup applies `name.*` to, with every host below it short of a
+   * public suffix. A host that cannot be a key names nothing, and neither
+   * does an address, a public suffix or a single label: they have no entity.
+   */
+  const namedFor = (rules, work) => {
+    const named = new Map();
+    for (let r = 0; r < rules.length; r++) {
+      const scopes = rules[r]?.domains;
+      if (!Array.isArray(scopes)) continue;
+      work.steps += scopes.length;
+      for (let i = 0; i < scopes.length; i++) {
+        const scope = scopes[i];
+        if (typeof scope === 'string' && scope.endsWith('.*')) named.set(scope.slice(0, -2), null);
+      }
+    }
+    if (named.size === 0) return named; // no entity scope: nothing is looked for
+    // Every name a host can stand under ends in the label its registrable
+    // domain starts with: `www.fmovies.to` can stand under `www.fmovies` and
+    // `fmovies`. So a host is first read label by label, and dropped unless
+    // one of them, the last aside, is a label some entity's name ends in.
+    // Nearly every host the rules name is dropped there, before anything is
+    // asked of the suffix list and without a string being cut. It only saves
+    // work: what it drops would have named nothing.
+    const labels = new Set();
+    for (const name of named.keys()) {
+      let hash = 0;
+      for (let i = name.lastIndexOf('.') + 1; i < name.length; i++) hash = labelHash(hash, name.charCodeAt(i));
+      labels.add(hash);
+    }
+    const note = (literal) => {
+      if (typeof literal !== 'string') return;
+      let candidate = false;
+      for (let i = 0, hash = 0; i < literal.length && !candidate; i++) {
+        const unit = literal.charCodeAt(i);
+        if (unit !== 46) hash = labelHash(hash, unit);
+        else {
+          candidate = labels.has(hash);
+          hash = 0;
+        }
+      }
+      if (!candidate || literal.endsWith('.*')) return;
+      const info = describe(literal);
+      if (info === null || info.exact || info.suffix === null) return;
+      // `literal` from each label on, as long as a name is left before
+      // `.suffix`: the last such is its registrable domain. A single label is
+      // its own suffix, with no name before it, and names nothing.
+      const end = literal.length - info.suffix.length - 1;
+      for (let start = 0; start < end; start = literal.indexOf('.', start) + 1) {
+        work.steps += 1;
+        const name = literal.slice(start, end);
+        const hosts = named.get(name);
+        if (hosts === undefined) continue;
+        const host = start === 0 ? literal : literal.slice(start);
+        if (hosts === null) named.set(name, new Set([host]));
+        else hosts.add(host);
+      }
+    };
+    // Every host of every rule goes through here, so these are plain loops:
+    // an iterator a host was a tenth of what the compile allocated.
+    const noteAll = (literals) => {
+      if (!Array.isArray(literals)) return;
+      work.steps += literals.length;
+      for (let i = 0; i < literals.length; i++) note(literals[i]);
+    };
+    for (let r = 0; r < rules.length; r++) {
+      const rule = rules[r];
+      if (!rule) continue;
+      noteAll(rule.domains);
+      noteAll(rule.excludedDomains);
+    }
+    // Sorted, so that what a table holds, and which hosts are reached before
+    // the bound, do not depend on which rule named a host first. `rule` marks
+    // the last rule that took the entity: a scope written twice is taken once.
+    for (const [name, hosts] of named) {
+      if (hosts === null) named.delete(name);
+      else named.set(name, { hosts: [...hosts].sort(), rule: 0 });
+    }
+    return named;
+  };
+
+  /**
+   * Enter a rule under the hosts named for its entity scopes, through `enter`,
+   * as long as the bound allows. Every host it is tried under counts, entered
+   * or not. A host the rule names itself is the caller's, and has been dealt
+   * with. Two entities never share a host, so none comes up twice.
+   *
+   * @param {string[][]} entities the hosts of each of the rule's entities
+   * @param {string[]} domains the rule's own scopes
+   * @param {{room: number, steps: number}} work
+   * @param {(host: string) => boolean} enter
+   * @returns {number} pairs entered
+   */
+  const enterUnderNamed = (entities, domains, work, enter) => {
+    // The rule's own scopes are asked once for every host: as they stand
+    // while they are few, through a set built once when they are not (the
+    // length that decides for a rule's exclusions decides here too).
+    const own = domains.length > EXCLUSION_SCAN_LIMIT ? new Set(domains) : null;
+    work.steps += domains.length;
+    let entered = 0;
+    for (const hosts of entities) {
+      for (const host of hosts) {
+        if (work.room <= 0) {
+          stats.entityCapped += 1;
+          return entered;
+        }
+        work.room -= 1;
+        work.steps += 1;
+        if (own === null ? domains.includes(host) : own.has(host)) continue;
+        if (enter(host)) entered += 1;
+      }
+    }
+    return entered;
+  };
+
   // ---- list rules -----------------------------------------------------------
   const listTables = Array.from({ length: Math.max(1, shardCount) }, newTable);
+  const listNamed = namedFor(listRules, listWork);
+  let serial = 0;
+  /** Enter a list rule under `host`. False when it cannot be, or does not apply there. */
+  const enterListRule = (host, fragment, exclusions) => {
+    const info = describe(host);
+    if (info === null) {
+      stats.unexpressible += 1;
+      return false;
+    }
+    const below = exclusions(host, info.suffix, info.exact);
+    if (below === null) {
+      stats.excludedPairs += 1;
+      return false;
+    }
+    if (below === OVER_BOUND) {
+      stats.exclusionCapped += 1;
+      return false;
+    }
+    const barred = info.barriers.length === 0 ? below : [...new Set([...below, ...info.barriers])].sort();
+    const table = listTables[fnv1a(info.registrable) % listTables.length];
+    addEntry(table, info.exact ? `=${host}` : host, fragment, barred);
+    stats.pairs += 1;
+    return true;
+  };
   for (const rule of listRules) {
     if (!usable(rule, 'list')) continue;
     const domains = literalDomains(rule);
@@ -511,34 +707,53 @@ export function compileScriptletTables({
     const fragment = encodeScriptletSpec(rule);
     const exclusions = exclusionsOf(Array.isArray(rule.excludedDomains) ? rule.excludedDomains : [], listWork);
     listWork.steps += domains.length;
+    serial += 1;
+    let entities = null;
     for (const host of domains) {
       if (host.endsWith('.*')) {
-        stats.entityScopes += 1;
+        const named = listNamed.get(host.slice(0, -2));
+        if (named === undefined) stats.entityScopes += 1; // no host is named for it: the late path
+        else if (named.rule !== serial) {
+          named.rule = serial;
+          (entities ??= []).push(named.hosts);
+        }
         continue;
       }
-      const info = describe(host);
-      if (info === null) {
-        stats.unexpressible += 1;
-        continue;
-      }
-      const below = exclusions(host, info.suffix, info.exact);
-      if (below === null) {
-        stats.excludedPairs += 1;
-        continue;
-      }
-      if (below === OVER_BOUND) {
-        stats.exclusionCapped += 1;
-        continue;
-      }
-      const barred = info.barriers.length === 0 ? below : [...new Set([...below, ...info.barriers])].sort();
-      const table = listTables[fnv1a(info.registrable) % listTables.length];
-      addEntry(table, info.exact ? `=${host}` : host, fragment, barred);
-      stats.pairs += 1;
+      enterListRule(host, fragment, exclusions);
     }
+    if (entities === null) continue;
+    // An entity scope, entered under each host named for it exactly as the
+    // rule would be had it named that host itself: the same key, the same
+    // exclusions resolved against the same suffix, the same stop at a public
+    // suffix below.
+    stats.entityPairs += enterUnderNamed(entities, domains, listWork, (host) => enterListRule(host, fragment, exclusions));
   }
 
   // ---- user rules -----------------------------------------------------------
   const userTable = newTable();
+  // The user's entity scopes go under the hosts the user's own rules name,
+  // never under the lists': this table is compiled alone when only the user's
+  // rules have changed, and has to come out the same then.
+  const userNamed = namedFor(userRules, userWork);
+  /** Enter a user rule under a host named for one of its entities. False when it does not apply there. */
+  const enterUserRuleUnderNamed = (host, fragment, exclusions) => {
+    const info = describe(host);
+    if (info === null) {
+      stats.unexpressible += 1;
+      return false;
+    }
+    const below = exclusions(host, null, false);
+    if (below === null) {
+      stats.excludedPairs += 1;
+      return false;
+    }
+    // The one place a user rule stops at a public suffix: the worker matches
+    // an entity scope through `entityKeys`, whoever wrote it.
+    const barred = info.barriers.length === 0 ? below : [...new Set([...below, ...info.barriers])].sort();
+    addEntry(userTable, host, fragment, barred);
+    stats.pairs += 1;
+    return true;
+  };
   for (const rule of userRules) {
     if (!usable(rule, 'user')) continue;
     const excluded = Array.isArray(rule.excludedDomains) ? rule.excludedDomains : [];
@@ -564,9 +779,16 @@ export function compileScriptletTables({
     // No entity exclusion reaches this point, so none is resolved, and the
     // bound is never met here.
     const exclusions = exclusionsOf(excluded, userWork);
+    serial += 1;
+    let entities = null;
     for (const host of domains) {
       if (host.endsWith('.*')) {
-        stats.entityScopes += 1;
+        const named = userNamed.get(host.slice(0, -2));
+        if (named === undefined) stats.entityScopes += 1;
+        else if (named.rule !== serial) {
+          named.rule = serial;
+          (entities ??= []).push(named.hosts);
+        }
         continue;
       }
       if (describe(host) === null) {
@@ -581,6 +803,13 @@ export function compileScriptletTables({
       addEntry(userTable, host, fragment, below);
       stats.pairs += 1;
     }
+    if (entities === null) continue;
+    // A host the rule names itself is not entered again: that entry is the
+    // wider one, or it was left out for a reason that holds here too.
+    const cappedBefore = stats.entityCapped;
+    stats.entityPairs += enterUnderNamed(entities, domains, userWork,
+      (host) => enterUserRuleUnderNamed(host, fragment, exclusions));
+    stats.userCapped += stats.entityCapped - cappedBefore;
   }
 
   const width = String(listTables.length - 1).length;

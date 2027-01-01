@@ -995,8 +995,10 @@ const SHIPPED_BUDGETS = {
 // wrote.
 //
 // Per byte of table, so that a list refresh, which grows both, does not move it.
+// 22 before entity scopes were entered under the hosts the rules name: finding
+// those hosts reads every host of every rule once more.
 const TABLE_BUDGETS = {
-  'tables.compile.alloc-per-table-byte': { recorded: 22, margin: 8 },
+  'tables.compile.alloc-per-table-byte': { recorded: 23, margin: 8 },
 };
 
 test('budget, shipped index: what compiling the scriptlet tables allocates for each byte of table', { skip: NEEDS_RULES }, async (t) => {
@@ -1049,12 +1051,15 @@ const NEEDS_DIST = HAVE_DIST ? false : 'dist/ has not been built (npm run build:
 // margin stays room for what comes next and is not spent on what is known.
 // The same for the scriptlet-table series after them: service-worker.js was
 // 226,536 bytes before the compile indexed a rule's exclusions and bounded
-// what multiplies in them.
+// what multiplies in them (227,999), and entered entity scopes under the hosts
+// the rules name, kept its number in the tables' stamp and reported what its
+// bound left out (230,391). The last of those is also the sentence options.js
+// gained (23,835 before).
 const BUNDLE_BUDGETS = {
-  'service-worker.js': { recorded: 227999, margin: 8192 },
+  'service-worker.js': { recorded: 230391, margin: 8192 },
   'content.js': { recorded: 55381, margin: 4096 },
   'popup.js': { recorded: 5896, margin: 1024 },
-  'options.js': { recorded: 23835, margin: 2048 },
+  'options.js': { recorded: 24051, margin: 2048 },
   'youtube-shield.js': { recorded: 11145, margin: 1024 },
   'scriptlets-world.js': { recorded: 71347, margin: 4096 },
   'scriptlets-main.js': { recorded: 73773, margin: 4096 },

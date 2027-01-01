@@ -13,15 +13,20 @@
  * code that runs in the page (src/scriptlets/table-runtime.js).
  *
  * Expected to differ, and checked to differ in exactly this way: a rule that
- * reaches the hostname only through an entity scope (`name.*`) is not in any
- * table and arrives with the worker's reply instead.
+ * reaches the hostname only through an entity scope (`name.*`) is in a table
+ * where the rules themselves name the host the scope stands for there, and
+ * nowhere else. On every other host it arrives with the worker's reply
+ * instead. Which hosts are named is worked out here from the rules, with the
+ * worker's own `entityKeys` (`namedHosts` below), never from a list kept by
+ * hand.
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import test from 'node:test';
 
-import { compileScriptletTables } from '../../src/background/scriptlet-tables.js';
-import { lookupDomains } from '../../src/shared/psl.js';
+import { compileScriptletTables, isMatchPatternHost } from '../../src/background/scriptlet-tables.js';
+import { entityKeys, scopeCoversHostname } from '../../src/shared/hostname.js';
+import { ancestorDomains, lookupDomains } from '../../src/shared/psl.js';
 import { TABLE_HANDOFF, encodeScriptletSpec } from '../../src/shared/scriptlet-channel.js';
 import { KNOWN_SCRIPTLET_NAMES } from '../../src/shared/scriptlet-names.js';
 import { lookupPayload } from '../../src/scriptlets/table-runtime.js';
@@ -66,22 +71,69 @@ function makeFrame(shards) {
   };
 }
 
-/** The worker's answer for `host`, split by whether a table is expected to carry the rule. */
-async function workerAnswer(hooks, host, { userRules = false } = {}) {
+const PLAIN_HOSTNAME = /^[a-z0-9-]+(?:\.[a-z0-9-]+)*$/;
+
+/**
+ * The hosts a set of rules names, as the compiler is specified to read them:
+ * every literal hostname in a scope or an exclusion of any rule, provided a
+ * frame could have it, and each of its parents up to the registrable domain.
+ * Those are the hosts `entityKeys` gives a key: for `www.fmovies.to` they are
+ * `www.fmovies.to` (`www.fmovies.*`) and `fmovies.to` (`fmovies.*`).
+ *
+ * @param {Array<object>} rules
+ * @returns {Set<string>}
+ */
+function namedHosts(rules) {
+  const named = new Set();
+  const literals = [];
+  for (const r of rules) literals.push(...(r.domains || []), ...(r.excludedDomains || []));
+  for (const host of literals) {
+    if (typeof host !== 'string' || host.endsWith('.*')) continue;
+    if (!PLAIN_HOSTNAME.test(host) || !isMatchPatternHost(host)) continue;
+    const chain = [...ancestorDomains(host)];
+    entityKeys(host).forEach((_key, at) => named.add(chain[at]));
+  }
+  return named;
+}
+
+/** The named hosts by the entity each stands for: `fmovies.*` -> ['fmovies.to', …]. */
+function namedByEntity(named) {
+  const byEntity = new Map();
+  for (const host of named) {
+    const [entity] = entityKeys(host);
+    if (!byEntity.has(entity)) byEntity.set(entity, []);
+    byEntity.get(entity).push(host);
+  }
+  return byEntity;
+}
+
+/**
+ * The worker's answer for `host`, split by whether a table is expected to
+ * carry the rule. `named` is what `namedHosts` gives for the rules the tables
+ * under test were compiled from.
+ */
+async function workerAnswer(hooks, host, { userRules = false, named = new Set() } = {}) {
   const rules = (await hooks.getScriptletRulesForPage(host)).filter((r) => KNOWN_SCRIPTLET_NAMES.has(r.name));
   const reachable = new Set(lookupDomains(host));
+  // The host each entity key of this hostname stands for here: the hostname
+  // itself for the first key, its parent for the next, and so on.
+  const keys = entityKeys(host);
+  const chain = [...ancestorDomains(host)];
   const early = new Set();
   const late = new Set();
+  const throughEntity = new Set();
   for (const r of rules) {
     const domains = r.domains || [];
     const literal = userRules
       ? domains.length === 0 || domains.some((d) => !d.endsWith('.*') && (host === d || host.endsWith(`.${d}`)))
       : domains.some((d) => !d.endsWith('.*') && reachable.has(d));
-    const tableable = literal && !(userRules && (r.excludedDomains || []).some((d) => d.endsWith('.*')));
+    const entity = domains.some((d) => d.endsWith('.*') && keys.includes(d) && named.has(chain[keys.indexOf(d)]));
+    const tableable = (literal || entity) && !(userRules && (r.excludedDomains || []).some((d) => d.endsWith('.*')));
     (tableable ? early : late).add(encodeScriptletSpec(r));
+    if (tableable && !literal) throughEntity.add(encodeScriptletSpec(r));
   }
   for (const spec of early) late.delete(spec);
-  return { early: [...early].sort(), late: [...late].sort() };
+  return { early: [...early].sort(), late: [...late].sort(), throughEntity: throughEntity.size };
 }
 
 async function compare(hooks, frame, hosts, options) {
@@ -89,11 +141,13 @@ async function compare(hooks, frame, hosts, options) {
   let withSpecs = 0;
   let lateOnly = 0;
   let twoTables = 0;
+  let throughEntity = 0;
   for (const host of hosts) {
     const expected = await workerAnswer(hooks, host, options);
     const actual = frame(host);
     if (expected.early.length > 0) withSpecs += 1;
     if (expected.late.length > 0) lateOnly += 1;
+    if (expected.throughEntity > 0) throughEntity += 1;
     if (actual.tables > 1) twoTables += 1;
     if (JSON.stringify(actual.specs) !== JSON.stringify(expected.early)) {
       differences.push({
@@ -103,7 +157,7 @@ async function compare(hooks, frame, hosts, options) {
       });
     }
   }
-  return { differences, withSpecs, lateOnly, twoTables };
+  return { differences, withSpecs, lateOnly, twoTables, throughEntity };
 }
 
 // ---------------------------------------------------------------------------
@@ -131,6 +185,22 @@ const SHAPES = [
   rule('nostif', ['localhost', 'internal', 'corp'], ['entity exclusion below a single label'], ['private.*', 'x.y.*']),
   rule('aopr', ['google.*', 'www.google.*'], ['entity only']),
   rule('aopr', ['maps.google.com', 'google.*'], ['entity and literal']),
+  // Entity scopes, and the rules that name hosts for them (or do not).
+  rule('nostif', ['shapes.*'], ['entity with exclusions'], ['shop.shapes.*', 'shapes.de', 'deep.www.shapes.co.uk']),
+  rule('noeval', ['shapes.com', 'www.shapes.co.uk', 'shapes.de']),
+  rule('aopw', ['shapes.*', 'shapes.com'], ['named both ways'], ['x.shapes.com']),
+  rule('aopw', ['amazonaws.*'], ['entity above an interior suffix']),
+  rule('aopw', ['bucket.*'], ['entity below an interior suffix']),
+  rule('aopr', ['github.*', 'co.*', 'someone.*'], ['a suffix is no entity; the host below it is one']),
+  rule('aopr', ['detectors.*', 'private.*'], ['entity under a label the list does not name']),
+  rule('aopr', ['city.*', 'foo.*', 'kawasaki.*'], ['entity at a wildcard suffix and its exception']),
+  rule('set-constant', ['onlyex.*'], ['named', 'only by an exclusion']),
+  rule('noeval', ['unrelated.test'], [], ['www.onlyex.to']),
+  rule('set-constant', ['byunknown.*'], ['named', 'only by a rule that cannot run']),
+  rule('no-such-scriptlet', ['cdn.byunknown.se']),
+  rule('aopr', ['twice.*'], ['excluded as an entity too'], ['twice.*']),
+  rule('noeval', ['twice.org']),
+  rule('aopr', ['never-named.*'], ['nothing names a host for it']),
   rule('trusted-set-constant', ['example.com'], ['x', '{"a":1}']),
   rule('no-such-scriptlet', ['example.com'], ['unknown']),
   rule('aopr', ['example.com'], ['plain']), // a duplicate
@@ -149,6 +219,12 @@ const SHAPE_HOSTS = [
   'maps.google.com', 'maps.google.co.uk', 'ok.example', 'noxx.to', 'unrelated.test',
   'private.localhost', 'a.private.localhost', 'open.localhost', 'internal', 'private.internal', 'open.internal',
   'corp', 'private.corp', 'y.corp', 'x.y.corp', 'deep.x.y.corp',
+  'shapes.com', 'www.shapes.com', 'shop.shapes.com', 'a.shop.shapes.com', 'x.shapes.com', 'shapes.co.uk',
+  'www.shapes.co.uk', 'deep.www.shapes.co.uk', 'x.deep.www.shapes.co.uk', 'shop.shapes.co.uk', 'shapes.de',
+  'www.shapes.de', 'shapes.net', 'www.shapes.net', 'amazonaws.s3.amazonaws.com', 'x.amazonaws.s3.amazonaws.com',
+  'amazonaws.co.uk', 'github.com', 'someone.com', 'detectors.test', 'onlyex.to', 'www.onlyex.to', 'cdn.onlyex.to',
+  'onlyex.net', 'byunknown.se', 'cdn.byunknown.se', 'byunknown.com', 'twice.org', 'www.twice.org', 'never-named.com',
+  'www.never-named.co.uk', 'kawasaki.com',
 ];
 
 test('every shape of rule: the tables answer what the worker answers', async () => {
@@ -159,13 +235,69 @@ test('every shape of rule: the tables answer what the worker answers', async () 
   const listRules = await hooks.db.getAllScriptletRules();
   assert.ok(listRules.length >= SHAPES.length - 2, `the index holds the rules (${listRules.length})`);
 
+  const named = namedHosts(listRules);
   for (const shardCount of [1, 5, 64]) {
     const { shards } = compileScriptletTables({ listRules, shardCount, mayRun: hooks.mayRunScriptlet });
-    const result = await compare(hooks, makeFrame(shards), SHAPE_HOSTS);
+    const result = await compare(hooks, makeFrame(shards), SHAPE_HOSTS, { named });
     assert.deepEqual(result.differences, [], `at ${shardCount} shards`);
-    assert.ok(result.withSpecs >= 30, `${result.withSpecs} hosts had something to compare`);
-    assert.ok(result.lateOnly >= 4, 'and some had entity-scoped rules the tables rightly lack');
+    assert.ok(result.withSpecs >= 60, `${result.withSpecs} hosts had something to compare`);
+    assert.ok(result.throughEntity >= 20, `${result.throughEntity} of them a rule that only an entity scope brings there`);
+    assert.ok(result.lateOnly >= 10, `and ${result.lateOnly} had entity-scoped rules the tables rightly lack`);
   }
+
+  // The boundary, host by host: which side of it each of these is on follows
+  // from the rules above, and is spelled out here so that it cannot drift.
+  const { shards } = compileScriptletTables({ listRules, mayRun: hooks.mayRunScriptlet });
+  const frame = makeFrame(shards);
+  const has = (host, text) => frame(host).specs.some((spec) => spec.includes(text));
+  const late = async (host, text) => (await workerAnswer(hooks, host, { named })).late.some((spec) => spec.includes(text));
+  assert.equal(has('google.com', 'entity only'), true, 'maps.google.com names google.com');
+  assert.equal(has('www.google.de', 'entity only'), false);
+  assert.equal(await late('www.google.de', 'entity only'), true, 'nothing names google.de: the reply brings the rule');
+  assert.equal(has('shapes.co.uk', 'entity with exclusions'), true, 'named through www.shapes.co.uk');
+  assert.equal(has('shop.shapes.co.uk', 'entity with exclusions'), false, '`~shop.shapes.*`');
+  assert.equal(has('x.deep.www.shapes.co.uk', 'entity with exclusions'), false, 'a literal exclusion below the host');
+  assert.equal(has('shapes.de', 'entity with exclusions'), false, 'excluded by name');
+  assert.equal(has('shapes.de', 'named both ways'), true);
+  assert.equal(has('shapes.net', 'named both ways'), false);
+  assert.equal(await late('shapes.net', 'named both ways'), true);
+  assert.equal(has('console.amazonaws.com', 'entity above an interior suffix'), true);
+  assert.equal(has('bucket.s3.amazonaws.com', 'entity above an interior suffix'), false, 'the suffix stops it');
+  assert.equal(has('a.bucket.s3.amazonaws.com', 'entity below an interior suffix'), true);
+  assert.equal(has('someone.github.io', 'a suffix is no entity'), true, '`someone.*`');
+  assert.equal(has('other.github.io', 'a suffix is no entity'), false);
+  assert.equal(has('x.detectors.localhost', 'entity under a label'), true);
+  assert.equal(has('x.city.kawasaki.jp', 'entity at a wildcard suffix'), true, '`city.*`, at the exception');
+  assert.equal(has('x.foo.kawasaki.jp', 'entity at a wildcard suffix'), false, 'foo.kawasaki.jp is a suffix');
+  assert.equal(has('cdn.onlyex.to', 'only by an exclusion'), true);
+  assert.equal(has('byunknown.se', 'only by a rule that cannot run'), true);
+  assert.equal(has('www.twice.org', 'excluded as an entity too'), false);
+  assert.equal(await late('www.twice.org', 'excluded as an entity too'), false, 'and the worker agrees');
+  assert.equal(await late('never-named.com', 'nothing names a host'), true);
+  hooks.cancelPendingStatsPersistForTest();
+});
+
+test('names do not cross between the lists and the user: each table is entered under its own rules\' hosts only', async () => {
+  const listRules = [rule('aopr', ['crossing.*', 'listed.*'], ['the lists\' entity rule']), rule('noeval', ['listed.to'])];
+  const userScriptletRules = [rule('aopw', ['crossing.*', 'listed.*'], ['the user\'s entity rule']), rule('nostif', ['crossing.to'], ['u'])];
+  const { hooks } = await loadServiceWorker({
+    awaitReady: true,
+    packagedSources: { easylist: { cosmetic: emptyCosmetic(), scriptlets: listRules } },
+    seed: { userScriptletRules },
+  });
+  const { shards } = compileScriptletTables({
+    listRules: await hooks.db.getAllScriptletRules(), userRules: userScriptletRules, mayRun: hooks.mayRunScriptlet,
+  });
+  const frame = makeFrame(shards);
+  const worker = async (host) => (await hooks.getScriptletRulesForPage(host)).map((r) => encodeScriptletSpec(r)).sort();
+  const LIST = '["aopr",["the lists\' entity rule"]]';
+  const USER = '["aopw",["the user\'s entity rule"]]';
+
+  // The worker runs all of them on both hosts; what differs is how early.
+  assert.deepEqual(await worker('crossing.to'), [LIST, USER, '["nostif",["u"]]'].sort());
+  assert.deepEqual(await worker('listed.to'), [LIST, USER, '["noeval",[]]'].sort());
+  assert.deepEqual(frame('crossing.to').specs, [USER, '["nostif",["u"]]'].sort(), 'named by the user: the lists\' rule stays late');
+  assert.deepEqual(frame('listed.to').specs, [LIST, '["noeval",[]]'].sort(), 'named by the lists: the user\'s rule stays late');
   hooks.cancelPendingStatsPersistForTest();
 });
 
@@ -208,6 +340,12 @@ test('every shape of user rule: the user table answers what the worker answers',
     rule('nostif', [], ['underscore'], ['my_host.example']),
     rule('aopr', [], ['bracketed address'], ['[::1]']),
     rule('aopw', ['example.com'], ['odd below a host'], ['my_host.example.com']),
+    // Entity scopes. The user's own rules name example.com, amazonaws.com and
+    // (in an exclusion) shop.mine.to; nothing of the user's names google.
+    rule('set-constant', ['example.*', 'amazonaws.*', 'mine.*'], ['user entity', 'x'], ['private.example.com']),
+    rule('noeval', ['unrelated.test'], ['naming'], ['shop.mine.to']),
+    rule('aopw', ['example.*', 'example.com'], ['entity scope, entity exclusion'], ['shop.*']),
+    rule('nostif', ['amazonaws.*', 'amazonaws.com'], ['named both ways']),
   ];
   const { hooks } = await loadServiceWorker({ awaitReady: true, seed: { userScriptletRules } });
   const { shards } = compileScriptletTables({ userRules: userScriptletRules, mayRun: hooks.mayRunScriptlet });
@@ -215,22 +353,193 @@ test('every shape of user rule: the user table answers what the worker answers',
 
   const hosts = ['example.com', 'www.example.com', 'bank.example', 'online.bank.example', 'github.io', 'someone.github.io',
     'private.github.io', 'x.private.github.io', 'bbc.co.uk', 'google.com', 'www.google.de', 'bucket.s3.amazonaws.com',
-    'unrelated.test', 'localhost', '10.0.0.1', 'my_host.example', 'www.my_host.example', '[::1]', 'my_host.example.com'];
-  const result = await compare(hooks, makeFrame(shards), hosts, { userRules: true });
+    'unrelated.test', 'localhost', '10.0.0.1', 'my_host.example', 'www.my_host.example', '[::1]', 'my_host.example.com',
+    'private.example.com', 'x.private.example.com', 'shop.example.com', 'example.org', 'amazonaws.com',
+    'console.amazonaws.com', 's3.amazonaws.com', 'amazonaws.s3.amazonaws.com', 'mine.to', 'shop.mine.to', 'www.mine.to',
+    'mine.net'];
+  const named = namedHosts(userScriptletRules);
+  const frame = makeFrame(shards);
+  const result = await compare(hooks, frame, hosts, { userRules: true, named });
   assert.deepEqual(result.differences, []);
   assert.equal(result.withSpecs, hosts.length, 'a generic rule reaches every host');
+  assert.ok(result.throughEntity >= 6, `${result.throughEntity} hosts get a rule that only an entity scope brings there`);
+
+  const has = (host, text) => frame(host).specs.some((spec) => spec.includes(text));
+  assert.equal(has('www.example.com', 'user entity'), true);
+  assert.equal(has('x.private.example.com', 'user entity'), false, 'the rule\'s own exclusion');
+  assert.equal(has('console.amazonaws.com', 'user entity'), true);
+  assert.equal(has('bucket.s3.amazonaws.com', 'user entity'), false, 'an entity stops at a public suffix');
+  assert.equal(has('bucket.s3.amazonaws.com', 'no suffix stop for the user'), true, 'the user\'s literal host does not');
+  assert.equal(has('bucket.s3.amazonaws.com', 'named both ways'), true, 'the literal scope of the same rule reaches it');
+  assert.equal(has('www.mine.to', 'user entity'), true, 'named by an exclusion of another of the user\'s rules');
+  assert.equal(has('mine.net', 'user entity'), false);
+  assert.equal(has('example.com', 'entity scope, entity exclusion'), false, 'such a rule keeps the late path whole');
+  assert.equal(has('google.com', '"entity"'), false, 'the user names no google host');
   hooks.cancelPendingStatsPersistForTest();
+});
+
+// ---------------------------------------------------------------------------
+// Rules nobody wrote: the same comparison over generated rule sets
+// ---------------------------------------------------------------------------
+
+/**
+ * Rule sets made from a fixed seed, so that the shapes above are not the only
+ * ones the two sides are compared on: names that are also suffixes, entities
+ * of one and two labels, scopes and exclusions that are hosts, entities or
+ * public suffixes, under suffixes of every kind the list has (a plain TLD, two
+ * labels, a private suffix, one that sits below an ordinary host, a wildcard
+ * and its exception, a label the list does not name).
+ */
+function generatedRuleSets(seed) {
+  let state = seed;
+  const next = () => {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    return state / 4294967296;
+  };
+  const pick = (list) => list[Math.floor(next() * list.length)];
+  const suffixes = ['com', 'to', 'co.uk', 'de', 'github.io', 's3.amazonaws.com', 'amazonaws.com', 'kawasaki.jp',
+    'city.kawasaki.jp', 'foo.kawasaki.jp', 'localhost', 'internal', 'blogspot.com', 'nordland.no', 'bo.nordland.no', 'ck', 'www.ck'];
+  const labels = ['alpha', 'beta', 'amazonaws', 'bucket', 'city', 'www', 'shop', 'a', 'blogspot', 'github', 'co', 's3', 'bo'];
+  const host = () => {
+    const parts = [];
+    for (let i = 1 + Math.floor(next() * 3); i > 0; i--) parts.push(pick(labels));
+    return `${parts.join('.')}.${pick(suffixes)}`;
+  };
+  const entity = () => (next() < 0.75 ? `${pick(labels)}.*` : `${pick(labels)}.${pick(labels)}.*`);
+  const make = (tag) => {
+    const domains = new Set();
+    for (let i = 1 + Math.floor(next() * 3); i > 0; i--) {
+      domains.add(next() < 0.45 ? entity() : (next() < 0.1 ? pick(suffixes) : host()));
+    }
+    const excluded = [];
+    if (next() < 0.4) excluded.push(next() < 0.5 ? entity() : host());
+    if (next() < 0.15) excluded.push(pick(suffixes));
+    return rule('aopr', [...domains], [tag], excluded);
+  };
+  return {
+    listRules: Array.from({ length: 14 }, (_, i) => make(`list ${i}`)),
+    userRules: Array.from({ length: 7 }, (_, i) => make(`user ${i}`)),
+    suffixes,
+  };
+}
+
+/** Hostnames that put a set of rules to the test: each host in them, what lies below it, and each entity under every suffix. */
+function probesFor(rules, suffixes) {
+  const probes = new Set();
+  const below = (host) => {
+    probes.add(host);
+    probes.add(`x.${host}`);
+    probes.add(`y.x.${host}`);
+  };
+  for (const r of rules) {
+    for (const scope of [...r.domains, ...r.excludedDomains]) {
+      if (!scope.endsWith('.*')) below(scope);
+      else for (const suffix of suffixes) below(`${scope.slice(0, -1)}${suffix}`);
+    }
+  }
+  return [...probes].filter((host) => PLAIN_HOSTNAME.test(host) && isMatchPatternHost(host));
+}
+
+test('generated rule sets: the tables answer what the worker answers, for the lists\' rules and for the user\'s', async (t) => {
+  let compared = 0;
+  let throughEntity = 0;
+  let lateOnly = 0;
+  for (let round = 0; round < 24; round++) {
+    const { listRules: generated, userRules, suffixes } = generatedRuleSets(20270101 + round);
+
+    // The lists' rules, in a worker that has only those.
+    const lists = await loadServiceWorker({
+      awaitReady: true,
+      packagedSources: { easylist: { cosmetic: emptyCosmetic(), scriptlets: generated } },
+    });
+    const listRules = await lists.hooks.db.getAllScriptletRules();
+    const listTables = compileScriptletTables({
+      listRules, shardCount: [1, 5, 64][round % 3], mayRun: lists.hooks.mayRunScriptlet,
+    });
+    const ofLists = await compare(lists.hooks, makeFrame(listTables.shards), probesFor(generated, suffixes),
+      { named: namedHosts(listRules) });
+    assert.deepEqual(ofLists.differences.slice(0, 3), [], `the lists' rules, seed ${20270101 + round}`);
+    lists.hooks.cancelPendingStatsPersistForTest();
+
+    // The user's rules, in a worker that has only those.
+    const user = await loadServiceWorker({ awaitReady: true, seed: { userScriptletRules: userRules } });
+    const userTables = compileScriptletTables({ userRules, mayRun: user.hooks.mayRunScriptlet });
+    const ofUser = await compare(user.hooks, makeFrame(userTables.shards), probesFor(userRules, suffixes),
+      { userRules: true, named: namedHosts(userRules) });
+    assert.deepEqual(ofUser.differences.slice(0, 3), [], `the user's rules, seed ${20270101 + round}`);
+    user.hooks.cancelPendingStatsPersistForTest();
+
+    compared += ofLists.withSpecs + ofUser.withSpecs;
+    throughEntity += ofLists.throughEntity + ofUser.throughEntity;
+    lateOnly += ofLists.lateOnly + ofUser.lateOnly;
+  }
+  t.diagnostic(`${compared} hostnames with a rule in a table, ${throughEntity} of them one that only an entity scope brings there,`
+    + ` ${lateOnly} with a rule left to the reply`);
+  assert.ok(compared > 3_000 && throughEntity > 1_500 && lateOnly > 6_000, 'the generator still reaches both sides of the line');
 });
 
 // ---------------------------------------------------------------------------
 // The shipped index
 // ---------------------------------------------------------------------------
 
+/**
+ * Everything about the entity scopes of `rules`, worked out from the rules
+ * and `named`: which hosts to ask the tables about, and what the compiler's
+ * own counters should come to.
+ *
+ * @param {Array<object>} rules the rules that run (known name, trusted)
+ * @param {Set<string>} named what `namedHosts` gave
+ */
+function entityCases(rules, named) {
+  const byEntity = namedByEntity(named);
+  const entityHosts = new Set(); // a rule is scoped to the entity this host is named for
+  const unnamedHosts = new Set(); // covered by an entity scope, and named by nothing
+  const below = new Set(); // the rules' exclusions, as hosts under an entity host
+  let scopesNamed = 0;
+  let scopesUnnamed = 0;
+  let pairsExpected = 0;
+  for (const r of rules) {
+    const excluded = r.excludedDomains || [];
+    const under = new Set();
+    for (const scope of r.domains || []) {
+      if (!scope.endsWith('.*')) continue;
+      const namedForScope = byEntity.get(scope);
+      if (namedForScope === undefined) {
+        scopesUnnamed += 1;
+        // `name.com`, unless that is a public suffix or the rules name it
+        // after all; then the rule is simply not tried from here.
+        const host = `${scope.slice(0, -1)}com`;
+        if (scopesUnnamed % 3 === 0 && entityKeys(host)[0] === scope) unnamedHosts.add(host);
+        continue;
+      }
+      scopesNamed += 1;
+      for (const host of namedForScope) {
+        under.add(host);
+        entityHosts.add(host);
+        const suffix = host.slice(scope.length - 1);
+        for (const x of excluded) {
+          const literal = x.endsWith('.*') ? `${x.slice(0, -1)}${suffix}` : x;
+          if (literal.endsWith(`.${host}`)) below.add(literal);
+        }
+      }
+    }
+    // What the compiler should have entered through an entity: each such host
+    // once, unless the rule names it itself or does not apply there. The
+    // worker's own `scopeCoversHostname` says whether it applies.
+    for (const host of under) {
+      if ((r.domains || []).includes(host)) continue;
+      if (excluded.some((x) => scopeCoversHostname(x, host))) continue;
+      pairsExpected += 1;
+    }
+  }
+  return { entityHosts, unnamedHosts, below, scopesNamed, scopesUnnamed, pairsExpected };
+}
+
 const haveCorpus = fs.existsSync(SOURCES_FILE);
 
 test('the shipped index: the tables answer what the worker answers, host by host', {
   skip: haveCorpus ? false : 'rules/filter-sources.json is a build output: run `npm run build:rules` first',
-}, async () => {
+}, async (t) => {
   const sources = JSON.parse(fs.readFileSync(SOURCES_FILE, 'utf8'));
   const packagedSources = Object.fromEntries(Object.entries(sources)
     .map(([id, source]) => [id, { cosmetic: emptyCosmetic(), scriptlets: source.scriptlets || [] }]));
@@ -267,6 +576,15 @@ test('the shipped index: the tables answer what the worker answers, host by host
       }
     }
   }
+
+  // Entity scopes. Which hosts the rules name for an entity is worked out
+  // from the rules and `entityKeys` (`entityCases`); the tables are then asked
+  // about every one of them, and about hosts nothing names.
+  const named = namedHosts(listRules);
+  const runs = (r) => KNOWN_SCRIPTLET_NAMES.has(r.name) && hooks.mayRunScriptlet(r, 'list');
+  const { entityHosts, unnamedHosts, scopesNamed, scopesUnnamed, pairsExpected, below } = entityCases(listRules.filter(runs), named);
+  for (const host of below) excludedHosts.add(host);
+
   // Nothing exists below an address: the URL parser refuses a hostname whose
   // last label is a number unless the whole of it is an IPv4 address.
   const isAddress = (host) => /^\d{1,3}(?:\.\d{1,3}){3}$/.test(host);
@@ -285,8 +603,17 @@ test('the shipped index: the tables answer what the worker answers, host by host
     asked.add(host);
     asked.add(`zz-made-up.${host}`);
   }
+  for (const host of entityHosts) {
+    asked.add(host);
+    asked.add(`www.${host}`);
+    asked.add(`zz-made-up.${host}`);
+  }
+  for (const host of unnamedHosts) {
+    asked.add(host);
+    asked.add(`www.${host}`);
+  }
 
-  const result = await compare(hooks, frame, asked);
+  const result = await compare(hooks, frame, asked, { named });
 
   assert.deepEqual(result.differences.slice(0, 5), [],
     `${result.differences.length} of ${asked.size} hostnames differ`);
@@ -297,7 +624,27 @@ test('the shipped index: the tables answer what the worker answers, host by host
   assert.ok(excludedHosts.size >= 5, `excluded subdomains tried: ${excludedHosts.size}`);
   assert.ok(asked.size > 25_000, `hostnames compared: ${asked.size}`);
   assert.ok(result.withSpecs > 20_000, `hostnames with a rule in a table: ${result.withSpecs}`);
-  assert.ok(result.lateOnly > 50, `hostnames with an entity-scoped rule left to the reply: ${result.lateOnly}`);
-  assert.ok(stats.entityScopes > 3_000 && stats.pairs > 30_000, JSON.stringify(stats));
+
+  // The entity scopes, on both sides of the line.
+  assert.ok(entityHosts.size > 200, `hosts the rules name for an entity some rule is scoped to: ${entityHosts.size}`);
+  assert.ok(result.throughEntity > 400,
+    `hostnames handed a rule at document_start that only an entity scope brings there: ${result.throughEntity}`);
+  assert.ok(unnamedHosts.size > 300, `hosts tried that nothing names: ${unnamedHosts.size}`);
+  assert.ok(result.lateOnly > 500, `hostnames with an entity-scoped rule left to the reply: ${result.lateOnly}`);
+  for (const host of [...unnamedHosts].slice(0, 200)) {
+    assert.equal(named.has(host), false);
+    assert.ok((await workerAnswer(hooks, host, { named })).late.length > 0, `${host}: the worker still brings its rule`);
+  }
+
+  t.diagnostic(`${asked.size} hostnames compared; ${result.withSpecs} have a rule in a table, ${result.throughEntity} of them one`
+    + ` that only an entity scope brings there; ${result.lateOnly} have a rule left to the reply`);
+  t.diagnostic(`entity scopes on rules that run: ${scopesNamed} have a host named for them (${entityHosts.size} hosts,`
+    + ` ${pairsExpected} rule-host pairs entered), ${scopesUnnamed} have none`);
+
+  // The compiler's own account of it, against the count made here.
+  assert.equal(stats.entityScopes, scopesUnnamed, 'entity scopes no host is named for');
+  assert.ok(scopesNamed > 300 && scopesUnnamed > 1_000, `${scopesNamed} scopes have a host, ${scopesUnnamed} have none`);
+  assert.equal(stats.entityPairs, pairsExpected, 'rules entered under a host through an entity scope');
+  assert.ok(stats.pairs > 30_000, JSON.stringify(stats));
   hooks.cancelPendingStatsPersistForTest();
 });

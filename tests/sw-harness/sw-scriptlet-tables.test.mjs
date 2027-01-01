@@ -355,3 +355,40 @@ test('the manifest asks for userScripts, and for nothing else it did not have', 
   // `$header=` conditions need.
   assert.equal(manifest.minimum_chrome_version, '130');
 });
+
+test('flag on: a compile that meets its bound says so, in the status and in the error report', async () => {
+  // 500 of the user's rules for one entity and 250 hosts the user names for
+  // it: the user's table takes 100,000 pairs and the rules left over keep the
+  // late path (tests/sw-harness/scriptlet-tables.test.mjs is where the bound
+  // itself is pinned). What is pinned here is that the worker does not drop
+  // what the compiler counted.
+  const hosts = Array.from({ length: 250 }, (_, i) => `many.tld${i}`);
+  const userScriptletRules = [rule('noeval', [], hosts)];
+  for (let i = 0; i < 500; i++) userScriptletRules.push(rule('aopr', [`k${i}`], ['many.*']));
+  const loaded = await start({ packagedSources: samplePackagedSources(), seed: { ...FLAG_ON, userScriptletRules } });
+  const { chrome, hooks } = loaded;
+
+  const status = await chrome.runtime.sendMessage({ type: 'GET_SCRIPTLET_PATH_STATUS' });
+  assert.deepEqual(status, { flag: 'on', available: true, tables: tables(chrome).length, capped: 100 });
+  const report = await chrome.runtime.sendMessage({ type: 'GET_ERROR_REPORT' });
+  const entries = report.warnings.filter((entry) => entry.context === 'scriptlet:tableBound');
+  assert.equal(entries.length, 1, 'one entry for the compile that met it');
+  assert.match(entries[0].message, /100/);
+  assert.deepEqual(handedTo(chrome, 'many.tld7').filter((spec) => spec.includes('"k399"')).length, 1);
+  assert.deepEqual(handedTo(chrome, 'many.tld7').filter((spec) => spec.includes('"k400"')).length, 0);
+
+  // The user's rules change and no longer ask for so much: the status says
+  // so as soon as the user's table has been compiled again, and no new entry
+  // is written.
+  hooks.setCompileUserFiltersOverrideForTest(() => ({
+    dnrRules: [], cosmeticRules: { generic: [], domainSpecific: {} }, scriptletRules: [rule('set-constant', ['ads', 'false'])],
+  }));
+  await chrome.runtime.sendMessage({ type: 'SET_USER_FILTERS', payload: { filters: 'example.com##+js(set-constant, ads, false)' } });
+  await hooks.whenScriptletRegistrationSettled();
+  assert.deepEqual(await chrome.runtime.sendMessage({ type: 'GET_SCRIPTLET_PATH_STATUS' }),
+    { flag: 'on', available: true, tables: tables(chrome).length });
+  const after = await chrome.runtime.sendMessage({ type: 'GET_ERROR_REPORT' });
+  assert.equal(after.warnings.filter((entry) => entry.context === 'scriptlet:tableBound').length, 1);
+  hooks.setCompileUserFiltersOverrideForTest(null);
+  stop(loaded);
+});

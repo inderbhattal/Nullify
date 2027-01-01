@@ -73,8 +73,8 @@ for (const [id, file] of Object.entries({
   if (existsSync(full)) store.heap(`memory.frame.${id}.bytes`, heapPerFrame(full, quick ? 30 : 80), `JS heap kept alive by one more loaded copy of ${file} (Node, node:vm; compiled code is shared and not in this figure)`);
 }
 if (!hasFlag('--no-variants')) {
-  const lean = path.join(variantsDir, 'content.no-picker-no-psl/content.js');
-  if (existsSync(lean)) store.heap('memory.frame.content.no-picker-no-psl.bytes', heapPerFrame(lean, quick ? 30 : 80), 'the same for the content script without the picker and the suffix table');
+  const lean = path.join(variantsDir, 'content.no-picker/content.js');
+  if (existsSync(lean)) store.heap('memory.frame.content.no-picker.bytes', heapPerFrame(lean, quick ? 30 : 80), 'the same for the content script without the element picker');
 }
 
 // the two builds, wall time

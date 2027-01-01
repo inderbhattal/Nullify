@@ -21,8 +21,8 @@ export async function measureBundles(root, store, { rounds = 25 } = {}) {
     { id: 'scriptlet-table', file: 'scriptlet-table.js', every: 'every frame on a table host (flag on, user scripts allowed)', env: () => makePageContext({ chrome: false, hostname: shardCode.host }), prelude: shardCode.code },
     { id: 'youtube-shield', file: 'youtube-shield.js', every: 'every YouTube frame', env: () => makePageContext({ chrome: false, hostname: 'www.youtube.com' }) },
     { id: 'scriptlets-world', file: 'scriptlets-world.js', every: 'every frame with scriptlet rules (today)', env: () => makePageContext({ chrome: false, bootKey }) },
-    { id: 'popup', file: 'popup.js', every: 'popup open', env: null },
-    { id: 'options', file: 'options.js', every: 'options page open', env: null },
+    { id: 'popup', file: 'popup.js', every: 'popup open', env: () => makePageContext() },
+    { id: 'options', file: 'options.js', every: 'options page open', env: () => makePageContext() },
     { id: 'service-worker', file: 'service-worker.js', every: 'worker start', env: null },
   ];
   for (const c of cases) {

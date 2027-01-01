@@ -11,8 +11,6 @@ export async function measureVariantCost(root, store, variantsDir, { rounds = 30
   const files = {
     'content.plain': path.join(root, 'dist/content.js'),
     'content.no-picker': path.join(variantsDir, 'content.no-picker/content.js'),
-    'content.no-psl': path.join(variantsDir, 'content.no-psl/content.js'),
-    'content.no-picker-no-psl': path.join(variantsDir, 'content.no-picker-no-psl/content.js'),
   };
   let n = 0;
   for (const [id, file] of Object.entries(files)) {

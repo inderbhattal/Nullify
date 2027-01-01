@@ -72,13 +72,18 @@ export function makePageContext({ hostname = 'example.com', chrome = true, bootK
   };
   const sent = [];
   if (chrome) {
+    // Never answers: the cost measured is the load, up to the first await.
+    const never = () => new Promise(() => {});
     sandbox.chrome = {
       runtime: {
         id: 'x', getURL: (p) => `chrome-extension://x/${p}`,
-        // Never answers: the cost measured is the load, up to the first await.
-        sendMessage: (msg) => { sent.push(msg); return new Promise(() => {}); },
+        sendMessage: (msg) => { sent.push(msg); return never(); },
         onMessage: { addListener() {} },
+        // The popup and the options page, which load in this stand-in too.
+        getManifest: () => ({ version: '0.0.0' }),
       },
+      tabs: { query: never },
+      storage: { local: { get: never } },
     };
   }
   sandbox.window = sandbox; sandbox.self = sandbox; sandbox.globalThis = sandbox; sandbox.top = sandbox; sandbox.parent = sandbox;

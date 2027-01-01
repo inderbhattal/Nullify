@@ -64,14 +64,13 @@ export async function measureVariants(root, store, outBase) {
       store.exact(`modules.${name}.${m.name}`, m.size, 'bytes', `source bytes of this module inside the ${name} bundle (before minification; ${total} in all)`);
     }
   }
+  // The public-suffix table used to be stubbed out here as well, for the
+  // content script, the popup and the options page. None of them is built with
+  // it any more (tests/bundle-contents.test.mjs), so there is nothing to take
+  // out: the picker is what is left to weigh.
   const noPicker = [/element-picker\.js$/, path.join(here, 'stubs/no-picker.js')];
-  const noPsl = [/[\\/]psl\.js$/, path.join(here, 'stubs/no-psl.js')];
   const variants = {
     'content.no-picker': [{ content: entries.content }, [noPicker]],
-    'content.no-psl': [{ content: entries.content }, [noPsl]],
-    'content.no-picker-no-psl': [{ content: entries.content }, [noPicker, noPsl]],
-    'popup.no-psl': [{ popup: entries.popup }, [noPsl]],
-    'options.no-psl': [{ options: entries.options }, [noPsl]],
   };
   for (const [id, [entry, replacements]] of Object.entries(variants)) {
     const dir = path.join(outBase, id);

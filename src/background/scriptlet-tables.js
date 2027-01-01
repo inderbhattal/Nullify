@@ -335,7 +335,10 @@ export function compileScriptletTables({
     const fragment = encodeScriptletSpec(rule);
     const domains = literalDomains(rule);
     if (domains.length === 0) {
-      const everywhere = excluded.filter((domain) => typeof domain === 'string' && HOSTNAME.test(domain));
+      // Every exclusion, as written: the page compares strings, exactly as the
+      // worker's `scopeCoversHostname` does, so a host with an underscore or
+      // an address in brackets is honored here as it is there.
+      const everywhere = excluded.filter((domain) => typeof domain === 'string' && domain !== '');
       addEntry(userTable, '*', fragment, [...new Set(everywhere)].sort());
       stats.pairs += 1;
       continue;

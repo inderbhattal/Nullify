@@ -175,6 +175,11 @@ test('every shape of user rule: the user table answers what the worker answers',
     rule('trusted-set-constant', ['example.com'], ['x', '1']),
     rule('no-such-scriptlet', ['example.com']),
     rule('aopr', ['amazonaws.com'], ['no suffix stop for the user']),
+    // Exclusions that do not look like ordinary hostnames. The worker honors
+    // them by comparing strings; a table that dropped them ran the rule there.
+    rule('nostif', [], ['underscore'], ['my_host.example']),
+    rule('aopr', [], ['bracketed address'], ['[::1]']),
+    rule('aopw', ['example.com'], ['odd below a host'], ['my_host.example.com']),
   ];
   const { hooks } = await loadServiceWorker({ awaitReady: true, seed: { userScriptletRules } });
   const { shards } = compileScriptletTables({ userRules: userScriptletRules, mayRun: hooks.mayRunScriptlet });
@@ -182,7 +187,7 @@ test('every shape of user rule: the user table answers what the worker answers',
 
   const hosts = ['example.com', 'www.example.com', 'bank.example', 'online.bank.example', 'github.io', 'someone.github.io',
     'private.github.io', 'x.private.github.io', 'bbc.co.uk', 'google.com', 'www.google.de', 'bucket.s3.amazonaws.com',
-    'unrelated.test', 'localhost', '10.0.0.1'];
+    'unrelated.test', 'localhost', '10.0.0.1', 'my_host.example', 'www.my_host.example', '[::1]', 'my_host.example.com'];
   const result = await compare(hooks, makeFrame(shards), hosts, { userRules: true });
   assert.deepEqual(result.differences, []);
   assert.equal(result.withSpecs, hosts.length, 'a generic rule reaches every host');

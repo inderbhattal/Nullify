@@ -5346,6 +5346,9 @@ const NEEDS_CRITICAL_CACHE = new Set([
   'GET_DAILY_BLOCKED_TOTAL',
   'GET_INIT_DATA',
   'SCRIPTLETS_UNDELIVERED', // reads the allowlist, like GET_INIT_DATA
+  // Reads the flag and the registration's state: answered from a worker that
+  // has not loaded its flags yet, the options page was told "flag unset".
+  'GET_SCRIPTLET_PATH_STATUS',
 ]);
 
 /**

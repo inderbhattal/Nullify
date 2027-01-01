@@ -299,3 +299,24 @@ test('the injection hands the page a name and its arguments, never the stored ru
   }
   done(loaded);
 });
+
+// ---------------------------------------------------------------------------
+// The options page's question waits for the worker to know the answer
+// ---------------------------------------------------------------------------
+
+test('GET_SCRIPTLET_PATH_STATUS is not answered from a worker that has not loaded its flags', async () => {
+  const loaded = await loadServiceWorker({ cold: true, seed: FLAG_ON });
+  const { chrome, hooks } = loaded;
+  let reply = null;
+  const pending = chrome.runtime.sendMessage({ type: 'GET_SCRIPTLET_PATH_STATUS' }).then((value) => { reply = value; });
+
+  for (let i = 0; i < 20; i++) await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(reply, null, 'held while start-up is still running: an early answer said "flag unset"');
+
+  loaded.releaseCold();
+  await pending;
+  assert.equal(reply.flag, 'on');
+  assert.equal(typeof reply.available, 'boolean', 'and it knows whether user scripts are allowed');
+  await hooks.whenScriptletRegistrationSettled();
+  done(loaded);
+});

@@ -246,7 +246,21 @@ test('user rules get a table of their own, matched by plain suffix, and a generi
   }).shards;
   assert.equal(generic.length, 1);
   assert.deepEqual(generic[0].matches, ['*://*/*']);
-  assert.deepEqual(tableOf(generic[0]).h, { '*': [[0, 'bank.example']], 'example.com': [1] });
+  assert.deepEqual(tableOf(generic[0]).h, { '*': [[0, 'bank.example', 'not a host']], 'example.com': [1] },
+    'every exclusion as written: the page compares strings, as the worker does');
+});
+
+test('a domain-less user rule is not run on a host its exclusion names, whatever that host looks like', () => {
+  // The worker honors `~my_host.example` and `~[::1]` by comparing strings.
+  // A table that kept only exclusions shaped like ordinary hostnames ran the
+  // rule on exactly those hosts.
+  const [user] = compileScriptletTables({
+    userRules: [rule('noeval', [], [], ['my_host.example', '[::1]'])],
+  }).shards;
+  assert.deepEqual(names(user, 'my_host.example'), []);
+  assert.deepEqual(names(user, 'www.my_host.example'), []);
+  assert.deepEqual(names(user, '[::1]'), []);
+  assert.deepEqual(names(user, 'other.example'), ['noeval'], 'and still everywhere else');
 });
 
 test('isMatchPatternHost answers what the URL parser answers, with or without asking it', () => {

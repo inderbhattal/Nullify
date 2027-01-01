@@ -196,7 +196,7 @@ export class RulesDB {
       rejectOnAbortOrError(transaction, reject);
 
       // Stop ascending at the first public suffix so `co.uk`-indexed rules
-      // cannot match every site on that TLD, but still honour an exact key on
+      // cannot match every site on that TLD, but still honor an exact key on
       // a curated suffix that is itself a browsable site — `github.io##+js(…)`
       // on `github.io` (§5.11; see `lookupDomains`). Empty string key is the
       // "generic" bucket (rules with no domain).

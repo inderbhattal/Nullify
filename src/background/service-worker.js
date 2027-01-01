@@ -1103,7 +1103,7 @@ let _cssBuilderOverride = null;
  */
 /**
  * An exception (`site#@#selector`, a `~site` exclusion, a user `#@#`) is
- * honoured by leaving the selector OUT of the hide CSS — never by a rule that
+ * honored by leaving the selector OUT of the hide CSS — never by a rule that
  * un-hides it (REVIEW-2026-12 Y1/C1). The previous design injected
  * `selector { display: revert !important }` from the USER origin. `revert`
  * there does not mean "ignore our hide rule"; it rolls the property back to
@@ -1124,7 +1124,7 @@ function buildPageBundle(rawRules, cssChunkSize = 150) {
         cssChunkSize
       );
       // The core still computes a `revert` sheet for the exception list; it is
-      // never applied. The subtraction inside it is what honours an exception.
+      // never applied. The subtraction inside it is what honors an exception.
       if (bundle && typeof bundle === 'object') bundle.exceptionCss = '';
       return bundle;
     } catch (err) {
@@ -3685,7 +3685,7 @@ async function _applyUserFiltersNow(filtersText, { appendedLine } = {}) {
   _inFlightRules.clear();
   await db.clearPageBundles();
 
-  // A user exception for a generic list selector can only be honoured by
+  // A user exception for a generic list selector can only be honored by
   // taking that selector out of the shared generic sheet, which is decided
   // when the index is built (publishGenericCosmetics). Compare against the
   // exception list the current split was built with — not against the

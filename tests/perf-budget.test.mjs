@@ -45,7 +45,9 @@ import {
   answerLikeAFreshPage, bootWorker, countDb, matchedRequests, navigate, request, settle, shippedSourcesVersion, tally, wake,
 } from '../scripts/perf/worker-env.mjs';
 import { entityKeys } from '../src/shared/hostname.js';
+import { PROC_OP_REGEX, isProceduralSelector } from '../src/shared/proc-ops.js';
 import { lookupDomains } from '../src/shared/psl.js';
+import { resolvePageRules } from '../src/shared/rule-transport.js';
 import { samplePackagedSources } from './sw-harness/sw-loader.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -487,6 +489,126 @@ test('budget: what a first visit costs the page-bundle store, and what its reply
 });
 
 // ---------------------------------------------------------------------------
+// Cosmetic rules: what a page is sent, and whether it needs the engine
+// ---------------------------------------------------------------------------
+
+// The flags of the cosmetic path that ship off, alone and unset. What a frame
+// costs the worker does not change with them (the budgets above hold in every
+// mode below as well: one insertion, no storage read); what changes is what
+// travels, and whether the content script has to construct the procedural
+// engine for it.
+const COSMETIC_MODES = {
+  'flags-unset': null,
+  // `selector:style(…)` rules go into the sheet (src/background/style-rules.js).
+  'style-rules': { declarativeStyleRules: true },
+};
+
+/** What src/content/content-main.js asks of a reply before it constructs the engine. */
+const isProceduralRule = (rule) => typeof rule === 'object' || (typeof rule === 'string' && PROC_OP_REGEX.test(rule));
+function needsEngine(rules) {
+  return rules.generic.some(isProceduralRule) || rules.domainSpecific.some(isProceduralRule) || rules.exceptions.length > 0;
+}
+
+/** A stored page bundle's size: its text as JSON, and its binary rule copies by their length. */
+function storedBundleBytes(bundle) {
+  let binary = 0;
+  const text = JSON.stringify(bundle, (key, value) => {
+    if (key !== 'cosmeticRulesBinary' || value == null) return value;
+    binary += value.byteLength ?? value.length ?? 0;
+    return undefined;
+  });
+  return Buffer.byteLength(text) + binary;
+}
+
+async function measureCosmetic(flags) {
+  const sources = samplePackagedSources();
+  const site = sources.easylist.cosmetic.domainSpecific;
+  // Two rules a style sheet can carry, and nothing else.
+  site['style-only.example.org'] = ['html:style(overflow: visible !important)', '#wall:style(display: none !important)'];
+  // One of them beside a rule that needs the engine.
+  site['mixed.example.org'] = ['body:style(overflow: auto !important)', 'div:has-text(Sponsored)'];
+  const w = await bootWorker(ROOT, { flags, sources });
+  await settle(20);
+  w.newDocument = answerLikeAFreshPage(w.chrome);
+  const db = countDb(w.hooks.db);
+  const generic = Buffer.byteLength((await w.chrome.storage.local.get('genericCss')).genericCss || '');
+
+  const measured = {};
+  for (const [host, url] of [['style-only-host', 'https://style-only.example.org/'], ['mixed-host', 'https://mixed.example.org/']]) {
+    await navigate(w, db, { url });
+    const visit = await navigate(w, db, { url });
+    const rules = resolvePageRules(visit.reply);
+    measured[`${host}.chrome-calls`] = { value: visit.callCount, detail: visit.calls };
+    // The generic sheet is the same text in every mode, and not this budget's.
+    measured[`${host}.insert-css.page-bytes`] = { value: visit.insertCssBytes - generic, detail: `${visit.insertCssBytes} B inserted, ${generic} B of it the generic sheet` };
+    measured[`${host}.reply.bytes`] = { value: visit.replyBytes, detail: visit.fields };
+    measured[`${host}.procedural-rules`] = { value: rules.domainSpecific.length };
+    measured[`${host}.engine-constructed`] = { value: needsEngine(rules) ? 1 : 0 };
+    // A document whose sheet is not confirmed in (its request beat the
+    // commit) is sent every rule in the engine's form and the page's CSS: the
+    // same reply in every mode.
+    const unconfirmed = await navigate(w, db, { url }, { order: 'before-commit' });
+    measured[`${host}.unconfirmed-reply.bytes`] = { value: unconfirmed.replyBytes, detail: unconfirmed.fields };
+    // What the store holds for the hostname: both forms of its rules where a
+    // sheet can take some of them.
+    await w.hooks.whenPageBundleWritesSettled();
+    const stored = await w.hooks.db.getPageBundle(new URL(url).hostname, w.hooks.getActiveRuleDataVersion());
+    measured[`${host}.stored-bundle.bytes`] = { value: storedBundleBytes(stored) };
+  }
+  w.hooks.cancelPendingStatsPersistForTest();
+  w.teardown();
+  return measured;
+}
+
+const COSMETIC_BUDGETS = {
+  // What ships. Recorded at 4022473, before either flag existed.
+  'flags-unset': {
+    'style-only-host.chrome-calls': { recorded: 4 },
+    'style-only-host.insert-css.page-bytes': { recorded: 0 },
+    'style-only-host.reply.bytes': { recorded: 995 },
+    'style-only-host.procedural-rules': { recorded: 2 },
+    'style-only-host.engine-constructed': { recorded: 1 },
+    'style-only-host.unconfirmed-reply.bytes': { recorded: 1009 },
+    'style-only-host.stored-bundle.bytes': { recorded: 828 },
+    'mixed-host.chrome-calls': { recorded: 4 },
+    'mixed-host.insert-css.page-bytes': { recorded: 0 },
+    'mixed-host.reply.bytes': { recorded: 917 },
+    'mixed-host.procedural-rules': { recorded: 2 },
+    'mixed-host.engine-constructed': { recorded: 1 },
+    'mixed-host.unconfirmed-reply.bytes': { recorded: 931 },
+    'mixed-host.stored-bundle.bytes': { recorded: 760 },
+  },
+  // The same calls. For a document whose sheet is confirmed in, the rules
+  // move from the reply (twice over: the JSON copy and the binary one) into
+  // the sheet, where each is some forty bytes. One whose sheet is not
+  // confirmed is sent what it is sent without the flag. The store holds both
+  // forms, which is the second set of rules and the text: 220 and 441 bytes
+  // more for these two hosts.
+  'style-rules': {
+    'style-only-host.chrome-calls': { recorded: 4 },
+    'style-only-host.insert-css.page-bytes': { recorded: 97 },
+    'style-only-host.reply.bytes': { recorded: 178 },
+    'style-only-host.procedural-rules': { recorded: 0 },
+    'style-only-host.engine-constructed': { recorded: 0 },
+    'style-only-host.unconfirmed-reply.bytes': { recorded: 1009 },
+    'style-only-host.stored-bundle.bytes': { recorded: 1048 },
+    'mixed-host.chrome-calls': { recorded: 4 },
+    'mixed-host.insert-css.page-bytes': { recorded: 32 },
+    'mixed-host.reply.bytes': { recorded: 513 },
+    'mixed-host.procedural-rules': { recorded: 1 },
+    'mixed-host.engine-constructed': { recorded: 1 },
+    'mixed-host.unconfirmed-reply.bytes': { recorded: 931 },
+    'mixed-host.stored-bundle.bytes': { recorded: 1201 },
+  },
+};
+
+for (const [mode, flags] of Object.entries(COSMETIC_MODES)) {
+  test(`budget, cosmetic rules, ${mode}: what a frame with :style() rules is sent, and whether it needs the engine`, async (t) => {
+    check(t, await measureCosmetic(flags), COSMETIC_BUDGETS[mode]);
+  });
+}
+
+// ---------------------------------------------------------------------------
 // Where this file runs
 // ---------------------------------------------------------------------------
 
@@ -642,6 +764,48 @@ test('budget, shipped index: the sheets of a page with eight frames', { skip: NE
   w.hooks.cancelPendingStatsPersistForTest();
   w.teardown();
 });
+// Scopes (a hostname, or an entity such as `google.*`) that the compiled lists
+// have a procedural cosmetic rule for, and how many of their pages construct
+// the engine. The lists decide both numbers, so a refresh moves them: the
+// margin is for that, and what it must not hide is a flag that stops working
+// (then every scope needs the engine again).
+const ENGINE_BUDGETS = {
+  // Every one of them, by definition: 2,766 scopes in the vendored snapshots.
+  'flags-unset': { 'scopes-with-procedural-rules.engine-constructed': { recorded: 2766, margin: 140 } },
+  // 1,381 still have a rule that needs the engine. The other 101 have none
+  // left and construct it for their exceptions, which it has no use for.
+  'style-rules': { 'scopes-with-procedural-rules.engine-constructed': { recorded: 1482, margin: 75 } },
+};
+
+for (const [mode, flags] of Object.entries(COSMETIC_MODES)) {
+  test(`budget, shipped index, ${mode}: pages that construct the procedural engine, of the scopes the lists have procedural rules for`, { skip: NEEDS_RULES }, async (t) => {
+    const compiled = JSON.parse(readFileSync(path.join(ROOT, 'rules', 'cosmetic-rules.json'), 'utf8'));
+    const scopes = Object.entries(compiled.domainSpecific)
+      .filter(([scope, selectors]) => scope !== '*' && selectors.some((selector) => !selector.startsWith('__exception__') && isProceduralSelector(selector)))
+      .map(([scope]) => scope);
+    assert.ok(scopes.length > 1000, `the compiled lists have procedural rules for ${scopes.length} scopes`);
+
+    const w = await bootWorker(ROOT, { flags });
+    await settle(20);
+    let engines = 0;
+    let rulesSent = 0;
+    for (const scope of scopes) {
+      // An entity is looked up from a host under it.
+      const hostname = scope.endsWith('.*') ? `${scope.slice(0, -2)}.com` : scope;
+      const bundle = await w.hooks.getCosmeticBundleForPage(hostname);
+      // What a document is sent once its sheet is confirmed in, which is the usual case.
+      const rules = resolvePageRules({ cosmeticRules: (bundle.sheet ?? bundle).rules, genericProceduralRules: [] });
+      rulesSent += rules.domainSpecific.length;
+      if (needsEngine(rules)) engines += 1;
+    }
+    t.diagnostic(`${engines} of ${scopes.length} scopes construct the engine; ${rulesSent} procedural rules are sent to them in all`);
+    check(t, {
+      'scopes-with-procedural-rules.engine-constructed': { value: engines, detail: `of ${scopes.length} scopes; ${rulesSent} procedural rules sent` },
+    }, ENGINE_BUDGETS[mode]);
+    w.hooks.cancelPendingStatsPersistForTest();
+    w.teardown();
+  });
+}
 
 test('shipped index: every host a scriptlet is listed for is still looked up', { skip: NEEDS_RULES }, async (t) => {
   // The budget above is only worth having if the hosts that are skipped are
@@ -751,8 +915,8 @@ const NEEDS_DIST = HAVE_DIST ? false : 'dist/ has not been built (npm run build:
 // the worker-flags series (`quietStats` and the four after it), so that the
 // margin stays room for what comes next and is not spent on what is known.
 const BUNDLE_BUDGETS = {
-  'service-worker.js': { recorded: 221105, margin: 8192 },
-  'content.js': { recorded: 55225, margin: 4096 },
+  'service-worker.js': { recorded: 225410, margin: 8192 },
+  'content.js': { recorded: 55228, margin: 4096 },
   'popup.js': { recorded: 5896, margin: 1024 },
   'options.js': { recorded: 23835, margin: 2048 },
   'youtube-shield.js': { recorded: 11145, margin: 1024 },

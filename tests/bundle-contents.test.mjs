@@ -115,6 +115,9 @@ test('the content script is built from these modules, and the public-suffix tabl
     'src/shared/proc-ops.js',
     'src/shared/rule-transport.js',
     'src/shared/scriptlet-channel.js',
+    // The engine's refusal of a page-blanking `:style()` declaration, now one
+    // predicate shared with the service worker: 35 lines.
+    'src/shared/style-declarations.js',
     'src/shared/suffix-answers.js',
   ]);
 });

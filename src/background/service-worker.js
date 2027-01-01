@@ -93,6 +93,7 @@ import {
 import { createYouTubeShieldSync } from './youtube-shield-sync.js';
 import { createScriptletRegistration } from './scriptlet-registration.js';
 import { compileScriptletTables } from './scriptlet-tables.js';
+import { splitStyleRules } from './style-rules.js';
 import {
   EARLY_RUN_MAX_CHARS, EARLY_RUN_MAX_ENTRIES, encodeScriptletSpec, encodeScriptletSpecs,
 } from '../shared/scriptlet-channel.js';
@@ -667,6 +668,11 @@ const FEATURE_DEFAULTS = Object.freeze({
   // that document was in (`injectionTarget`). OFF for the release that
   // introduces it.
   injectByDocument: false,
+  // Cosmetic stealth, part 1 — a rule that is a plain selector with a
+  // trailing `:style(…)` is written into the page's user-origin sheet, and
+  // the procedural engine no longer applies it as inline styles
+  // (./style-rules.js). OFF for the release that introduces it.
+  declarativeStyleRules: false,
 });
 let cachedFeatureFlags = { ...FEATURE_DEFAULTS };
 // The stored object as read, before defaults are applied: the only place that
@@ -1614,6 +1620,12 @@ async function publishGenericCosmetics(genericSelectors, domainRuleMap) {
 
 function normalizeStoredBundle(bundle) {
   if (!bundle || typeof bundle !== 'object') return null;
+  // `declarativeStyleRules` — the bundle's second set of rules has a binary
+  // copy of its own, stored the same way.
+  if (bundle.sheet && typeof bundle.sheet === 'object') {
+    const sheet = normalizeStoredBundle(bundle.sheet);
+    if (sheet !== bundle.sheet) return normalizeStoredBundle({ ...bundle, sheet });
+  }
 
   if (bundle.cosmeticRulesBinary instanceof Uint8Array || bundle.cosmeticRulesBinary == null) {
     return bundle;
@@ -7014,9 +7026,13 @@ async function handleMessage(message, sender) {
       // two in step). It used to carry `settings`, `networkStatsAvailable`
       // and a `sanitizedUrl` that cost a WASM call per frame, none of which
       // was read there.
+      // `declarativeStyleRules` — with the document's sheet confirmed in, and
+      // its translated `:style()` rules in it, the procedural rules travel
+      // without them; otherwise all of them, as always (`rulesForDocument`).
+      const engineRules = rulesForDocument(cosmeticBundle, senderDocumentId(sender), earlyCssApplied);
       let responseData = {
         isAllowed,
-        cosmeticRules: cosmeticBundle.rules,
+        cosmeticRules: engineRules.rules,
       };
       // The content script adds this sheet only when the early one did not
       // apply. When it did, the same CSS is already in the frame, and the
@@ -7039,14 +7055,14 @@ async function handleMessage(message, sender) {
         responseData.scriptlets = handedOver;
       }
 
-      if (wasmReady && !isAllowed && cosmeticBundle.cosmeticRulesBinary) {
+      if (wasmReady && !isAllowed && engineRules.cosmeticRulesBinary) {
         try {
           // Base64, not the raw Uint8Array: runtime messages are JSON-
           // serialized, so a typed array reaches the content script as a plain
           // object with no `.buffer` and the decode throws. `cosmeticRules` is
           // deliberately left in place as the fallback.
           responseData.cosmeticRulesBinary =
-            encodeBinaryRules(cosmeticBundle.cosmeticRulesBinary);
+            encodeBinaryRules(engineRules.cosmeticRulesBinary);
         } catch (err) {
           console.error('[Nullify] Rule serialization failed:', err);
         }
@@ -7428,6 +7444,45 @@ async function handleMessage(message, sender) {
 // user and list selectors were still joined is a miss (rebuilt once) rather
 // than served until the lists next change.
 const PAGE_BUNDLE_FORMAT = 'user-css-apart';
+// `declarativeStyleRules` — a bundle built with the flag on holds `:style()`
+// rules as CSS text and not as procedural rules. It is another format, so
+// that a bundle built under one state of the flag is a miss under the other,
+// in memory and in the store, and is built again. With the flag off the name
+// is the one above, and what is stored is byte for byte what it was.
+const PAGE_BUNDLE_FORMAT_STYLE_CSS = 'user-css-apart+style-css';
+
+function pageBundleFormat() {
+  return isFeatureEnabled('declarativeStyleRules') ? PAGE_BUNDLE_FORMAT_STYLE_CSS : PAGE_BUNDLE_FORMAT;
+}
+
+// A bundle's page CSS for the early sheet, by the bundle's `sheet` object:
+// the text is built once per bundle in memory and is not stored.
+const pageSheetTexts = new WeakMap();
+
+/**
+ * The page's part of the early sheet. For a bundle with translated `:style()`
+ * rules: the lists' hides, then those rules, then the user's own CSS, which
+ * comes last so that it has the last word where two rules are otherwise
+ * equal. For any other bundle: its `cssText`, as always.
+ */
+function pageSheetCss(bundle) {
+  const sheet = bundle.sheet;
+  if (!sheet) return bundle.cssText;
+  let text = pageSheetTexts.get(sheet);
+  if (text === undefined) {
+    const listCss = bundle.cssText.slice(0, sheet.listCssLength);
+    const userCss = bundle.cssText.slice(sheet.listCssLength).replace(/^\n/, '');
+    text = [listCss, sheet.styleCss, userCss].filter(Boolean).join('\n');
+    pageSheetTexts.set(sheet, text);
+  }
+  return text;
+}
+
+/** The bundle the worker holds in memory for a hostname, when it was built for the flags as they are now. */
+function cachedPageBundle(hostname) {
+  const cached = domainRulesCache.get(hostname);
+  return cached && cached.format === pageBundleFormat() ? cached : undefined;
+}
 
 // Writes of page bundles that have been started and have not ended, each with
 // the pruning pass it may have started.
@@ -7496,13 +7551,13 @@ async function getCosmeticBundleForPage(hostname) {
   }
 
   // Cache hit — onBeforeNavigate pre-warms this; GET_INIT_DATA reuses it.
-  const cached = domainRulesCache.get(hostname);
+  const cached = cachedPageBundle(hostname);
   if (cached) return cached;
 
   const persistedBundle = normalizeStoredBundle(
     await db.getPageBundle(hostname, activeRuleDataVersion)
   );
-  if (persistedBundle?.format === PAGE_BUNDLE_FORMAT) {
+  if (persistedBundle?.format === pageBundleFormat()) {
     setCachedDomainRules(hostname, persistedBundle);
     return persistedBundle;
   }
@@ -7590,7 +7645,10 @@ async function getCosmeticBundleForPage(hostname) {
     // gates and exception suppression; user procedural selectors stay with the
     // lists', since each plan is its own rule.
     const exceptions = [...userExceptions];
-    const format = PAGE_BUNDLE_FORMAT;
+    // Read once: the format a bundle names and what it holds come from the
+    // same answer, whatever the flags are by the time it is stored.
+    const styleRulesAsCss = isFeatureEnabled('declarativeStyleRules');
+    const format = styleRulesAsCss ? PAGE_BUNDLE_FORMAT_STYLE_CSS : PAGE_BUNDLE_FORMAT;
     const userSelectors = [...userGeneric, ...userDomainSelectors].filter((sel) => typeof sel === 'string');
     // Generic selectors that some site excepts are not in the shared generic
     // sheet (publishGenericCosmetics); they are applied here, per page, so
@@ -7599,16 +7657,48 @@ async function getCosmeticBundleForPage(hostname) {
     const pageGeneric = shouldSkipGenericCosmeticForHostname(hostname, cachedGenericCosmeticExcludedDomains)
       ? []
       : cachedGenericExceptionProne;
+    const pageSelectors = domainSpecific.concat(userSelectors.filter((sel) => isProceduralSelector(sel)));
+    // `declarativeStyleRules` — `selector:style(declarations)` with a plain
+    // selector is a CSS rule, and is written as one: one rule each, each
+    // self-contained, so that it costs no other rule anything if a browser
+    // cannot parse it (./style-rules.js). The page's exceptions are applied
+    // first, by the builder's own rule (the exact string): an excepted rule
+    // is not translated, and the builder deals with it as before.
+    const styled = styleRulesAsCss
+      ? splitStyleRules(pageSelectors, exceptions, isSafeCssSelector)
+      : { rest: pageSelectors, css: '' };
+    // The bundle as it always was: every rule in the form the engine applies.
+    // This is what a document is sent when the worker cannot say that its
+    // early sheet is in.
     const bundle = buildPageBundle({
       generic: pageGeneric,
-      domainSpecific: domainSpecific.concat(userSelectors.filter((sel) => isProceduralSelector(sel))),
+      domainSpecific: pageSelectors,
       exceptions,
     });
     const userCss = userSelectors.filter((sel) => !isProceduralSelector(sel));
     const userCssText = userCss.length
       ? buildPageBundle({ generic: [], domainSpecific: userCss, exceptions }, 1).cssText
       : '';
-    return { ...bundle, cssText: [bundle.cssText, userCssText].filter(Boolean).join('\n'), format };
+    const pageBundle = { ...bundle, cssText: [bundle.cssText, userCssText].filter(Boolean).join('\n'), format };
+    if (styled.css !== '') {
+      // And, beside it, the other form of the same rules: the translated ones
+      // as text for the early sheet, and the procedural rules without them,
+      // for a document whose sheet is known to hold that text. Two forms, so
+      // that a translated rule is only ever CSS in the user-origin sheet: in
+      // the sheet the content script adds as a fallback it would be an author
+      // rule a page can read and outrank, where the engine's inline style,
+      // which is what the first form gives it, is neither.
+      const withoutStyled = buildPageBundle({ generic: pageGeneric, domainSpecific: styled.rest, exceptions });
+      pageBundle.sheet = {
+        styleCss: styled.css,
+        // Where the lists' CSS ends in `cssText`: the translated rules go
+        // after it and before the user's own (`pageSheetCss`).
+        listCssLength: bundle.cssText.length,
+        rules: withoutStyled.rules,
+        cosmeticRulesBinary: withoutStyled.cosmeticRulesBinary,
+      };
+    }
+    return pageBundle;
   })();
 
   _inFlightRules.set(hostname, promise);
@@ -7806,7 +7896,9 @@ function isHostnameAllowedCached(hostname) {
 // that frame, which is exactly what shipped before this flag.
 // ---------------------------------------------------------------------------
 const MAX_EARLY_CSS_FRAMES = 200;
-// documentId -> tabId, for every document whose user-origin sheet has landed.
+// documentId -> { tabId, styleCss }, for every document whose user-origin
+// sheet has landed. `styleCss` is the text of the translated `:style()` rules
+// that sheet carried (`declarativeStyleRules`), or null when it carried none.
 const earlyCssDocuments = new Map();
 
 /** `details.documentId` of a navigation event, or null when there is none. */
@@ -7814,14 +7906,31 @@ function navigationDocumentId(details) {
   return typeof details?.documentId === 'string' && details.documentId !== '' ? details.documentId : null;
 }
 
-function markEarlyCssApplied(tabId, documentId) {
+function markEarlyCssApplied(tabId, documentId, styleCss = null) {
   if (documentId === null) return;
   // Bounded: a page that opens frames without end must not grow this map.
   // Evicting a live record only ever costs a duplicated sheet.
   if (!earlyCssDocuments.has(documentId) && earlyCssDocuments.size >= MAX_EARLY_CSS_FRAMES) {
     earlyCssDocuments.delete(earlyCssDocuments.keys().next().value);
   }
-  earlyCssDocuments.set(documentId, tabId);
+  earlyCssDocuments.set(documentId, { tabId, styleCss });
+}
+
+/**
+ * The rules to send a document for `bundle`: the set without the translated
+ * `:style()` rules when the document's own sheet is known to hold exactly
+ * those rules as CSS, and the whole set, in the engine's form, in every other
+ * case. "Known" is the record of the insertion that was fulfilled for this
+ * document, and the text that insertion carried: a flag that changed or an
+ * index that was rebuilt between the commit and the request makes the two
+ * differ, and the document is then sent everything. Sent everything when its
+ * sheet does hold the rules, a rule is applied twice, which is harmless;
+ * sent the short set when it does not, a rule would be lost.
+ */
+function rulesForDocument(bundle, documentId, earlyCssApplied) {
+  const sheet = bundle.sheet;
+  if (!sheet || earlyCssApplied !== true || documentId === null) return bundle;
+  return earlyCssDocuments.get(documentId)?.styleCss === sheet.styleCss ? sheet : bundle;
 }
 
 function isEarlyCssApplied(documentId) {
@@ -7829,8 +7938,8 @@ function isEarlyCssApplied(documentId) {
 }
 
 function clearEarlyCssForTab(tabId) {
-  for (const [documentId, ownerTab] of earlyCssDocuments) {
-    if (ownerTab === tabId) earlyCssDocuments.delete(documentId);
+  for (const [documentId, record] of earlyCssDocuments) {
+    if (record.tabId === tabId) earlyCssDocuments.delete(documentId);
   }
   // Insertions that are still out for the tab: nobody will ask about them.
   for (const [documentId, pending] of earlyCssPending) {
@@ -7987,7 +8096,7 @@ async function injectEarlyCss(tabId, frameId, urlStr, documentId, frameType) {
   // §5.5 — no setCachedDomainRules here. getCosmeticBundleForPage caches the
   // bundle itself, gated on the rebuild generation; re-seeding it from out
   // here overrode that gate and kept exactly the bundles it had refused.
-  let bundle = domainRulesCache.get(hostname);
+  let bundle = cachedPageBundle(hostname);
   if (!bundle) {
     bundle = await getCosmeticBundleForPage(hostname);
   }
@@ -7998,8 +8107,12 @@ async function injectEarlyCss(tabId, frameId, urlStr, documentId, frameType) {
 
   const sheet = earlySheetText(
     shouldSkipGenericCosmeticForHostname(hostname, cachedGenericCosmeticExcludedDomains) ? null : cachedGenericCss,
-    bundle.cssText
+    pageSheetCss(bundle)
   );
+  // `declarativeStyleRules` — which translated rules this sheet carries, for
+  // the record: the reply follows what is in the document's sheet, not what
+  // the flag or the index have become since.
+  const styleCss = bundle.sheet ? bundle.sheet.styleCss : null;
   const cssText = sheet.text;
 
   if (cssText) {
@@ -8019,7 +8132,7 @@ async function injectEarlyCss(tabId, frameId, urlStr, documentId, frameType) {
       css: cssText,
       origin: 'USER',
     }).then(
-      () => { handedOver.inserted += 1; markEarlyCssApplied(tabId, documentId); },
+      () => { handedOver.inserted += 1; markEarlyCssApplied(tabId, documentId, styleCss); },
       () => { handedOver.refused += 1; }
     );
   }

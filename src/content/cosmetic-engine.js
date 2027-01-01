@@ -31,6 +31,9 @@
  */
 
 import { PROC_OPS, PROC_OP_ALIASES, isProceduralSelector } from '../shared/proc-ops.js';
+// Shared with the service worker, which writes `:style()` rules into a style
+// sheet and must keep the same declarations off the same three elements.
+import { isPageBlankingDeclaration } from '../shared/style-declarations.js';
 
 // Per-document random tokens, not fixed names (§5.10, 2026-09): the ids were
 // `__adblock_cosmetic_styles__` / `__adblock_exception_styles__` on every page,
@@ -325,26 +328,6 @@ function isDocScopedOp(op, arg) {
   if (op === 'not' || op === 'is' || op === 'where') {
     const inner = [...String(arg ?? '').matchAll(/:([\w-]+)\(/g)].map((m) => m[1]);
     return inner.length > 0 && inner.every((name) => DOC_SCOPED_OPS.has(name));
-  }
-  return false;
-}
-
-/**
- * Declarations that would hide or collapse the page when written onto
- * `<html>`/`<head>`/`<body>`. Everything else — including the ~100 upstream
- * anti-adblock rules that *restore* a page (`body:style(overflow:auto)`,
- * `html:style(visibility:visible)`) and `:root:style(--custom-prop: …)` —
- * stays allowed (§4.23).
- */
-function isPageBlankingDeclaration(prop, value) {
-  const p = prop.toLowerCase();
-  const v = value.toLowerCase().replace(/!important/g, '').trim();
-  if (p === 'display') return v === 'none';
-  if (p === 'visibility') return v === 'hidden' || v === 'collapse';
-  if (p === 'content-visibility') return v === 'hidden';
-  if (p === 'opacity') return parseFloat(v) === 0;
-  if (p === 'height' || p === 'max-height' || p === 'width' || p === 'max-width') {
-    return parseFloat(v) === 0;
   }
   return false;
 }

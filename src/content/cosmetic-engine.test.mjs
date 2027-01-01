@@ -632,6 +632,27 @@ test(':STYLE() in capitals restyles and does not hide, as :style() does', () => 
   hides.stopObserver();
 });
 
+test(':style() on <body>: `! important` with a space is still a hide, and still refused (§4.23)', () => {
+  const e = engine();
+  const doc = installDom();
+  const written = {};
+  doc.body.style = { setProperty: (p, v) => { written[p] = v; } };
+
+  // CSS allows white space after the `!`, and lists use it (`0px! important`).
+  // Prior code compared `none ! important` with `none`, found them different,
+  // and handed the declaration to `setProperty`. That call happens to reject
+  // the value, so nothing was blanked; the refusal, though, is one predicate
+  // shared with the service worker, which writes the same declarations into
+  // a style sheet where `! important` is read as what it says.
+  e._applyOp(doc.body, 'style', 'display: none ! important', 'body:style(display: none ! important)');
+  e._applyOp(doc.body, 'style', 'height:0px! Important', 'body:style(height:0px! Important)');
+  assert.deepEqual(written, {});
+
+  // Didn't over-refuse: the same spelling on a declaration that restores.
+  e._applyOp(doc.body, 'style', 'overflow: auto ! important', 'body:style(overflow: auto ! important)');
+  assert.deepEqual(Object.keys(written), ['overflow']);
+});
+
 // ---------------------------------------------------------------------------
 // §5.15 — `_recordCacheAccess` was the dominant cost of a procedural run:
 // indexOf + splice on a 500-entry array, once per element per operator step.

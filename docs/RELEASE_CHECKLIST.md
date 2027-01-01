@@ -732,6 +732,63 @@ node scripts/serve-detectors.mjs   # loopback only; prints each page load's resu
       back off.
 - [ ] Remove the fixture's lines from My Filters.
 
+## Worker flags — all four ship off
+
+Each is switched the way `docStartScriptlets` is, in the service-worker
+console; replace `NAME`, and reopen the console after the reload:
+
+```js
+const { featureFlags = {} } = await chrome.storage.local.get('featureFlags');
+await chrome.storage.local.set({ featureFlags: { ...featureFlags, NAME: true } });
+chrome.runtime.reload();
+```
+
+- [ ] **Flags unset.** `await chrome.storage.local.get(['featureFlags','flagsSeen'])`
+      is empty, and `await chrome.storage.session.get(null)` holds neither
+      `nullify:loggerPages` nor `nullify:privacyApplied`. Open the options
+      page, wait 40 s for the worker to stop, close the page: closing it does
+      not start the worker (chrome://serviceworker-internals).
+- [ ] **`quietStats`: badge.** Load a page with ads: the badge counts up in
+      a few steps and ends on the popup's number, red. Navigate: it clears,
+      then counts the new page. Two tabs each show their own count. First, by
+      hand: `chrome.action.setBadgeText({text:'x', tabId})`, navigate, and
+      note whether Chrome cleared it (the flag's badge handling assumes it
+      does).
+- [ ] **`quietStats`: stopped worker.** Load a page, stop the worker in
+      chrome://serviceworker-internals, open the popup: the count is the one
+      from before, or within a quarter second of it.
+- [ ] **`quietStats`: logger.** Open Options → Live Logger, load a page:
+      rows stream, and `nullify:loggerPages` in `storage.session` lists one
+      id. Open a second options tab and close it: the first still gets rows.
+      Stop the worker, load a page: rows from its first request. End the
+      options tab's process from Chrome's Task Manager, load a page: the key
+      is `[]` after the first blocked request.
+- [ ] **`quietStats`: on, off, on.** With the flag on and no logger open,
+      load a page. Store `false` and reload; open the logger. Store `true`
+      and let the worker restart without closing the page: rows stream.
+- [ ] **`privacyApplyOnChange`.**
+      `await chrome.privacy.network.webRTCIPHandlingPolicy.get({})` says
+      `disable_non_proxied_udp`, `controlled_by_this_extension`: after the
+      start, after a stopped worker wakes, after a browser restart, after a
+      reload, and after disabling and enabling the extension. With the worker
+      stopped and the options page open, untick WebRTC protection and tick it
+      again at once: still `controlled_by_this_extension`.
+- [ ] **`userFiltersOneUpdate`.** Save 120 network lines in My Filters:
+      `(await chrome.declarativeNetRequest.getDynamicRules()).filter(r => r.id >= 900000 && r.id < 990000).length`
+      is 120, and they block. Save again unchanged: 120. Remove them: 0. A
+      picker save on a profile with no network filter still hides the element.
+- [ ] **`injectByDocument`.** The detector fixture passes in the top frame
+      and in an iframe. Hold F5 on a page with scriptlets for five seconds;
+      at once, `GET_ERROR_REPORT` (from the options page's console) shows no
+      `scriptlet:inject` entry, and `scriptlets.injectionsPastTheirDocument`
+      says how many injections found their document gone. After ordinary
+      browsing, read within thirty seconds, it is zero or near. A large number
+      with pages that visibly lack scriptlets means the flag stays off.
+- [ ] **A settings change that starts the worker** (no flag). With the worker
+      stopped and the options page open, change a privacy switch: the page
+      answers, and the setting is applied. Note how long the answer takes on
+      the first start after an update, when the index is being rebuilt.
+
 ## Settings & UI
 
 - [ ] Open Options page; all sections render, no console errors.

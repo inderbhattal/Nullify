@@ -127,6 +127,7 @@ const { noeval } = await import('../src/scriptlets/noeval.js');
 const { noEvalIf } = await import('../src/scriptlets/noeval-if.js');
 const { trustedReplaceArgument } = await import('../src/scriptlets/trusted-replace-argument.js');
 const { noWebrtc } = await import('../src/scriptlets/nowebrtc.js');
+const { preventBab } = await import('../src/scriptlets/prevent-bab.js');
 const { trustedSuppressNativeMethod } = await import('../src/scriptlets/trusted-suppress-native-method.js');
 
 // Both navigator scriptlets carry a module-level "already applied" guard, so
@@ -691,6 +692,28 @@ test('trusted-suppress-native-method: a method named through a prototype that on
       if (saved[i] === undefined) delete globalThis[name];
       else Object.defineProperty(globalThis, name, saved[i]);
     });
+  }
+});
+
+test('prevent-bab: eval and setTimeout stay shaped like the natives, and a timer id stays a number', () => {
+  const nativeEvalDesc = Object.getOwnPropertyDescriptor(globalThis, 'eval');
+  try {
+    withPlatformTimer('setTimeout', (nativeTimer, calls, nativeTimerDesc) => {
+      preventBab();
+
+      assertIndistinguishable(window.eval, nativeEvalDesc.value, 'window.eval');
+      assertSlotUnchanged(globalThis, 'eval', nativeEvalDesc, 'window.eval');
+      assertIndistinguishable(window.setTimeout, nativeTimer, 'window.setTimeout');
+      assertSlotUnchanged(globalThis, 'setTimeout', nativeTimerDesc, 'window.setTimeout');
+
+      const armed = window.setTimeout('b.check(b.bab_elementid)', 10);
+      const kept = window.setTimeout(function unrelated() {}, 10);
+      assert.deepEqual([armed, kept], [4001, 4002], 'both ids come from the native');
+      assert.equal(typeof calls[0].handler, 'function', 'the arming string never reached the timer');
+      assert.equal(window.eval('1 + 1'), 2);
+    });
+  } finally {
+    Object.defineProperty(globalThis, 'eval', nativeEvalDesc);
   }
 });
 

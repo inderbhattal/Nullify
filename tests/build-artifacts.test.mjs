@@ -966,9 +966,15 @@ test('the document-start bundle is built without the boot-key boot', async () =>
 
 test('nothing the document-start bundle keeps names the blocker', async () => {
   const BRAND = /nullify|adblock|ublock|\bubo\b/i;
+  // The one exception, held to these exact literals in this one file: the
+  // markers prevent-bab.js looks for in a page's own script to recognise
+  // BlockAdBlock. They name what is being defused, not the blocker, and the
+  // function that holds them is never handed to a page.
+  const DEFUSED = { 'src/scriptlets/prevent-bab.js': new Set(['blockadblock', 'AdBlock']) };
   const found = [];
   for (const { file, ast } of await importGraph('src/scriptlets/main-boot.js')) {
     for (const [kind, text] of survivingText(ast)) {
+      if (DEFUSED[file]?.has(text)) continue;
       if (BRAND.test(text)) found.push(`${file}: ${kind} ${JSON.stringify(text.slice(0, 80))}`);
     }
   }

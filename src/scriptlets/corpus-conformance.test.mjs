@@ -1113,3 +1113,29 @@ test('item 13 corpus [trusted-suppress-native-method, HTMLElement.prototype.quer
     });
   }
 });
+
+// nobab — 21 rules, every one under this alias and with no argument
+// (bombuj.*, itechfever.com, unfriend-app.com, …).
+
+test('item 13 corpus [nobab]: BlockAdBlock\'s code is not evaluated, under any of its three names', async () => {
+  // Written for this test from the markers the recogniser counts; not
+  // BlockAdBlock's code.
+  const packed = '(function (w, d) { n = s<<2|r>>4; '
+    + '"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/="; "AdBlock"; d.documentElement.doScroll("left"); '
+    + 'w.sessionStorage; el.clientWidth; "DOMContentLoaded"; String.fromCharCode(c); w.localStorage; k.charAt(i); '
+    + 'd.getElementById(i); w.addEventListener(e, f); Math.random(); globalThis.__babRan = true; })(window, document)';
+  for (const name of ['nobab', 'prevent-bab', 'bab-defuser']) {
+    await withEnv(async () => {
+      await restoringSlots([[globalThis, 'eval']], async () => {
+        const { run, REGISTRY } = await freshRun();
+        assert.equal(REGISTRY.get(name), REGISTRY.get('prevent-bab'));
+        delete globalThis.__babRan;
+        run(name, []);
+
+        assert.equal(globalThis.eval(packed), undefined, name);
+        assert.equal(globalThis.__babRan, undefined, `${name}: the packed script did not run`);
+        assert.equal(globalThis.eval('"page code"'), 'page code', `${name}: other code still does`);
+      });
+    });
+  }
+});

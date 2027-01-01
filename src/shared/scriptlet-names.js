@@ -21,7 +21,7 @@ export const KNOWN_SCRIPTLET_NAMES = new Set([
   'json-prune-xhr-response', 'object-prune', 'prevent-fetch', 'no-fetch-if', 'prevent-xhr',
   'no-xhr-if', 'm3u-prune', 'remove-attr', 'ra', 'add-class', 'ac', 'remove-class', 'rc',
   'remove-node-text', 'rmnt', 'replace-node-text', 'rpnt', 'noeval', 'no-eval',
-  'noeval-if', 'prevent-eval-if',
+  'noeval-if', 'prevent-eval-if', 'prevent-bab', 'nobab', 'bab-defuser',
   'no-set-timeout-if', 'nostif', 'no-set-interval-if', 'nosiif', 'prevent-addEventListener',
   'aeld', 'addeventlistener-logger', 'adjust-set-timeout', 'ast', 'nano-setTimeout-booster',
   'nano-stb', 'adjust-set-interval', 'asi', 'nano-setInterval-booster', 'nano-sib',

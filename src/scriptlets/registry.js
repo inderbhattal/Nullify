@@ -27,6 +27,7 @@ import { removeClass } from './remove-class.js';
 import { noeval } from './noeval.js';
 import { noEvalIf } from './noeval-if.js';
 import { noWebrtc } from './nowebrtc.js';
+import { preventBab } from './prevent-bab.js';
 import { noSetTimeout } from './no-set-timeout-if.js';
 import { noSetInterval } from './no-set-interval-if.js';
 import { preventAddEventListener } from './prevent-add-event-listener.js';
@@ -116,6 +117,9 @@ const REGISTRY = new Map([
   ['no-eval', noeval],
   ['noeval-if', noEvalIf],
   ['prevent-eval-if', noEvalIf],
+  ['prevent-bab', preventBab],
+  ['nobab', preventBab],
+  ['bab-defuser', preventBab],
   ['no-set-timeout-if', noSetTimeout],
   ['nostif', noSetTimeout],
   ['no-set-interval-if', noSetInterval],

@@ -14,7 +14,7 @@ import assert from 'node:assert/strict';
 
 import { makeDocument, makeWorld, settle } from '../../tests/helpers/fake-worlds.mjs';
 import { GREETING, ROLE_BOOT, ROLE_RELAY, ROLE_TABLE, partnerName } from '../shared/scriptlet-channel.js';
-import { startBoot } from './boot-channel.js';
+import { realmMayBePrepared, startBoot } from './boot-channel.js';
 
 globalThis.window = globalThis;
 
@@ -336,6 +336,68 @@ test('an unreadable relay delivery: refused while nothing has run here, taken on
   assert.equal(rawDispatch(touched.doc, delivery(RELAY, 'not json')), false,
     'taken: a fallback now would run the table\'s spec a second time');
   assert.deepEqual(second.ran, [['aopr', ['_sp_']]]);
+});
+
+// ---------------------------------------------------------------------------
+// A window somebody else got to first
+// ---------------------------------------------------------------------------
+
+const sameOriginWindow = () => ({ location: { href: 'https://site.example/' } });
+const crossOriginWindow = () => ({
+  get location() {
+    return {
+      get href() {
+        const blocked = new Error('Blocked a frame from accessing a cross-origin frame.');
+        blocked.name = 'SecurityError';
+        throw blocked;
+      },
+    };
+  },
+});
+
+test('a window another same-origin window could have prepared gets no channel at all', async () => {
+  // If the browser keeps the Window of a frame's initial about:blank for the
+  // same-origin document loaded into it, the page that made the frame can
+  // replace this realm's natives, or listen on the fixed name, before we run.
+  for (const [what, around, declined] of [
+    ['a top window that nobody opened', {}, false],
+    ['a frame under a same-origin top', { top: sameOriginWindow(), parent: sameOriginWindow() }, true],
+    ['a frame whose top and parent are cross-origin', { top: crossOriginWindow(), parent: crossOriginWindow() }, false],
+    ['a same-origin parent below a cross-origin top', { top: crossOriginWindow(), parent: sameOriginWindow() }, true],
+    ['a window with a same-origin opener', { opener: sameOriginWindow() }, true],
+    ['a window with a cross-origin opener', { opener: crossOriginWindow() }, false],
+  ]) {
+    const page = makeDocument();
+    const world = makeWorld(page);
+    world.top = world;
+    world.parent = world;
+    world.opener = null;
+    Object.assign(world, around);
+    const ran = [];
+    startBoot(world, (name, args) => { ran.push([name, args]); });
+
+    assert.equal(realmMayBePrepared(world), declined, what);
+    if (declined) {
+      assert.equal(page.dispatched.length, 0, `${what}: no greeting`);
+      assert.deepEqual(page.listenedTypes(), [], `${what}: no listener`);
+      assert.equal(page.observerCount(), 0, `${what}: no observer`);
+      assert.equal(greet(page, ROLE_RELAY, RELAY), false, `${what}: the relay is not heard, so the worker injects`);
+      assert.equal(greet(page, ROLE_TABLE, TABLE), false, `${what}: nor is a table`);
+    } else {
+      assert.equal(page.dispatched.length, 1, `${what}: the boot greets`);
+      assert.equal(greet(page, ROLE_RELAY, RELAY), true, `${what}: and hears a relay`);
+    }
+    assert.deepEqual(ran, []);
+    page.mutate();
+    await settle();
+  }
+});
+
+test('a window that will not say where it sits is treated as prepared', () => {
+  const world = makeWorld(makeDocument());
+  Object.defineProperty(world, 'top', { get() { throw new Error('no'); } });
+  assert.equal(realmMayBePrepared(world), true);
+  assert.equal(realmMayBePrepared({}), false, 'a world with no window tree at all is a test harness, not a frame');
 });
 
 test('an unreadable table delivery is ignored, and a table\'s second delivery too', () => {

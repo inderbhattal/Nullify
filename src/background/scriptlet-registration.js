@@ -19,8 +19,9 @@
  * never a scriptlet.
  *
  * THE TABLES, through `chrome.userScripts`, when the user has allowed user
- * scripts: one MAIN-world registration per table the compiler produced
- * (./scriptlet-tables.js), each matching the hosts it has rules for and made
+ * scripts: one registration per table the compiler produced
+ * (./scriptlet-tables.js), in the user-script world, each matching the hosts
+ * it has rules for and made
  * of three sources — the table's data, `scriptlet-table.js`, and a cleanup.
  * They hand the boot a frame's specs at `document_start`, ahead of the
  * worker's reply. They are an accelerator: without them, or with the API
@@ -74,13 +75,14 @@ const BOOT_FILE = 'scriptlets-main.js';
 const RELAY_FILE = 'scriptlet-relay.js';
 const TABLE_FILE = 'scriptlet-table.js';
 
-// The world the tables run in. MAIN, beside the boot they hand their specs
-// to. The runtime speaks to the boot only through events on the document, so
-// it would work unchanged in 'USER_SCRIPT' (isolated from the page, and
-// documented as exempt from the page's CSP); whether a strict page policy
-// stops a MAIN-world user script's code is a question for the first browser
-// run, and this is the line it would change.
-const TABLE_WORLD = 'MAIN';
+// The world the tables run in: the user-script world, not the page's. A table
+// holds rules for many hosts, the user's own rules for other sites among them,
+// and in the page's world a page that had prepared the realm (a same-origin
+// parent can, before our scripts run) could read all of it. The runtime speaks
+// to the boot only through events on the document, so it needs nothing from
+// the page's world; what crosses is the delivery for this frame's hostname.
+// Chrome documents this world as exempt from the page's CSP.
+const TABLE_WORLD = 'USER_SCRIPT';
 
 // Every http(s) document. Other schemes keep the fallback path.
 const MATCHES = ['*://*/*'];

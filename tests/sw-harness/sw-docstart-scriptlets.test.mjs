@@ -164,8 +164,10 @@ test('never enabled: start-up and a page load make exactly the Chrome calls they
   assert.deepEqual(all.slice(0, startup), CALLS_AT_STARTUP, 'no call was added to a worker start');
   assert.deepEqual(all.slice(startup), CALLS_FOR_ONE_PAGE, 'nor to a page load');
   assert.deepEqual(injections.map(step), FIVE_CALLS);
-  assert.deepEqual(injections.at(-1).args, [hooks.SCRIPTLET_REGISTRY_KEY, [NOEVAL]],
-    'and the page is handed what it was handed');
+  // Re-recorded on purpose: the page used to be handed the whole stored rule,
+  // with every domain it is scoped to. It is handed a name and its arguments.
+  assert.deepEqual(injections.at(-1).args, [hooks.SCRIPTLET_REGISTRY_KEY, [{ name: 'noeval', args: [] }]],
+    'and the page is handed the scriptlet, not the rule');
   assert.equal(JSON.stringify(reply), REPLY_FOR_ONE_PAGE, 'the reply is byte-for-byte what it was');
   assert.equal(hooks.FEATURE_DEFAULTS.docStartScriptlets, false, 'the flag ships off');
   assert.equal(hooks.isFeatureEnabled('docStartScriptlets'), false);
@@ -419,8 +421,8 @@ test('fallback: a frame with no boot gets the five-call injection, from specs th
     assert.equal(injection.world, 'MAIN');
     assert.equal(injection.injectImmediately, true);
   }
-  assert.deepEqual(injections.at(-1).args, [hooks.SCRIPTLET_REGISTRY_KEY, [NOEVAL]],
-    'nothing the renderer sent is run, and the unknown name is not sent to the page');
+  assert.deepEqual(injections.at(-1).args, [hooks.SCRIPTLET_REGISTRY_KEY, [{ name: 'noeval', args: [] }]],
+    'nothing the renderer sent is run, the unknown name is not sent to the page, and no rule is');
   assert.deepEqual(hooks.scriptletDiagnosticsSnapshot().unknown, { 'no-such-scriptlet': 1 },
     'counted once for the frame, not again by the fallback');
   hooks.cancelPendingStatsPersistForTest();

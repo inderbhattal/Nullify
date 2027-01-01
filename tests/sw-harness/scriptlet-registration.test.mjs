@@ -291,9 +291,9 @@ test('tables, first sync: everything is compiled and registered, with a record o
     excludeMatches: ['*://*.news.example/*', ...SHIELD].sort(),
     js: [{ code: LIST_0.code }, { file: 'dist/scriptlet-table.js' }, { code: TABLE_CLEANUP_SOURCE }],
     runAt: 'document_start',
-    world: 'MAIN',
+    world: 'USER_SCRIPT',
     allFrames: true,
-  });
+  }, 'in the user-script world: a table never enters the page\'s realm');
 
   const stamp = chrome._userScripts._registered.get(SCRIPTLET_TABLE_STAMP_ID);
   assert.deepEqual(stamp.matches, ['*://stamp.invalid/*'], 'a host that cannot exist: the record never runs');

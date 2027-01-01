@@ -4923,6 +4923,11 @@ function knownScriptletsOnly(specs, { count }) {
 /**
  * Inject scriptlets into a tab/frame via chrome.scripting.executeScript
  * in the MAIN world — this allows intercepting window-level properties.
+ *
+ * Only a name and its arguments cross into the page. A stored rule also
+ * carries every domain it is scoped to and excluded from — the user's own
+ * rules for other sites among them — and the injected function runs where the
+ * page can replace the array iterator and read whatever is walked with it.
  */
 async function injectScriptlets(tabId, frameId, scriptletRules) {
   if (!scriptletRules || scriptletRules.length === 0) return;
@@ -4931,12 +4936,16 @@ async function injectScriptlets(tabId, frameId, scriptletRules) {
     const registryReady = await ensureScriptletRegistry(tabId, frameId);
     if (!registryReady) return;
 
+    const specs = scriptletRules.map((rule) => ({
+      name: rule.name,
+      args: Array.isArray(rule.args) ? rule.args : [],
+    }));
     const [{ result: diagnostics = null } = {}] = await chrome.scripting.executeScript({
       target: { tabId, frameIds: [frameId] },
       world: 'MAIN',
       injectImmediately: true,
       func: executeScriptlets,
-      args: [SCRIPTLET_REGISTRY_KEY, scriptletRules],
+      args: [SCRIPTLET_REGISTRY_KEY, specs],
     });
 
     // §5.22 — pull the page bundle's unknown-name counters back across the
@@ -5001,10 +5010,17 @@ function verifyScriptletRegistry(key) {
     const reg = desc.value;
     if (!reg || typeof reg.run !== 'function') return false;
     if (!Object.isFrozen(reg)) return false;
-    const allowedKeys = ['run', 'getUnknownScriptlets'];
+    // Index loops, not `includes`/`every`: this runs in the page's world, where
+    // every Array.prototype method is the page's to replace.
     const ownKeys = Reflect.ownKeys(reg);
-    if (!ownKeys.includes('run')) return false;
-    return ownKeys.every((k) => allowedKeys.includes(k) && typeof reg[k] === 'function');
+    let hasRun = false;
+    for (let i = 0; i < ownKeys.length; i++) {
+      const k = ownKeys[i];
+      if (k === 'run') hasRun = true;
+      else if (k !== 'getUnknownScriptlets') return false;
+      if (typeof reg[k] !== 'function') return false;
+    }
+    return hasRun;
   } catch {
     return false;
   }
@@ -5099,9 +5115,11 @@ function executeScriptlets(key, specs) {
   const registry = window[key];
   if (!registry || typeof registry.run !== 'function') return null;
 
-  for (const spec of specs) {
+  // An index loop: `for…of` walks Array.prototype[Symbol.iterator], which is
+  // the page's to replace, and would hand it each spec.
+  for (let i = 0; i < specs.length; i++) {
     try {
-      registry.run(spec.name, spec.args);
+      registry.run(specs[i].name, specs[i].args);
     } catch { }
   }
 
@@ -6265,6 +6283,7 @@ export const __testHooks = {
   filterTrustedScriptlets,
   mayRunScriptlet,
   whenScriptletRegistrationSettled: () => getScriptletRegistration().settled(),
+  executeScriptlets,
   rebuildScriptletTables,
   TRUSTED_ONLY_SCRIPTLETS,
   TRUSTED_FILTER_LIST_IDS,

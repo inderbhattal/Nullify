@@ -94,7 +94,7 @@ test('flag on: the index and the user\'s rules are registered as tables, off the
   for (const script of tables(chrome)) {
     assert.deepEqual(script.js.slice(1), [{ file: 'scriptlet-table.js' }, { code: TABLE_CLEANUP_SOURCE }]);
     assert.equal(typeof script.js[0].code, 'string');
-    assert.equal(script.world, 'MAIN');
+    assert.equal(script.world, 'USER_SCRIPT', 'a table never enters the page\'s own world');
     assert.equal(script.runAt, 'document_start');
     assert.equal(script.allFrames, true);
     assert.deepEqual(script.excludeMatches, SHIELD, 'the shield\'s hosts keep the late path');

@@ -8,9 +8,9 @@
  *   boot    the scriptlet dispatcher, MAIN world (src/scriptlets/boot-channel.js)
  *   relay   the isolated-world script that will carry the worker's reply to it
  *           (src/content/relay-channel.js)
- *   table   zero or more MAIN-world user scripts, each holding the specs a
- *           frame on its hosts needs, so they need not wait for the worker
- *           (src/scriptlets/table-runtime.js)
+ *   table   zero or more user scripts in the user-script world, each holding
+ *           the specs a frame on its hosts needs, so they need not wait for
+ *           the worker (src/scriptlets/table-runtime.js)
  *
  * They share the DOM and nothing else, and meet like this:
  *
@@ -131,7 +131,8 @@ export function encodeScriptletSpecs(specs) {
 /**
  * The first of a table registration's three sources: park the table (a JSON
  * text) where the runtime, evaluated next in the same injection, will take it.
- * Generated code that runs in pages: it names nothing, and cannot throw.
+ * Generated code that runs in a page's user-script world, which the page's own
+ * scripts cannot reach: it names nothing, and cannot throw.
  *
  * @param {string} json the table, as JSON text
  * @returns {string} JavaScript source

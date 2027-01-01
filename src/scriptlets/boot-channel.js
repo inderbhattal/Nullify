@@ -9,6 +9,12 @@
  *     prototype and no global: a page that replaces `JSON.parse`,
  *     `EventTarget.prototype.removeEventListener` or the `detail` getter is
  *     neither obeyed nor handed one of our objects.
+ *   - "Before a page script exists" is not true of every window. Another
+ *     window of the same origin — a parent frame, an opener — may have reached
+ *     into this one before it loaded, and then nothing captured here can be
+ *     trusted. Where the boot can tell, it declines the channel altogether
+ *     (`realmMayBePrepared`), and the frame is served by the worker's own
+ *     injection, as every frame was before this path existed.
  *   - It adds no property to the global and no node or attribute to the DOM.
  *   - It listens on the fixed name only until the document's first DOM
  *     mutation that is not its own. A MutationObserver callback is a
@@ -41,6 +47,50 @@ const isArray = Array.isArray;
 const getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 
 /**
+ * Could another window of this origin have reached into this one before our
+ * scripts ran?
+ *
+ * A browser may keep the Window of a frame's (or a popup's) initial
+ * about:blank for the same-origin document that is loaded into it next. The
+ * page that created the frame can write to that Window first — replace
+ * `EventTarget.prototype.addEventListener`, listen on the fixed name — and
+ * everything this file captures "before any page script" is then the page's.
+ * Whether Chrome does so is settled by the `window-reuse` probe of the
+ * detector fixture; until that has run in a browser, such windows are left to
+ * the worker's own injection.
+ *
+ * What can be told from in here:
+ *   - this is not the top window, and the top window's location can be read.
+ *     `top` and `location` cannot be redefined by a page, and reading a
+ *     cross-origin window's `location.href` throws;
+ *   - the same for `parent`, which covers a same-origin parent below a
+ *     cross-origin top;
+ *   - there is an `opener` whose location can be read.
+ *
+ * What cannot: `parent` and `opener` are ordinary properties, so the window
+ * that prepared this one can also have hidden itself from both. A same-origin
+ * top cannot hide.
+ *
+ * @param {object} env The MAIN world's global.
+ * @returns {boolean}
+ */
+export function realmMayBePrepared(env) {
+  const sameOrigin = (other) => {
+    if (!other || other === env) return false;
+    try {
+      return typeof other.location.href === 'string';
+    } catch {
+      return false; // a cross-origin window: it cannot reach into this one
+    }
+  };
+  try {
+    return sameOrigin(env.top) || sameOrigin(env.parent) || sameOrigin(env.opener);
+  } catch {
+    return true; // a world that will not even say where it sits is not one to trust
+  }
+}
+
+/**
  * @param {object} env The MAIN world's global. Read once, here; never written.
  * @param {(name: string, args: unknown[]) => void} run The registry's dispatcher.
  */
@@ -59,6 +109,7 @@ export function startBoot(env, run) {
   try {
     doc = env.document;
     if (!doc) return;
+    if (realmMayBePrepared(env)) return;
     const targetProto = env.EventTarget.prototype;
     addListener = targetProto.addEventListener;
     removeListener = targetProto.removeEventListener;

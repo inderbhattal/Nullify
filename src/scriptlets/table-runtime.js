@@ -2,8 +2,9 @@
  * table-runtime.js — the code that runs in a page for one scriptlet table.
  *
  * A table is a `chrome.userScripts` registration for a set of hosts (flag
- * `docStartScriptlets`): three sources evaluated one after another in the
- * page's MAIN world at `document_start`. The first parks the table's data, the
+ * `docStartScriptlets`): three sources evaluated one after another at
+ * `document_start`, in the user-script world, which the page's own scripts
+ * cannot reach. The first parks the table's data, the
  * second is this file, the third removes the data if this file never ran
  * (src/shared/scriptlet-channel.js, `tableDataSource`). This file
  *
@@ -17,11 +18,14 @@
  * It holds no scriptlet and runs none. A frame it has nothing for hears
  * nothing from it: no greeting, no listener.
  *
- * Written for the page's own world, like the boot: everything happens while
- * this loads, before a page script exists, except the wait for a boot that
- * loads after it, which uses only what was captured here and ends at the
- * document's first DOM mutation. No property is left on the global, nothing
- * is added to the DOM, and nothing thrown here reaches the page.
+ * It does not run in the page's world: a table holds rules for many hosts,
+ * the user's own among them, and a page must not be able to read what the
+ * user blocks elsewhere. It is still written as the boot is: everything
+ * happens while this loads, except the wait for a boot that loads after it,
+ * which uses only what was captured here and ends at the document's first DOM
+ * mutation. No property is left on the global, nothing is added to the DOM,
+ * and nothing thrown here reaches the page. What does cross into the page's
+ * world is the one delivery: the specs for this frame's own hostname.
  *
  * The table, as JSON:
  *
@@ -50,7 +54,7 @@ const own = (object, key) => ReflectApply(hasOwnProperty, object, [key]);
 /**
  * Take the table's JSON out of the hand-off and remove the hand-off, in that
  * order and whatever it holds.
- * @param {object} env The MAIN world's global.
+ * @param {object} env The user-script world's global.
  * @returns {string|null}
  */
 export function takeHandoff(env) {
@@ -143,7 +147,7 @@ export function lookupPayload(table, hostname) {
  * Hand `payload` to the boot: greet as a table, deliver as soon as a boot has
  * cancelled the greeting, and give up at the document's first DOM mutation.
  *
- * @param {object} env The MAIN world's global.
+ * @param {object} env The user-script world's global.
  * @param {string} payload
  */
 export function announceTable(env, payload) {
@@ -214,7 +218,7 @@ export function announceTable(env, payload) {
 /**
  * The whole run: take the data, look this frame up, announce what was found.
  * Never throws.
- * @param {object} env The MAIN world's global.
+ * @param {object} env The user-script world's global.
  */
 export function startTable(env) {
   const text = takeHandoff(env);

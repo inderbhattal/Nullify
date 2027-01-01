@@ -174,10 +174,13 @@ const freshToken = () => `${Date.now().toString(36)}-${Math.random().toString(36
  *   the YouTube shield's hosts, which keep the late path in this release
  * @param {(options: {userOnly: boolean}) => Promise<Array<{id: string, matches: string[], code: string}>>} [deps.loadTables]
  *   compile the tables from the rules as they are now; without it there are no tables
- * @param {{get: () => ({pair?: true, tables?: true, src?: string}|null|undefined), set: (next: object|null) => Promise<void>}} [deps.store]
+ * @param {{get: () => ({pair?: true, tables?: true, src?: string}|null|undefined), set: (next: object|null) => Promise<void>, load?: () => Promise<object|null|undefined>}} [deps.store]
  *   the persisted record of what may be registered. `get()` is synchronous and
- *   answers `undefined` when the record could not be read, `null` when nothing
- *   is on record. `set()` resolves once the record is stored.
+ *   answers `undefined` while the record is not known — not read yet, or
+ *   unreadable — and `null` when nothing is on record. `load()` reads it on
+ *   demand and answers the same way. `set()` resolves once the record is
+ *   stored. "Not known" is never treated as "nothing": nothing is written
+ *   over a record that has not been read.
  * @param {() => string} [deps.newToken] a value never returned before
  */
 export function createScriptletRegistration({
@@ -202,9 +205,32 @@ export function createScriptletRegistration({
 
   // ---- the record -----------------------------------------------------------
 
+  // A rebuild was asked for while the record was not known and could not be
+  // read without a Chrome call a never-enabled user must not pay. Taken up by
+  // the next table sync that knows the record.
+  let owedWhileUnknown = false;
+
+  /**
+   * The record, read on demand when the cache does not hold it yet.
+   * @returns {Promise<object|null|undefined>} undefined: it cannot be read
+   */
+  async function knownRecord() {
+    const cached = store.get();
+    if (cached !== undefined || typeof store.load !== 'function') return cached;
+    try {
+      return await store.load();
+    } catch {
+      return undefined;
+    }
+  }
+
   /** Change the record. `false` strikes a field out; an empty record is `null`. */
   async function record(changes) {
-    const next = { ...(store.get() || {}), ...changes };
+    const current = store.get();
+    // Merging into "not known" would write a partial record over the stored
+    // one, and lose whatever it said was registered.
+    if (current === undefined) throw new Error('The record of what is registered is not known; it is not written over');
+    const next = { ...(current || {}), ...changes };
     for (const key of Object.keys(next)) {
       if (next[key] === false || next[key] === undefined) delete next[key];
     }
@@ -245,8 +271,13 @@ export function createScriptletRegistration({
 
   async function runSync() {
     const state = getFlagState();
-    const onRecord = store.get();
+    // A flag that was stored means there are calls to make anyway, so a record
+    // that is not known yet is read. A user who never stored it is not charged
+    // a read: what the start-up read found, or nothing.
+    const onRecord = state === 'unset' ? store.get() : await knownRecord();
     const wanted = state === 'on';
+    // Nothing is registered on a guess about what already is.
+    if (wanted && onRecord === undefined) return;
     // Something of ours may be registered although the flag is not on: it was
     // switched off, or its key is gone and only the record remembers.
     const leftovers = state === 'off' || Boolean(onRecord?.pair);
@@ -266,14 +297,14 @@ export function createScriptletRegistration({
       // looks again.
       if (existing !== null) {
         pairKnown = false;
-        if (onRecord?.pair) await record({ pair: false });
+        if (store.get()?.pair) await record({ pair: false });
       }
       return;
     }
 
     // On record before anything is registered. If this cannot be stored,
     // nothing is registered, and the fallback serves every frame.
-    if (!onRecord?.pair) await record({ pair: true });
+    if (!store.get()?.pair) await record({ pair: true });
 
     const wantedScripts = buildRegistrations();
     const shapeKept = existing !== null &&
@@ -379,9 +410,18 @@ export function createScriptletRegistration({
    * @param {{rebuild: boolean, userOnly: boolean}} options `rebuild`: the rules
    *   changed, compile them again. `userOnly`: only the user's own did.
    */
-  async function runTableSync({ rebuild, userOnly }) {
+  async function runTableSync({ rebuild: asked, userOnly }) {
     const state = getFlagState();
-    const onRecord = store.get();
+    const onRecord = state === 'unset' ? store.get() : await knownRecord();
+    if (onRecord === undefined) {
+      // Not known is not "nothing on record": nothing is decided and nothing
+      // is written. That the rules changed is remembered for the sync that
+      // does know.
+      if (asked) owedWhileUnknown = true;
+      return;
+    }
+    const rebuild = asked || owedWhileUnknown;
+    owedWhileUnknown = false;
     const wanted = state === 'on';
     const leftovers = state === 'off' || Boolean(onRecord?.tables);
     if (!wanted && !leftovers) return;
@@ -391,7 +431,14 @@ export function createScriptletRegistration({
       return;
     }
 
-    const api = chrome.userScripts;
+    // Read with care: before Chrome 138 the namespace itself throws when it is
+    // touched without Developer mode. That is the same as its absence.
+    let api;
+    try {
+      api = chrome.userScripts;
+    } catch {
+      api = undefined;
+    }
     if (!api || loadTables === null) {
       // No permission in this Chrome, or the user has not allowed user
       // scripts: the pair carries on alone. Asked again at the next start.
@@ -454,7 +501,17 @@ export function createScriptletRegistration({
       try {
         await api.unregister();
         await writeStamp(api, { ids: [], x, src, dropped: true }, { exists: false });
-      } catch { /* reported below; the next start finds no record and starts over */ }
+      } catch {
+        // The tables may still be registered, with a stamp that says they are
+        // current. Move the token they were built from, so that the next sync
+        // that reaches the API does not take them for current and rebuilds or
+        // removes them. (If it was only the stamp that could not be written,
+        // the next start finds no stamp and starts over, which is the same.)
+        try {
+          src = newToken();
+          await record({ tables: true, src });
+        } catch { /* nothing more can be done from here; the error below is reported */ }
+      }
       tableStatus.tables = 0;
       throw err;
     };

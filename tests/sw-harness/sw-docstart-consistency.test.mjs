@@ -27,7 +27,7 @@ import {
   SCRIPTLET_BOOT_SCRIPT_ID,
   SCRIPTLET_RELAY_SCRIPT_ID,
 } from '../../src/background/scriptlet-registration.js';
-import { loadServiceWorker } from './sw-loader.mjs';
+import { loadServiceWorker, samplePackagedSources } from './sw-loader.mjs';
 
 const PAIR = [SCRIPTLET_BOOT_SCRIPT_ID, SCRIPTLET_RELAY_SCRIPT_ID];
 const FLAG_ON = { featureFlags: { docStartScriptlets: true } };
@@ -318,5 +318,71 @@ test('GET_SCRIPTLET_PATH_STATUS is not answered from a worker that has not loade
   assert.equal(reply.flag, 'on');
   assert.equal(typeof reply.available, 'boolean', 'and it knows whether user scripts are allowed');
   await hooks.whenScriptletRegistrationSettled();
+  done(loaded);
+});
+
+// ---------------------------------------------------------------------------
+// The record survives a start-up that rebuilds the index before reading it
+// ---------------------------------------------------------------------------
+
+test('an index rebuild in the first stage of start-up does not write over a record it has not read', async () => {
+  // A flag-on life has registered the pair and the tables. At the next start
+  // the index is rebuilt (an update, say) before the memory cache is read, and
+  // the rebuild asks for the tables to be rebuilt too.
+  const stored = { pair: true, tables: true, src: 'as-built' };
+  const loaded = await loadServiceWorker({
+    awaitReady: true,
+    packagedSources: samplePackagedSources(), // a fresh profile: stage 1 builds the index
+    seed: { userScriptletRules: RULES, ...FLAG_ON, docStartRegistered: stored },
+  });
+  await loaded.hooks.whenScriptletRegistrationSettled();
+  assert.ok(loaded.chrome.calls.entries.some((call) => call.api === 'storage.set' && 'ruleIndexState' in call.entries),
+    'the index was rebuilt in this start');
+  const record = loaded.hooks.getDocStartRecord();
+  assert.equal(record.pair, true, 'the pair is still on record: the clean-up after a switch-off depends on it');
+  assert.equal(record.tables, true);
+  const inStorage = (await loaded.chrome.storage.local.get('docStartRegistered')).docStartRegistered;
+  assert.equal(inStorage.pair, true, 'in storage too');
+  // And at no moment in between: a worker stopped after a write that had lost
+  // the pair would never clean it up.
+  const writes = loaded.chrome.calls.entries
+    .filter((call) => call.api === 'storage.set' && 'docStartRegistered' in call.entries)
+    .map((call) => call.entries.docStartRegistered);
+  assert.ok(writes.length >= 1);
+  for (const written of writes) {
+    assert.equal(written?.pair, true, `a record without the pair was stored: ${JSON.stringify(written)}`);
+  }
+  done(loaded);
+});
+
+test('a second read of the memory cache does not put an older record back over a newer one', async () => {
+  // On an install or an update the memory cache is read twice in one worker
+  // life: by start-up, and by the onInstalled handler. A read that was made
+  // before a write to the record, and is answered after it, holds the record
+  // as it was. Every later write is merged into what the worker holds.
+  const loaded = await life(null, {});
+  const { chrome, hooks } = loaded;
+  await chrome.storage.local.set(FLAG_ON);
+
+  // Read A is made now (the flag on, nothing on record) and answered later.
+  const answerA = chrome.storage.local._holdNextRead((keys) => keys.length > 1 && keys.includes('docStartRegistered'));
+  const readA = hooks.refreshMemoryCache();
+  // Read B is made and answered: the pair and the tables are registered, and on record.
+  await hooks.refreshMemoryCache();
+  await hooks.whenScriptletRegistrationSettled();
+  const onRecord = structuredClone(hooks.getDocStartRecord());
+  assert.equal(onRecord.pair, true);
+  assert.equal(onRecord.tables, true);
+
+  const mark = chrome.calls.length;
+  await answerA();
+  await readA;
+  await hooks.whenScriptletRegistrationSettled();
+
+  assert.deepEqual(hooks.getDocStartRecord(), onRecord, 'what this worker wrote is the record');
+  const later = chrome.calls.entries.slice(mark);
+  assert.deepEqual(later.filter((call) => call.api === 'storage.set' && 'docStartRegistered' in call.entries), [],
+    'and nothing was written from the older copy');
+  assert.deepEqual(later.filter((call) => call.api === 'userScripts.register').length, 0, 'nor was any table built again');
   done(loaded);
 });

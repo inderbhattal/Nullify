@@ -327,6 +327,24 @@ function getScriptletRegistration() {
     loadTables: loadScriptletTables,
     store: {
       get: () => (docStartRecordKnown ? cachedDocStartRecord : undefined),
+      // On demand, for a caller that runs before the memory cache is read (the
+      // index rebuild in the first stage of start-up does). A failed read
+      // leaves the record not known, and nothing is then written over it.
+      load: async () => {
+        if (docStartRecordKnown) return cachedDocStartRecord;
+        let stored;
+        try {
+          stored = await getStorage(StorageKeys.DOC_START_REGISTERED);
+        } catch {
+          return undefined;
+        }
+        if (!docStartRecordKnown) {
+          cachedDocStartRecord = stored ?? null;
+          docStartRecordKnown = true;
+          if (cachedDocStartRecord?.pair) docStartHandsOverThisLife = true;
+        }
+        return cachedDocStartRecord;
+      },
       set: async (next) => {
         await setStorage(StorageKeys.DOC_START_REGISTERED, next);
         cachedDocStartRecord = next;
@@ -2167,8 +2185,14 @@ async function refreshMemoryCache() {
   // and the failed-read branch above leaves the previous cache in place.
   cachedFeatureFlags = normalizeFeatureFlags(data[StorageKeys.FEATURE_FLAGS]);
   cachedStoredFeatureFlags = data[StorageKeys.FEATURE_FLAGS];
-  cachedDocStartRecord = data[StorageKeys.DOC_START_REGISTERED] ?? null;
-  docStartRecordKnown = true;
+  // Read once in a worker life. After that this worker is the record's only
+  // writer, and what it wrote is newer than a read made before the write: on
+  // an install or an update two of these refreshes overlap, and the one
+  // answered last can be holding the older copy.
+  if (!docStartRecordKnown) {
+    cachedDocStartRecord = data[StorageKeys.DOC_START_REGISTERED] ?? null;
+    docStartRecordKnown = true;
+  }
   // Before the sync below can clean anything up: pages that are already open
   // may hold the boot this record speaks of.
   if (cachedDocStartRecord?.pair) docStartHandsOverThisLife = true;

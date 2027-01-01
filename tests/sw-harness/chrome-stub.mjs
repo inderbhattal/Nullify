@@ -222,6 +222,8 @@ export function makeChromeStub({ extensionId = 'nullify-test-id', userScripts: u
     // directly — exactly the shape src/shared/storage.js reads.
     const READ_FAULT_MESSAGE = 'An unexpected error occurred';
     let pendingReadFault = null;
+    // One read held on its own, armed by `_holdNextRead`.
+    let pendingHeldRead = null;
     const normalizeKeys = (keys) => {
       if (keys == null) return [];
       if (typeof keys === 'string') return [keys];
@@ -269,6 +271,19 @@ export function makeChromeStub({ extensionId = 'nullify-test-id', userScripts: u
           return gate;
         };
       },
+      /**
+       * Hold the answer of the next `get` whose key list satisfies the
+       * predicate, and of no other, until the returned function is called.
+       * The answer is what storage held when the read was made: a write that
+       * lands meanwhile is not in it, which is how two overlapping reads of
+       * one key come to disagree. One-shot.
+       */
+      _holdNextRead(predicate = () => true) {
+        let open;
+        const gate = new Promise((resolve) => { open = resolve; });
+        pendingHeldRead = { predicate, gate };
+        return () => { open(); return gate; };
+      },
       get: (keys, cb) => {
         if (pendingReadFault && pendingReadFault.predicate(normalizeKeys(keys))) {
           const fault = pendingReadFault;
@@ -290,6 +305,11 @@ export function makeChromeStub({ extensionId = 'nullify-test-id', userScripts: u
           for (const [k, def] of Object.entries(keys)) {
             out[k] = k in data ? data[k] : def;
           }
+        }
+        if (pendingHeldRead && pendingHeldRead.predicate(normalizeKeys(keys))) {
+          const { gate } = pendingHeldRead;
+          pendingHeldRead = null;
+          return settle(structuredClone(out), cb, gate);
         }
         return withReadCallback(out, cb);
       },
@@ -444,11 +464,14 @@ export function makeChromeStub({ extensionId = 'nullify-test-id', userScripts: u
   // scripts. 'absent': the namespace is undefined (Chrome 138+ with the
   // per-extension toggle off) — the stub is built without it, and a test puts
   // `stub._userScripts` back to model the toggle being switched on.
-  // 'refusing': the namespace exists and every call rejects (before 138,
-  // without Developer mode); flip `_refusing` to move between the two.
+  // 'refusing': the namespace exists and every call rejects; flip `_refusing`
+  // to move between the two. 'throwing': reading `chrome.userScripts` itself
+  // throws, which is what Chrome before 138 does without Developer mode; flip
+  // `_throwing`.
   const userScripts = {
     _registered: new Map(), // id -> script
     _refusing: userScriptsMode === 'refusing',
+    _throwing: userScriptsMode === 'throwing',
     _enter(api, detail) {
       calls.push({ api: `userScripts.${api}`, ...detail });
       if (userScripts._refusing) {
@@ -678,7 +701,7 @@ export function makeChromeStub({ extensionId = 'nullify-test-id', userScripts: u
     },
   };
 
-  return {
+  const stub = {
     runtime,
     storage: {
       local: storageArea(),
@@ -687,7 +710,6 @@ export function makeChromeStub({ extensionId = 'nullify-test-id', userScripts: u
     },
     declarativeNetRequest: dnr,
     scripting,
-    ...(userScriptsMode === 'absent' ? {} : { userScripts }),
     _userScripts: userScripts,
     tabs,
     webNavigation,
@@ -714,4 +736,22 @@ export function makeChromeStub({ extensionId = 'nullify-test-id', userScripts: u
     },
     _matchesPattern: matchesPattern,
   };
+
+  if (userScriptsMode !== 'absent') {
+    Object.defineProperty(stub, 'userScripts', {
+      configurable: true,
+      enumerable: true,
+      get() {
+        if (userScripts._throwing) {
+          throw new Error("The 'userScripts' API is only available for users in developer mode.");
+        }
+        return userScripts;
+      },
+      // A test that assigns the namespace gets a plain property again.
+      set(value) {
+        Object.defineProperty(stub, 'userScripts', { configurable: true, enumerable: true, writable: true, value });
+      },
+    });
+  }
+  return stub;
 }

@@ -770,3 +770,157 @@ test('tables and pair share one queue: a sync requested after a rebuild runs aft
 
   assert.deepEqual(order, ['tables', 'pair']);
 });
+
+// ---------------------------------------------------------------------------
+// A namespace that throws when it is read
+// ---------------------------------------------------------------------------
+
+test('tables, a namespace that throws when read (before Chrome 138, no Developer mode): as if it were absent', async () => {
+  const chrome = makeChromeStub({ userScripts: 'throwing' });
+  const { registration, ctx } = setupTables({ chrome });
+  await registration.sync();
+  await registration.syncTables();
+  await registration.rebuildTables();
+
+  assert.deepEqual(ctx.errors, [], 'a user who has not allowed user scripts is not an error');
+  assert.deepEqual(userScriptCalls(chrome), []);
+  assert.equal(registered(chrome).length, 2, 'the pair is registered all the same');
+  assert.deepEqual(registration.tableStatus(), { available: false, tables: 0 });
+  assert.deepEqual(ctx.loads, []);
+});
+
+test('tables, a rebuild skipped because the namespace throws is made good once it answers', async () => {
+  const chrome = makeChromeStub();
+  await setupTables({ chrome }).registration.syncTables();
+  const USER_2 = shard('user', 'd'.repeat(16), 'mine.example');
+
+  chrome._userScripts._throwing = true;
+  const second = setupTables({ chrome, tables: [LIST_0, LIST_1, USER_2] });
+  await second.registration.rebuildTables({ userOnly: true });
+  assert.deepEqual(second.ctx.errors, []);
+  assert.ok(tableIds(chrome).includes(USER.id), 'still registered, dormant');
+
+  chrome._userScripts._throwing = false;
+  const third = setupTables({ chrome, tables: [LIST_0, LIST_1, USER_2] });
+  await third.registration.syncTables();
+  assert.deepEqual(tableIds(chrome), [LIST_0.id, LIST_1.id, USER_2.id].sort(), 'the skipped rebuild was noted, and is done now');
+});
+
+// ---------------------------------------------------------------------------
+// "Not known" is not "nothing on record"
+// ---------------------------------------------------------------------------
+
+/**
+ * The record as a worker has it before its memory cache is read: `get()`
+ * answers undefined, although storage holds `stored`. `load()` reads it on
+ * demand; `reveal()` is the cache being filled by the start-up read.
+ */
+function unreadRecord(chrome, stored) {
+  const store = {
+    value: stored,
+    known: false,
+    loads: 0,
+    writes: [],
+    get: () => (store.known ? store.value : undefined),
+    set: async (next) => { store.writes.push({ next, known: store.known }); store.value = next; store.known = true; },
+    load: async () => { store.loads += 1; store.known = true; return store.value; },
+    reveal() { store.known = true; },
+  };
+  chrome._record = store;
+  chrome._tokens = chrome._tokens || 0;
+  return store;
+}
+
+test('a rebuild asked for before the record has been read does not write over it', async () => {
+  const chrome = makeChromeStub();
+  const first = setupTables({ chrome });
+  await first.registration.sync();
+  await first.registration.syncTables();
+  const stored = structuredClone(recordOn(chrome).value);
+  assert.deepEqual(Object.keys(stored).sort(), ['pair', 'src', 'tables']);
+
+  // The next worker life: the index is rebuilt in the first stage of start-up,
+  // before the memory cache, and with it the record, has been read.
+  const store = unreadRecord(chrome, stored);
+  const USER_2 = shard('user', 'd'.repeat(16), 'mine.example');
+  const second = setupTables({ chrome, tables: [LIST_0, LIST_1, USER_2] });
+  await second.registration.rebuildTables();
+
+  assert.equal(store.value.pair, true, 'the pair is still on record: a later clean-up depends on it');
+  assert.equal(store.value.tables, true);
+  assert.ok(store.writes.every((write) => write.known), 'nothing was written while the record was not known');
+  assert.equal(store.loads, 1, 'it was read, once, because the flag is on and something had to be decided');
+  assert.deepEqual(tableIds(chrome), [LIST_0.id, LIST_1.id, USER_2.id].sort());
+  assert.deepEqual(second.ctx.errors, []);
+});
+
+test('the pair is not put on record over a record that has not been read', async () => {
+  const chrome = makeChromeStub();
+  const store = unreadRecord(chrome, { pair: true, tables: true, src: 't9' });
+  const { registration, ctx } = setupTables({ chrome });
+  await registration.sync();
+  assert.deepEqual(store.value, { pair: true, tables: true, src: 't9' }, 'read first; nothing of it is lost');
+  assert.equal(registered(chrome).length, 2);
+  assert.deepEqual(ctx.errors, []);
+});
+
+test('flag never stored, record not read yet: nothing is read, written or called, and the change is not forgotten', async () => {
+  const chrome = makeChromeStub({ userScripts: 'refusing' });
+  // Tables a flag-on life left behind; the flag's key is gone; user scripts
+  // are not allowed, so they cannot be removed yet.
+  const store = unreadRecord(chrome, { tables: true, src: 'as-built' });
+  const { registration } = setupTables({ chrome, state: 'unset' });
+
+  await registration.rebuildTables();
+  assert.equal(chrome.calls.length, 0, 'a user who never enabled the flag pays no call');
+  assert.equal(store.loads, 0, 'and no read');
+  assert.deepEqual(store.writes, []);
+
+  // The start-up read fills the cache; the sync that follows cannot remove the
+  // tables, so it must at least say they are behind the rules.
+  store.reveal();
+  await registration.syncTables();
+  assert.equal(store.value.tables, true);
+  assert.notEqual(store.value.src, 'as-built', 'the rebuild that was asked for while the record was unknown moved the token');
+});
+
+test('a record that cannot be read at all: nothing is registered and nothing is written', async () => {
+  const chrome = makeChromeStub();
+  const store = unreadRecord(chrome, { pair: true });
+  store.load = async () => undefined;
+  const { registration } = setupTables({ chrome });
+  await registration.sync();
+  await registration.syncTables();
+  await registration.rebuildTables();
+  assert.equal(registered(chrome).length, 0);
+  assert.equal(chrome._userScripts._registered.size, 0);
+  assert.deepEqual(store.writes, []);
+});
+
+// ---------------------------------------------------------------------------
+// A removal that itself fails
+// ---------------------------------------------------------------------------
+
+test('tables that could not be removed do not look current at the next start', async () => {
+  const chrome = makeChromeStub();
+  await setupTables({ chrome }).registration.syncTables();
+  const before = stampOf(chrome);
+
+  // The rules will not compile, so the tables are to go; and the removal fails.
+  const second = setupTables({ chrome });
+  second.ctx.failLoad = new Error('IndexedDB is gone');
+  const unregister = chrome.userScripts.unregister;
+  chrome.userScripts.unregister = async () => { throw new Error('boom'); };
+  await second.registration.rebuildTables();
+  assert.equal(tableIds(chrome).length, 3, 'still registered');
+  assert.deepEqual(stampOf(chrome), before, 'with the stamp they had');
+  assert.equal(second.ctx.errors.length, 1);
+
+  // Chrome answers again. The next start must not take the steady-state path.
+  chrome.userScripts.unregister = unregister;
+  const third = setupTables({ chrome });
+  await third.registration.syncTables();
+  assert.deepEqual(third.ctx.loads, ['all'], 'compiled again: nothing vouches for what is registered');
+  assert.equal(stampOf(chrome).src, recordOn(chrome).value.src);
+  assert.notEqual(stampOf(chrome).src, before.src);
+});

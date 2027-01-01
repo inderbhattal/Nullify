@@ -357,6 +357,16 @@ node scripts/serve-detectors.mjs   # loopback only; prints each page load's resu
       - `head-script-race` — `detected`, on both pages.
       - `new-globals` — `pass`, on both pages.
       - `handover-answer` — `pass`, on both pages.
+  - [ ] **Chrome 130 to 137 only: Developer mode switched off.** There the
+        API is gated on Developer mode, and reading `chrome.userScripts`
+        without it is documented to throw rather than to be `undefined`.
+        Nothing here has run that. With the flag stored, switch Developer
+        mode off on chrome://extensions and restart Chrome. About reads
+        "user scripts are not allowed", and the fixture's lines are as in
+        the step above. Switch Developer mode on again:
+        `GET_ERROR_REPORT` shows no `scriptlet:registration` entry from
+        the time it was off, and after `chrome.runtime.reload()` About
+        shows the tables registered.
   - [ ] **Allowed.** About reads "user scripts are allowed, N tables
         registered"; with the fixture's lines in My Filters N is at least
         one, the user's table.

@@ -242,11 +242,44 @@ test('flag on, the API refusing (toggle off before Chrome 138): asked once, noth
   const loaded = await start({ stub: chrome, seed: { ...FLAG_ON, userScriptletRules: [USER_RULE] } });
   await loaded.hooks.allowSite('news.example');
   await loaded.hooks.rebuildScriptletTables();
+  await loaded.hooks.whenScriptletRegistrationSettled();
 
   assert.deepEqual(callNames(chrome), ['getScripts']);
   assert.equal(chrome._userScripts._registered.size, 0);
   assert.doesNotMatch(JSON.stringify(loaded.hooks.errorReport), /scriptlet:registration/);
   stop(loaded);
+});
+
+test('flag on, the namespace throwing when read (before Chrome 138, no Developer mode): no table, no error, and the late path carries the frame', async () => {
+  const chrome = makeChromeStub({ userScripts: 'throwing' });
+  const first = await start({
+    stub: chrome, packagedSources: samplePackagedSources(), seed: { ...FLAG_ON, userScriptletRules: [USER_RULE] },
+  });
+  await first.hooks.allowSite('news.example');
+  await first.hooks.queueActiveIndexRebuild();
+  await first.hooks.rebuildScriptletTables({ userOnly: true });
+  await first.hooks.whenScriptletRegistrationSettled();
+
+  assert.deepEqual(userScriptCalls(chrome), [], 'there is nothing to call');
+  assert.equal(chrome._userScripts._registered.size, 0);
+  assert.deepEqual(await chrome.runtime.sendMessage({ type: 'GET_SCRIPTLET_PATH_STATUS' }),
+    { flag: 'on', available: false, tables: 0 });
+  const reply = await chrome.runtime.sendMessage({ type: 'GET_INIT_DATA', payload: { hostname: 'example.com' } }, contentSender());
+  assert.ok(JSON.parse(reply.scriptlets).some(([name, args]) => name === 'aopr' && args[0] === 'mine'));
+  assert.equal(chrome.scripting._registered.has(SCRIPTLET_BOOT_SCRIPT_ID), true, 'the pair is registered all the same');
+  assert.doesNotMatch(JSON.stringify(first.hooks.errorReport), /scriptlet:registration/,
+    'a user who has not switched Developer mode on is not an error');
+  stop(first);
+
+  // Developer mode is switched on. The next worker start finds the API.
+  chrome._userScripts._throwing = false;
+  const second = await start({ stub: chrome, idb: first.idb, seed: { ...FLAG_ON, userScriptletRules: [USER_RULE] } });
+  assert.equal(tableIds(chrome, 'user').length, 1);
+  assert.ok(tableIds(chrome, 'list').length >= 1);
+  for (const script of tables(chrome)) {
+    assert.ok(script.excludeMatches.includes('*://*.news.example/*'), 'with the site that was paused meanwhile excluded');
+  }
+  stop(second);
 });
 
 test('flag on, a registration Chrome rejects: reported, and pages are still served', async () => {

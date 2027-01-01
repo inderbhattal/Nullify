@@ -237,7 +237,13 @@ test('5.3: the renderer-reachable set is exactly the content-script critical pat
 
   const reachable = Object.keys(policy).filter((type) => policy[type] === 'SENDER_ANY').sort();
   assert.deepEqual(reachable, [
-    'APPEND_USER_FILTER', 'CHECK_SEMANTIC_AD', 'CONTENT_BLOCKED',
+    'APPEND_USER_FILTER',
+    // "Is this host a public suffix?", so that the element picker need not
+    // carry the table into every frame. The answer is the public list's own
+    // and the same for every user: no allowlist, no settings, no tab
+    // (tests/sw-harness/sw-suffix-answers.test.mjs).
+    'ARE_PUBLIC_SUFFIXES',
+    'CHECK_SEMANTIC_AD', 'CONTENT_BLOCKED',
     'GET_INIT_DATA', 'REPORT_CONTENT_ERROR',
     // docStartScriptlets: "no boot took this frame's specs". Refused with the
     // flag off; with it on it triggers, for the sender's own frame and from

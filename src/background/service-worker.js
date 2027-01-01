@@ -79,6 +79,7 @@ import {
   entityKeys, isValidAllowlistDomain, normalizeAllowlist, normalizeHostname, scopeCoversHostname,
 } from '../shared/hostname.js';
 import { ancestorDomains, isPublicSuffix, lookupDomains } from '../shared/psl.js';
+import { answerSuffixQuestion } from '../shared/suffix-answers.js';
 import { encodeBinaryRules } from '../shared/rule-transport.js';
 import { applyScriptletExceptions } from '../shared/filter-syntax.js';
 import {
@@ -5727,6 +5728,10 @@ const MESSAGE_SENDER_POLICY = {
   // docStartScriptlets: "no boot took this frame's specs". Carries nothing the
   // worker acts on; the frame is the sender's own and the specs are recomputed.
   SCRIPTLETS_UNDELIVERED: SENDER_ANY,
+  // "Is this host a public suffix?", so that the element picker, the popup
+  // and the options page need not carry the table. The answer is the public
+  // list's and says nothing about the user.
+  ARE_PUBLIC_SUFFIXES: SENDER_ANY,
 
   // Extension pages only — settings/allowlist/filter/ruleset writers, bulk
   // readers of user data, diagnostics, and destructive operations.
@@ -6163,6 +6168,10 @@ async function handleMessage(message, sender) {
     case 'IS_SITE_ALLOWED': {
       return { allowed: isHostnameAllowedCached(normalizeHostname(payload.domain)) };
     }
+    case 'ARE_PUBLIC_SUFFIXES':
+      // Not in NEEDS_CRITICAL_CACHE: the table is part of this bundle, so a
+      // worker woken by the question answers it before anything is loaded.
+      return answerSuffixQuestion(payload, isPublicSuffix);
     case 'GET_USER_FILTERS':
       return { filters: (await getStorage(StorageKeys.USER_FILTERS)) || '' };
     case 'SET_USER_FILTERS': {

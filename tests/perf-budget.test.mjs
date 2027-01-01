@@ -511,7 +511,7 @@ const NEEDS_DIST = HAVE_DIST ? false : 'dist/ has not been built (npm run build:
 // to catch is a module dragged into a bundle whole (the public-suffix table is
 // 84 KB, the element picker 72 KB).
 const BUNDLE_BUDGETS = {
-  'service-worker.js': { recorded: 210246, margin: 8192 },
+  'service-worker.js': { recorded: 210549, margin: 8192 },
   'content.js': { recorded: 138053, margin: 4096 },
   'popup.js': { recorded: 90384, margin: 4096 },
   'options.js': { recorded: 107596, margin: 4096 },

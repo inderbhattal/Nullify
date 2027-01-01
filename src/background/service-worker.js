@@ -662,6 +662,10 @@ const FEATURE_DEFAULTS = Object.freeze({
   // by an add for every fifty rules (`_applyUserFiltersNow`). OFF for the
   // release that introduces it.
   userFiltersOneUpdate: false,
+  // A scriptlet injection names the document that asked for it, not the frame
+  // that document was in (`injectionTarget`). OFF for the release that
+  // introduces it.
+  injectByDocument: false,
 });
 let cachedFeatureFlags = { ...FEATURE_DEFAULTS };
 // The stored object as read, before defaults are applied: the only place that
@@ -6131,6 +6135,11 @@ const scriptletDiagnostics = {
 // is otherwise a silent defense.
 let semanticChecksAttempted = 0;
 let semanticChecksRefused = 0;
+// Injections Chrome refused because the document they named was gone by then
+// (`injectionTargetGone`). A plain total: nothing about the page is kept.
+// Like the maps above it lives as long as the worker does and is emptied by
+// CLEAR_ERROR_REPORT, so it is read soon after what it is to measure.
+let scriptletInjectionsPastTheirDocument = 0;
 
 function bumpScriptletDiagnostic(map, name, count) {
   const key = typeof name === 'string' ? name.slice(0, 100) : String(name).slice(0, 100);
@@ -6151,6 +6160,7 @@ function scriptletDiagnosticsSnapshot() {
     heldOnShieldHostsTotal: total(scriptletDiagnostics.heldOnShieldHosts),
     semanticChecksAttempted,
     semanticChecksRefused,
+    injectionsPastTheirDocument: scriptletInjectionsPastTheirDocument,
   };
 }
 
@@ -6348,20 +6358,34 @@ async function injectScriptlets(tabId, frameId, scriptletRules, documentId = nul
 /**
  * Where an injection goes.
  *
- * By frame, as it always has, on the path that injects every document (the
- * flag off, and every frame under `docStartScriptlets`): there the one
- * injected bundle is the only dispatcher a document has, so an injection that
- * arrives after a navigation, in the next document of that frame, is
- * deduplicated by it. These arguments are pinned and do not move.
+ * Every injection is the answer to a message from one document, and it is
+ * five `executeScript` calls behind several awaits. Named by frame, one that
+ * loses a race with a reload or a redirect lands in whatever document the
+ * frame holds by then: the old page's scriptlets run in the new page, and
+ * after a navigation to another site, one site's scriptlets run on the other.
+ * Named by document (`documentIds`), the call reaches that document or none:
+ * Chrome refuses it when the document is gone, which `injectionTargetGone`
+ * takes for what it is.
  *
- * By document (`documentId` given) for the two injections the document-start
- * path makes into a top-level document: the fallback after a hand-over nobody
- * took, and a document that said it is left to the worker. The next document
- * in that tab has a registered boot of its own, which runs its own specs and
- * shares no guard with the injected bundle. An injection by frame id that
- * lost a race with a navigation or a reload would run them there a second
- * time, so it names the document that asked and reaches no other.
- * (`documentIds` and `sender.documentId`: Chrome 106; the floor is 130.)
+ * By document (`documentId` given), always, for the two injections the
+ * document-start path makes into a top-level document: the fallback after a
+ * hand-over nobody took, and a document that said it is left to the worker.
+ * The next document in that tab has a registered boot of its own, which runs
+ * its own specs and shares no guard with the injected bundle, so an injection
+ * by frame id that lost the race would run them there a second time.
+ *
+ * On the path that injects every document (`docStartScriptlets` off, and
+ * every frame under it) the flag `injectByDocument` decides. Off, which is
+ * how it ships, that path names the frame exactly as it always has: those
+ * arguments do not move until the flag does. On, it names the document too.
+ * The flag is there because the one way this can go wrong is silent and
+ * reaches every user: should Chrome not find a live document by the id its
+ * sender carried, the page runs without its scriptlets and nothing says so
+ * but the counter below.
+ *
+ * By frame also wherever there is no document id to name. Chrome has put one
+ * on every sender since 106 and the floor is 130, so that is a sender this
+ * worker did not get from Chrome (`senderDocumentId`).
  */
 function injectionTarget(tabId, frameId, documentId) {
   return documentId === null ? { tabId, frameIds: [frameId] } : { tabId, documentIds: [documentId] };
@@ -6376,8 +6400,16 @@ function injectionTarget(tabId, frameId, documentId) {
 function injectionTargetGone(err, documentId) {
   const message = err?.message;
   if (message?.includes('No frame with id')) return true;
-  return documentId !== null &&
-    (message?.includes('No document with id') === true || message?.includes('No tab with id') === true);
+  if (documentId === null) return false;
+  // Counted, because it is quiet: named by frame, this injection would have
+  // reached whatever document took this one's place (GET_ERROR_REPORT,
+  // `scriptlets.injectionsPastTheirDocument`). A tab that closed is quiet too
+  // and is not counted: nothing took its place.
+  if (message?.includes('No document with id') === true) {
+    scriptletInjectionsPastTheirDocument += 1;
+    return true;
+  }
+  return message?.includes('No tab with id') === true;
 }
 
 /**
@@ -6895,9 +6927,10 @@ async function handleMessage(message, sender) {
           } else {
             // A declined top-level document is injected by document, not by
             // frame (`injectionTarget`). Everything else here is the path that
-            // injects every document, and names the frame as it always has.
+            // injects every document: it names the frame as it always has,
+            // and with `injectByDocument` on, the document that asked.
             await injectScriptlets(sender.tab.id, sender.frameId || 0, scriptletsToRun,
-              declined ? senderDocumentId(sender) : null);
+              declined || isFeatureEnabled('injectByDocument') ? senderDocumentId(sender) : null);
           }
         }
       }
@@ -7273,6 +7306,7 @@ async function handleMessage(message, sender) {
       scriptletDiagnostics.unknown.clear();
       scriptletDiagnostics.refusedUntrusted.clear();
       scriptletDiagnostics.heldOnShieldHosts.clear();
+      scriptletInjectionsPastTheirDocument = 0;
       return { ok: true };
     }
     case 'CONTENT_BLOCKED': {

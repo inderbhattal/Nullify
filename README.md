@@ -63,7 +63,7 @@ nullify/
 │   │   └── service-worker.js       # SW: stats, message bus, dynamic rules, privacy
 │   ├── content/
 │   │   ├── content-main.js         # Entry point, coordinates cosmetic + scriptlets
-│   │   └── cosmetic-engine.js      # CSS injection, MutationObserver, procedural filters
+│   │   └── cosmetic-engine.js      # Procedural filters, MutationObserver
 │   ├── scriptlets/                 # uBO-compatible scriptlets (run in MAIN world)
 │   │   ├── registry.js             # Registry + dispatcher, shared by the two boots
 │   │   ├── index.js                # Boot-key boot (dispatcher under a per-session key)
@@ -122,8 +122,16 @@ The manifest declares 16 static rulesets and marks 8 of them enabled, which is w
 
 Chrome guarantees an extension 30,000 enabled static rules and shares one pool between all extensions for the rest. The vendored snapshots come to 28,819 rules with every list on, which is inside the guarantee, so with them nothing depends on that pool. That is a fact about those snapshots and not something the build promises: the lists decide it, and a refresh changes it. Refreshed on 1 January 2027 in a scratch copy, the same build came to 44,999 rules, 24,295 of them the malware list at its limit of 25,000 filters, because upstream that list is now some 390,000 single files under two code-hosting domains and a path cannot share a rule. `npm run build:rules` prints both totals against the guarantee, with the margin, every time, and warns when either is over; nothing fails. A list over its limit keeps its exceptions, then every line that names a whole host or address, then as many paths as fit, a path for each host in turn, so the number to choose when that happens is the malware list's limit in `LIST_CONFIG`.
 
-### Cosmetic Filtering (Content Scripts)
-The content script loads cosmetic rules from `rules/cosmetic-rules.json` and injects a `<style>` element at `document_start`, hiding ad elements before they render. A `MutationObserver` handles dynamically injected content.
+### Cosmetic Filtering
+Hiding by CSS is the service worker's job: at a frame's commit it inserts the generic sheet and the site's rules as one user-origin style sheet (`chrome.scripting.insertCSS`), which is in no list a page can read and which a page cannot override. The content script adds a `<style>` copy only when the worker cannot confirm that insertion. Rules a style sheet cannot express (`:has-text()`, `:upward()`, …) go to the procedural engine in the content script, which is constructed only on pages that have such rules.
+
+A selector is written into a sheet only if it is self-contained: a CSS parser that starts at its first character must be back at the top level at the rule's own closing brace (`src/shared/css-self-contained.js`). One that is not costs its own rule; before, it could take every rule after it in the sheet with it.
+
+The generic sheet is 221 KB and every frame is handed it. The worker keeps the joined text and no longer builds it anew for each frame; what Chrome then pays to parse it per frame cannot be measured outside a browser, and the release checklist has the measurement that decides whether anything more is worth building.
+
+Two flags ship off (`featureFlags` in `chrome.storage.local`):
+- `declarativeStyleRules`: a plain selector with a trailing `:style(…)` (2,284 of the 4,216 procedural rules in the vendored lists) is written into that sheet, not applied as inline styles. A declaration that hides is kept off `<html>`, `<head>` and `<body>` by the selector. About half the sites with procedural rules then need no engine. When the sheet cannot be confirmed, these rules go to the engine as before: the fallback `<style>` never holds one.
+- `attributeHides`: the engine hides by setting an attribute whose name is drawn per document, not by an inline style. The attribute's rule is a user-origin sheet of its own for that document, and the name is told only once that insertion has been fulfilled; otherwise the engine hides inline as before. A page that takes the attribute off has the element looked at again, and it is hidden again only if a rule still matches, at most four times in any second.
 
 ### Scriptlet Injection (MAIN world)
 The service worker injects the `scriptlets-world.js` bundle into the page's MAIN JavaScript context with `chrome.scripting.executeScript({ world: 'MAIN', files })`. There is no `<script>` tag and the bundle is not a web-accessible resource, so a page cannot fetch it by URL. The bundle registers its dispatcher on `window` under a random per-session key (non-enumerable; there is no fixed `window.__adblockScriptlets` global), and a second `executeScript` call hands that dispatcher the scriptlets for the current page.

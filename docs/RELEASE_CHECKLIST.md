@@ -732,6 +732,90 @@ node scripts/serve-detectors.mjs   # loopback only; prints each page load's resu
       back off.
 - [ ] Remove the fixture's lines from My Filters.
 
+## Cosmetic flags — both ship off
+
+Switched the same way as the worker flags below (`declarativeStyleRules`,
+`attributeHides`). The options page's console reads the counters:
+`const r = await chrome.runtime.sendMessage({type:'GET_ERROR_REPORT'})`,
+then `r.earlyCss`, `r.earlySheets`, `r.hideTokens`.
+
+- [ ] **`declarativeStyleRules`: the flag-on run.**
+  - [ ] nytimes.com, on an article that locks scrolling: the page scrolls,
+        and `document.body.getAttribute('style')` holds no `overflow` the page
+        did not write. With the flag off the same attribute shows
+        `overflow: initial !important`.
+  - [ ] cnn.com: `getComputedStyle(document.querySelector('.ad-slot-header__wrapper')).display`
+        is `none` and the element has no inline `display`.
+  - [ ] u.gg, businessinsider.de, orange.fr: their rules carry a declaration
+        without `!important`, which the page's own CSS may now override. Note
+        what is visible with the flag off and on.
+  - [ ] A page with `*::selection:style(…)` (indiatimes.com): selected text
+        is visible. These rules did nothing before.
+  - [ ] `earlyCss`: `applied` still far outnumbers `notApplied`, and the
+        error report has no new entry.
+  - [ ] Set the flag to `false`, reload: the same pages are as they were.
+- [ ] **`attributeHides`: the flag-on run.**
+  - [ ] Detector fixture: paste `user-filters.txt` again (it has one more
+        line) and reload. In `bait-elements`, flag off: `hiddenByInlineStyle`
+        names `user-procedural-rule`. Flag on: `hiddenByAttribute` names it
+        with one ten-character attribute, `hiddenByInlineStyle` does not, and
+        the name changes on reload.
+  - [ ] In the fixture's console:
+
+        ```js
+        const el = document.querySelector('.probe-user-procedural');
+        const name = el.getAttributeNames().find((n) => /^[a-z][0-9][a-z0-9]{8}$/.test(n));
+        el.style.setProperty('display', 'block', 'important'); getComputedStyle(el).display   // 'none'
+        el.removeAttribute(name); await new Promise((r) => setTimeout(r, 300)); el.hasAttribute(name)   // true
+        ```
+
+        Five removals inside one second leave it off until the second has
+        passed.
+  - [ ] A page that reuses a hidden node for other content (an infinite feed
+        that recycles its rows): the new content shows. Note any row that
+        stays blank.
+  - [ ] yahoo.com, bing.com (search "insurance"), a linkedin.com feed:
+        sponsored items are hidden, and carry that attribute and no inline
+        `display`.
+  - [ ] Open one of them in a background tab, wait, switch to it: note
+        whether an item flashes.
+  - [ ] `hideTokens.refused` is 0. Any other number means Chrome refuses an
+        insertion that names a document: say on which pages. `earlyCss`
+        against the flag-off run: `applied` has not fallen.
+- [ ] **What the generic sheet costs a frame** (no flag; this decides whether
+      a per-page selection of generic selectors is ever built). In the service
+      worker's console, which keeps the worker alive while it is open:
+
+      ```js
+      const { genericCss } = await chrome.storage.local.get('genericCss');
+      const own = chrome.scripting.insertCSS;
+      globalThis.withoutGenericSheet = (off) => {
+        chrome.scripting.insertCSS = off
+          ? (i) => own.call(chrome.scripting, i.css?.startsWith(genericCss) ? { ...i, css: i.css.slice(genericCss.length).trimStart() || 'x{}' } : i)
+          : own;
+      };
+      ```
+
+      `withoutGenericSheet(true)` makes every frame get its page CSS alone;
+      `withoutGenericSheet(false)` puts today's behaviour back. If Chrome
+      does not let the method be replaced, note that and skip this step.
+      With the detector fixture open, in the page's console:
+
+      ```js
+      for (let i = 0; i < 50; i++) { const f = document.createElement('iframe'); f.src = `/frame.html?n=${i}`; f.width = 60; f.height = 20; document.body.append(f); }
+      ```
+
+      Three times with the sheet and three times without, each in a fresh
+      tab, record the tab's total main-thread time for the load (DevTools →
+      Performance) and its memory footprint ten seconds later (Chrome's Task
+      Manager); divide each difference by 50.
+  - [ ] Result per frame: ____ ms, ____ MB. At 1.5 ms or 1 MB a frame a
+        per-page selection is worth building for subframes; under 0.5 ms and
+        0.3 MB it is not worth building at all.
+  - [ ] After ten minutes of ordinary browsing, `earlySheets`: how many
+        sheets went to top-level documents and how many to frames, and the
+        bytes. Note the numbers.
+
 ## Worker flags — all four ship off
 
 Each is switched the way `docStartScriptlets` is, in the service-worker

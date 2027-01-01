@@ -41,7 +41,7 @@
  */
 
 import {
-  GREETING, ROLE_BOOT, ROLE_TABLE, TABLE_HANDOFF, partnerName, randomChannelName,
+  GREETING, ROLE_BOOT, ROLE_TABLE, TABLE_HANDOFF, partnerName, randomChannelName, windowMayBePrepared,
 } from '../shared/scriptlet-channel.js';
 
 const ReflectApply = Reflect.apply;
@@ -223,6 +223,10 @@ export function announceTable(env, payload) {
 export function startTable(env) {
   const text = takeHandoff(env);
   if (text === null) return;
+  // A window another same-origin window could have prepared: what cancels a
+  // greeting there may not be the boot, and would be handed this frame's
+  // specs. The table stays silent; the relay does too, so the worker injects.
+  if (windowMayBePrepared(env)) return;
   try {
     const payload = lookupPayload(JSONParse(text), env.location.hostname);
     if (payload !== '') announceTable(env, payload);

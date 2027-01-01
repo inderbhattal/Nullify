@@ -26,7 +26,7 @@
 
 import {
   EARLY_RUN_MAX_CHARS, EARLY_RUN_MAX_ENTRIES, GREETING, RELAY_HOOK, ROLE_BOOT, ROLE_RELAY,
-  earlyNoticeName, partnerName, randomChannelName,
+  earlyNoticeName, partnerName, randomChannelName, windowMayBePrepared,
 } from '../shared/scriptlet-channel.js';
 
 /**
@@ -36,6 +36,16 @@ import {
  * @returns {{ deliver: (payload: string) => boolean, ranEarly: () => string[]|null }}
  */
 export function startRelay(env) {
+  // A window another same-origin window could have prepared: whatever answers
+  // a greeting there may be the page, which could then take the delivery and
+  // leave the frame with no scriptlet at all. Say nothing. Nothing is ever
+  // "taken", so the content script always asks the worker to inject, and no
+  // table reaches a boot here either (they decline the same way), so nothing
+  // can have run early. This world is the one to ask: the page cannot rewrite
+  // `top`, `parent` or `opener` in it.
+  if (windowMayBePrepared(env)) {
+    return { deliver: () => false, ranEarly: () => [] };
+  }
   const doc = env.document;
   const own = randomChannelName(env.crypto);
   const noticeName = earlyNoticeName(own);

@@ -262,9 +262,10 @@ node scripts/serve-detectors.mjs   # loopback only; prints each page load's resu
         keeps a frame's Window across its first same-origin load (`/`
         only; `/csp/` refuses frames and skips it). Record the line. If
         anything "survived", a page can prepare a same-origin frame before
-        a `document_start` script runs in it, and the boot is right to
-        decline its channel there (next step). If it reports a fresh
-        Window, that caution can be dropped in a later release.
+        a `document_start` script runs in it, and the relay, the tables
+        and the boot are right to stay silent there (next step). If it
+        reports a fresh Window, that caution can be dropped in a later
+        release.
       - `head-script-race` — depends on user scripts, see the next step.
         Without them it is still `detected`: the specs arrive with the
         worker's reply. Note the worst "+N ms" beside the flag-off figure;
@@ -274,11 +275,51 @@ node scripts/serve-detectors.mjs   # loopback only; prints each page load's resu
   - [ ] A frame another window could have prepared. In the fixture's page
         console:
         `const f = document.createElement('iframe'); f.src = location.pathname; document.body.appendChild(f);`
-        The framed copy is same-origin with its top window, so the boot
-        declines its channel there and the worker injects it: in that
-        frame's console `'__nullifyBootKey' in window` is `true`, while
-        the top page's `new-globals` stays `pass`. Every trap is named
-        in both.
+        The framed copy is same-origin with its top window, so the relay,
+        the tables and the boot all stay silent there and the worker
+        injects it: in that frame's console `'__nullifyBootKey' in window`
+        is `true`, while the top page's `new-globals` stays `pass`. Every
+        trap is named in both.
+  - [ ] The same frame, with the page hiding where it sits. The relay
+        (isolated world) and the tables (user-script world) are the ones
+        that decide whether a frame is left to the worker, and the boot's
+        own check in the page's world is only a second line. That rests on
+        a claim nothing here has run: that a page's assignment to `parent`
+        or `opener` lands in its own world only, so those two worlds still
+        see `top`, `parent` and `opener` as the browser made them. If it
+        is false, a parent can hide itself from all three, answer the
+        relay's greeting in the boot's place and take the frame's delivery:
+        the frame then runs no scriptlet at all, and no fallback is asked
+        for. Check it: in the page console,
+        `const g = document.createElement('iframe'); document.body.appendChild(g); g.contentWindow.parent = g.contentWindow; g.contentWindow.opener = null; g.src = location.pathname;`
+        The frame is prepared before it loads and says it has no parent.
+        It must still be served by the worker: `'__nullifyBootKey' in window`
+        is `true` in its console and every trap is named. If the key is
+        missing there, the relay took the page's word for where it sits:
+        that is a release blocker for the flag.
+  - [ ] A frame alone among strangers, then one with a same-origin sibling.
+        The fixture's server answers under any `*.localhost` name, so
+        http://other.localhost:8787/ is the same page on another origin,
+        with none of the fixture's filters. Open it and add one frame of
+        the fixture from its console:
+        `const a = document.createElement('iframe'); a.src = 'http://detectors.localhost:8787/'; document.body.appendChild(a);`
+        No window that frame can read exists, so it is served through the
+        channel: in its console `'__nullifyBootKey' in window` is `false`
+        and its table names every trap. If the key is there, the walk
+        declined where it need not: it counts on a frame finding itself
+        among `top`'s frames as the very object it calls `window`, in the
+        relay's and the tables' worlds, and nothing here has run that
+        either. When the frame has loaded, add a second one the same way.
+        That one has a same-origin sibling under a cross-origin parent, so
+        it is left to the worker: `'__nullifyBootKey' in window` is `true`
+        there, and every trap is named.
+  - [ ] What the walk costs. Before it says anything, every frame now looks
+        at the other windows of its tab: at most 64 of them, in up to three
+        worlds, and a window of another origin answers with an exception.
+        On a page with many third-party frames, record a reload in DevTools
+        → Performance and note the time under "Evaluate script" for
+        `scriptlet-relay.js` and `scriptlets-main.js` in one of the
+        frames. Nothing here could measure it.
   - [ ] The fallback. In the worker console run
         `await chrome.scripting.unregisterContentScripts({ ids: ['nullify-scriptlet-boot', 'nullify-scriptlet-relay'] })`
         and reload the fixture: `filters-active` still names every trap

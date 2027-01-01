@@ -139,6 +139,34 @@ export function makeWorld(page) {
   return world;
 }
 
+/**
+ * Another window, as script in this one sees it. Same-origin: its location
+ * can be read. Cross-origin: reading `location.href` throws, while `length`,
+ * indexed frames, `top`, `parent` and `opener` stay readable, as in a
+ * browser. `children` may include a world's own global, which puts that world
+ * into the tree (its `parent` is set; `top` is the caller's to set).
+ */
+export function otherWindow({ sameOrigin, children = [] }) {
+  const win = { length: children.length, opener: null };
+  children.forEach((child, index) => {
+    win[index] = child;
+    child.parent = win;
+  });
+  Object.defineProperty(win, 'location', {
+    get() {
+      if (sameOrigin) return { href: 'https://site.example/other' };
+      return {
+        get href() {
+          const blocked = new Error('Blocked a frame from accessing a cross-origin frame.');
+          blocked.name = 'SecurityError';
+          throw blocked;
+        },
+      };
+    },
+  });
+  return win;
+}
+
 /** Let queued microtasks (observer callbacks) run. */
 export async function settle() {
   for (let i = 0; i < 5; i++) await Promise.resolve();

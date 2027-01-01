@@ -6,7 +6,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { makeDocument, makeWorld, settle } from '../../tests/helpers/fake-worlds.mjs';
+import { makeDocument, makeWorld, otherWindow, settle } from '../../tests/helpers/fake-worlds.mjs';
 import {
   GREETING, ROLE_BOOT, ROLE_TABLE, TABLE_CLEANUP_SOURCE, TABLE_HANDOFF,
   encodeScriptletSpec, encodeScriptletSpecs, partnerName, tableDataSource,
@@ -300,4 +300,31 @@ test('text that is not a table, or a world that cannot be read, costs the frame 
   Object.defineProperty(world, 'location', { get() { throw new Error('no location'); } });
   park(world, JSON.stringify(table({ 'example.com': [0] })));
   assert.doesNotThrow(() => startTable(world));
+});
+
+// ---------------------------------------------------------------------------
+// A frame another same-origin window could have prepared
+// ---------------------------------------------------------------------------
+
+test('in a frame another same-origin window could have prepared, a table takes its data away and says nothing', () => {
+  for (const place of [
+    (world) => { world.top = world; world.parent = world; world.opener = otherWindow({ sameOrigin: true }); },
+    (world) => { world.opener = null; world.top = otherWindow({ sameOrigin: true, children: [world] }); },
+    (world) => { world.opener = null; world.top = otherWindow({ sameOrigin: false, children: [world, otherWindow({ sameOrigin: true })] }); },
+  ]) {
+    const { page, world } = pageWorld('www.example.com');
+    place(world);
+    // Whatever is listening on the fixed name there, it is not to be trusted.
+    const heard = [];
+    rawListen(page.doc, GREETING, (event) => { heard.push(event.detail); event.preventDefault(); });
+    park(world, JSON.stringify(table({ 'example.com': [0, 2] })));
+
+    startTable(world);
+
+    assert.equal(TABLE_HANDOFF in world, false, 'the hand-off is removed all the same');
+    assert.deepEqual(heard, [], 'no greeting: nothing can pose as the boot and take the specs');
+    assert.equal(page.dispatched.length, 0);
+    assert.deepEqual(page.listenedTypes(), []);
+    assert.equal(page.observerCount(), 0);
+  }
 });

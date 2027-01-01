@@ -11,7 +11,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { makeDocument, makeWorld, settle } from '../../tests/helpers/fake-worlds.mjs';
+import { makeDocument, makeWorld, otherWindow, settle } from '../../tests/helpers/fake-worlds.mjs';
 import {
   EARLY_RUN_MAX_CHARS, EARLY_RUN_MAX_ENTRIES, GREETING, RELAY_HOOK, ROLE_BOOT, ROLE_RELAY, ROLE_TABLE,
   earlyNoticeName, encodeScriptletSpecs,
@@ -339,4 +339,77 @@ test('a world the relay cannot start in gets no hook, and nothing throws', () =>
   assert.equal(RELAY_HOOK in world, false);
   assert.deepEqual(page.listenedTypes(), []);
   assert.equal(page.dispatched.length, 0);
+});
+
+// ---------------------------------------------------------------------------
+// A frame another same-origin window could have prepared
+// ---------------------------------------------------------------------------
+
+/**
+ * What the preparing window left behind: a listener on the fixed name that
+ * takes every greeting for its own, reads the name in it, and takes whatever
+ * is then delivered on that name. A boot, as far as a relay can tell.
+ */
+function forgedBoot(page) {
+  const got = { greetings: [], deliveries: [] };
+  EventTarget.prototype.addEventListener.call(page.doc, GREETING, (event) => {
+    got.greetings.push(event.detail);
+    const name = String(event.detail).slice(2);
+    EventTarget.prototype.addEventListener.call(page.doc, name, (delivery) => {
+      got.deliveries.push(delivery.detail);
+      delivery.preventDefault();
+    });
+    event.preventDefault();
+  });
+  return got;
+}
+
+for (const [what, place] of [
+  ['a same-origin opener', (world) => { world.top = world; world.parent = world; world.opener = otherWindow({ sameOrigin: true }); }],
+  ['a same-origin parent', (world) => { world.opener = null; world.top = otherWindow({ sameOrigin: true, children: [world] }); }],
+  ['a same-origin sibling under a cross-origin parent', (world) => {
+    world.opener = null;
+    world.top = otherWindow({ sameOrigin: false, children: [world, otherWindow({ sameOrigin: true })] });
+  }],
+  ['a same-origin top above a cross-origin parent', (world) => {
+    world.opener = null;
+    world.top = otherWindow({ sameOrigin: true, children: [otherWindow({ sameOrigin: false, children: [world] })] });
+  }],
+]) {
+  test(`with ${what} the relay never greets, so a forged boot can take nothing and the worker always injects`, () => {
+    const page = makeDocument();
+    const forged = forgedBoot(page);
+    const world = makeWorld(page);
+    place(world);
+
+    const relay = startRelay(world);
+    assert.equal(page.dispatched.length, 0, 'no greeting to cancel, and no name to read');
+    assert.deepEqual(page.listenedTypes(), [], 'and no listener of ours on the document');
+    assert.equal(page.observerCount(), 0);
+
+    assert.equal(relay.deliver(PAYLOAD), false, 'never "taken": the content script reports the specs undelivered');
+    assert.deepEqual(relay.ranEarly(), [], 'and nothing can have run early: no table reached a boot here either');
+    assert.deepEqual(forged, { greetings: [], deliveries: [] });
+
+    const hooked = makeWorld(page);
+    place(hooked);
+    installRelayHook(hooked);
+    assert.deepEqual(hooked[RELAY_HOOK](PAYLOAD), { ran: [] }, 'the hook is there, and says so');
+  });
+}
+
+test('a third-party frame alone in its parent, and a top window, still get their relay', () => {
+  for (const place of [
+    (world) => { world.top = world; world.parent = world; world.opener = null; },
+    (world) => { world.opener = null; world.top = otherWindow({ sameOrigin: false, children: [world] }); },
+    (world) => { world.top = world; world.parent = world; world.opener = otherWindow({ sameOrigin: false }); },
+  ]) {
+    const page = makeDocument();
+    const ran = bootIn(page);
+    const world = makeWorld(page);
+    place(world);
+    const relay = startRelay(world);
+    assert.equal(relay.deliver(PAYLOAD), true);
+    assert.deepEqual(ran, AS_RUN);
+  }
 });

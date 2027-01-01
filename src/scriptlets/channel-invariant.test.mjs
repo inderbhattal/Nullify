@@ -27,7 +27,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { makeDocument, makeWorld, settle } from '../../tests/helpers/fake-worlds.mjs';
+import { makeDocument, makeWorld, otherWindow, settle } from '../../tests/helpers/fake-worlds.mjs';
 import { GREETING, TABLE_HANDOFF, encodeScriptletSpec, encodeScriptletSpecs } from '../shared/scriptlet-channel.js';
 import { startRelay } from '../content/relay-channel.js';
 import { startBoot } from './boot-channel.js';
@@ -70,11 +70,16 @@ const tableJson = (specs) => JSON.stringify({
  * null: not until the page gets going). `replyAfterRelay` delivers the
  * worker's reply as soon as the relay has loaded instead of at the end.
  */
-async function play({ order, mutateBefore = null, replyAfterRelay = false, eraseBefore = null, unreadable = false }) {
+async function play({
+  order, mutateBefore = null, replyAfterRelay = false, eraseBefore = null, unreadable = false, around = null,
+}) {
   const page = makeDocument();
   current = { page, counts: new Map() };
   const main = makeWorld(page); // the boot's world: the page's own
   const user = { ...makeWorld(page), location: { hostname: HOST } }; // the tables': the user-script world
+  const isolated = makeWorld(page); // the relay's
+  // Where this window sits among others, as each world sees it.
+  if (around) around({ main, user, isolated, page });
   const bootRun = createDispatcher().run;
   const fallbackRun = createDispatcher().run; // the boot-key bundle has its own guard
   let relay = null;
@@ -101,7 +106,7 @@ async function play({ order, mutateBefore = null, replyAfterRelay = false, erase
     if (party === 'B') {
       startBoot(main, bootRun);
     } else if (party === 'R') {
-      relay = startRelay(makeWorld(page));
+      relay = startRelay(isolated);
       if (replyAfterRelay) {
         await settle();
         handOver();
@@ -270,4 +275,39 @@ test('a first mutation between the table and the relay costs the early run, neve
   assert.equal(taken, false, 'the boot had stopped listening when the relay loaded');
   assert.equal(early.size, 0, 'and had dropped what the table brought');
   for (const spec of FULL) assert.equal(counts.get(label(spec)), 1);
+});
+
+// ---------------------------------------------------------------------------
+// A window another same-origin window could have prepared
+// ---------------------------------------------------------------------------
+
+test('a prepared window, even one the page hides from its own world: everything runs once, through the worker', async () => {
+  // The opener is same-origin. In the page's own world `opener` has been
+  // overwritten, so the boot there sees a clean top window; the relay and the
+  // tables live in worlds the page cannot write to and see the opener as it is.
+  // A listener the opener left on the fixed name cancels whatever is said.
+  const around = ({ main, user, isolated, page }) => {
+    for (const world of [main, user, isolated]) {
+      world.top = world;
+      world.parent = world;
+      world.opener = world === main ? null : otherWindow({ sameOrigin: true });
+    }
+    EventTarget.prototype.addEventListener.call(page.doc, GREETING, (event) => {
+      if (!String(event.detail).startsWith('b:')) event.preventDefault();
+    });
+  };
+  for (const parties of subsets(['B', 'R', 'T1', 'T2'])) {
+    for (const order of permutations(parties)) {
+      for (const mutateBefore of [null, order.length]) {
+        const where = `${order.join(' ') || '(nothing)'} | first mutation before #${mutateBefore}`;
+        const { counts, early, taken, page } = await play({ order, mutateBefore, around });
+        assert.equal(taken, false, `nothing in such a window is trusted to have taken a delivery: ${where}`);
+        assert.equal(early.size, 0, `no table hands its specs to whatever answers there: ${where}`);
+        for (const spec of FULL) {
+          assert.equal(counts.get(label(spec)) || 0, 1, `${label(spec)} ran ${counts.get(label(spec)) || 0} times: ${where}`);
+        }
+        assert.ok(!page.listenedTypes().includes(GREETING), `still listening on the fixed name: ${where}`);
+      }
+    }
+  }
 });

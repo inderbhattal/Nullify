@@ -12,9 +12,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { makeDocument, makeWorld, settle } from '../../tests/helpers/fake-worlds.mjs';
-import { GREETING, ROLE_BOOT, ROLE_RELAY, ROLE_TABLE, earlyNoticeName, partnerName } from '../shared/scriptlet-channel.js';
-import { realmMayBePrepared, startBoot } from './boot-channel.js';
+import { makeDocument, makeWorld, otherWindow, settle } from '../../tests/helpers/fake-worlds.mjs';
+import {
+  GREETING, ROLE_BOOT, ROLE_RELAY, ROLE_TABLE, earlyNoticeName, partnerName,
+  windowMayBePrepared as realmMayBePrepared,
+} from '../shared/scriptlet-channel.js';
+import { startBoot } from './boot-channel.js';
 
 globalThis.window = globalThis;
 
@@ -443,6 +446,16 @@ test('a window another same-origin window could have prepared gets no channel at
     page.mutate();
     await settle();
   }
+});
+
+test('a same-origin sibling under a cross-origin parent: the boot declines there too', () => {
+  const page = makeDocument();
+  const world = makeWorld(page);
+  world.opener = null;
+  world.top = otherWindow({ sameOrigin: false, children: [world, otherWindow({ sameOrigin: true })] });
+  startBoot(world, () => {});
+  assert.equal(page.dispatched.length, 0, 'the sibling reaches this window through the parent\'s frames');
+  assert.deepEqual(page.listenedTypes(), []);
 });
 
 test('a window that will not say where it sits is treated as prepared', () => {

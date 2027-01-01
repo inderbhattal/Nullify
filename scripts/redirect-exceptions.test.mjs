@@ -12,10 +12,11 @@ import test from 'node:test';
 
 import { cancellationCondition, isMatchAllPattern, patternCovers } from './redirect-exceptions.mjs';
 
-test('patternCovers: a pattern covers itself, with or without a trailing separator', () => {
+test('patternCovers: a pattern covers itself, and the one without a trailing separator covers the one with', () => {
   assert.equal(patternCovers('||example.com/a.js', '||example.com/a.js'), true);
-  assert.equal(patternCovers('||example.com/a.js^', '||example.com/a.js'), true);
   assert.equal(patternCovers('||example.com/a.js', '||example.com/a.js^'), true);
+  assert.equal(patternCovers('||example.com/a.js^', '||example.com/a.js'), false, '`/a.json` is matched by the second only');
+  assert.equal(patternCovers('||example.com/a.js*', '||example.com/a.js'), true, 'a trailing wildcard says nothing');
   assert.equal(patternCovers('||Example.com/A.js', '||example.com/a.js'), true, 'filters are case-insensitive');
   assert.equal(patternCovers('/prebid-ads/adsensebase.js', '/prebid-ads/adsensebase.js'), true);
 });
@@ -33,7 +34,9 @@ test('patternCovers: a host covers its paths and its subdomains, never the rever
 test('patternCovers: wildcards on either side', () => {
   assert.equal(patternCovers('||amazon-adsystem.com/*/apstag.js', '||amazon-adsystem.com/aax2/apstag.js'), true);
   assert.equal(patternCovers('||amazon-adsystem.com/aax2/apstag.js', '||amazon-adsystem.com/*/apstag.js'), false);
-  assert.equal(patternCovers('||amazon-adsystem.com/*apstag.js^', '||amazon-adsystem.com/aax2/apstag.js'), true);
+  assert.equal(patternCovers('||amazon-adsystem.com/*apstag.js', '||amazon-adsystem.com/aax2/apstag.js'), true);
+  assert.equal(patternCovers('||amazon-adsystem.com/*apstag.js^', '||amazon-adsystem.com/aax2/apstag.js'), false,
+    'the second also matches `apstag.json`');
   assert.equal(patternCovers('||amazon-adsystem.com^', '||amazon-adsystem.com/*/apstag.js'), true);
   // Not shown by one lucky expansion of the wildcard.
   assert.equal(patternCovers('||example.com/aa/x.js', '||example.com/*/x.js'), false);
@@ -83,8 +86,8 @@ const rule = (condition = {}, over = {}) => ({
   ...over,
 });
 
-test('patternCovers, strict: every URL the second pattern matches, not just the shortest one', () => {
-  const strict = (a, b) => patternCovers(a, b, { strict: true });
+test('patternCovers: every URL the second pattern matches, not just the shortest one', () => {
+  const strict = patternCovers;
   // The same text, a parent host, a path prefix: all of it is covered.
   assert.equal(strict('||example.com/a.js', '||example.com/a.js'), true);
   assert.equal(strict('||example.com^', '||example.com^'), true);
@@ -104,9 +107,14 @@ test('patternCovers, strict: every URL the second pattern matches, not just the 
   assert.equal(strict('||example.com/', '||example.com^'), false);
   assert.equal(strict('||example.com/ads/', '||example.com/ads^'), false);
   assert.equal(strict('||example.com^', '||example.com/'), true);
-  // …which the lenient comparison, written for exceptions, treats as the same filter.
-  assert.equal(patternCovers('||example.com/a.js^', '||example.com/a.js'), true);
-  assert.equal(patternCovers('||example.com/ads^', '||example.com/adserver.js'), true);
+  // A host is not a prefix of text: `ads.com` is not `ads.community.org`.
+  assert.equal(strict('||ads.com^', '||ads.community.org/foo.js'), false);
+  assert.equal(strict('||ads.community.org/foo.js', '||ads.com^'), false);
+  // `||host` is any scheme and any subdomain; a pattern that spells out one
+  // scheme and one host matches less.
+  assert.equal(strict('|https://example.com/a.js', '||example.com/a.js'), false);
+  assert.equal(strict('||example.com/a.js', '|https://example.com/a.js'), true);
+  assert.equal(strict('||example.com/a.js', '|http://cdn.example.com/a.js'), true);
 
   // An end-anchored second pattern matches one URL; that one is enough.
   assert.equal(strict('||example.com/a.js^', '||example.com/a.js|'), true);
@@ -219,4 +227,67 @@ test('request methods: the overlap', () => {
   assert.equal(cancellationCondition(rule({ excludedRequestMethods: ['head'] }), exception({ requestMethods: ['head'] })), null);
   assert.deepEqual(
     cancellationCondition(rule(), exception({ excludedRequestMethods: ['post'] })).excludedRequestMethods, ['post']);
+});
+
+test('an exception about another host withholds nothing and blocks nothing', () => {
+  // `||ads.com^` and `||ads.community.org/…` share a prefix of text and no
+  // URL. Comparing them with the trailing `^` dropped made each "cover" the
+  // other, in both directions.
+  const hostWide = rule({ urlFilter: '||ads.com^' }, { pattern: '||ads.com^' });
+  const elsewhere = exception({ pattern: '||ads.community.org/foo.js', urlFilter: '||ads.community.org/foo.js' });
+  assert.equal(cancellationCondition(hostWide, elsewhere), null,
+    'a block on ads.community.org would stop a script no filter blocks');
+
+  const onePath = rule({ urlFilter: '||ads.community.org/x.js' }, { pattern: '||ads.community.org/x.js' });
+  const otherHost = exception({ pattern: '||ads.com^', urlFilter: '||ads.com^' });
+  assert.equal(cancellationCondition(onePath, otherHost), null,
+    'an exception for ads.com says nothing about ads.community.org');
+});
+
+test('the overlap is never wider than either filter', () => {
+  // The exception ends where the URL ends; the redirect does not. Only the
+  // exception's own URL may be taken away from the redirect.
+  const open = rule({ urlFilter: '||cdn.example/lib.js' }, { pattern: '||cdn.example/lib.js' });
+  const anchored = exception({ pattern: '||cdn.example/lib.js|', urlFilter: '||cdn.example/lib.js|' });
+  assert.equal(cancellationCondition(open, anchored).urlFilter, '||cdn.example/lib.js|');
+
+  // `/ads^` does not match `/adserver.js`; `/ads` does. The narrower of the
+  // two is the overlap, whichever side wrote it.
+  const prefix = rule({ urlFilter: '||cdn.example/ads' }, { pattern: '||cdn.example/ads' });
+  const separated = exception({ pattern: '||cdn.example/ads^', urlFilter: '||cdn.example/ads^' });
+  assert.equal(cancellationCondition(prefix, separated).urlFilter, '||cdn.example/ads^');
+  const separatedRule = rule({ urlFilter: '||cdn.example/ads^' }, { pattern: '||cdn.example/ads^' });
+  const prefixException = exception({ pattern: '||cdn.example/ads', urlFilter: '||cdn.example/ads' });
+  assert.equal(cancellationCondition(separatedRule, prefixException).urlFilter, '||cdn.example/ads^');
+
+  // An exception for every URL ending in `.js` and a redirect for one script
+  // overlap in part, and neither filter says which part: nothing is emitted.
+  const script = rule({ urlFilter: '||cdn.example/analytics.js' }, { pattern: '||cdn.example/analytics.js' });
+  const anyScript = exception({ pattern: '*.js|', urlFilter: '*.js|' });
+  assert.equal(cancellationCondition(script, anyScript), null);
+});
+
+test('filters that end differently — one in a separator, one not — overlap in the separated form', () => {
+  // From the lists: the redirect is `||amazon-adsystem.com/*apstag.js^`, and
+  // the exceptions for the sites it breaks spell the same script without the
+  // `^`. Neither matches every URL of the other (`apstag.json`, `/x/apstag.js`
+  // against `/xapstag.js`), so the overlap is the exception's URL ended in a
+  // separator — inside both.
+  const redirect = rule(
+    { urlFilter: '||amazon-adsystem.com/*apstag.js^' },
+    { pattern: '||amazon-adsystem.com/*apstag.js^', resourceName: 'amazon_apstag.js' },
+  );
+  const onePath = exception({ pattern: '||amazon-adsystem.com/aax2/apstag.js', urlFilter: '||amazon-adsystem.com/aax2/apstag.js' });
+  assert.equal(cancellationCondition(redirect, onePath).urlFilter, '||amazon-adsystem.com/aax2/apstag.js^');
+  const anyPath = exception({ pattern: '||amazon-adsystem.com/*/apstag.js', urlFilter: '||amazon-adsystem.com/*/apstag.js' });
+  assert.equal(cancellationCondition(redirect, anyPath).urlFilter, '||amazon-adsystem.com/*/apstag.js^');
+
+  // The other way round: the redirect is the open one.
+  const open = rule({ urlFilter: '||cdn.example/*/lib.js' }, { pattern: '||cdn.example/*/lib.js' });
+  const separated = exception({ pattern: '||cdn.example/*lib.js^', urlFilter: '||cdn.example/*lib.js^' });
+  assert.equal(cancellationCondition(open, separated).urlFilter, '||cdn.example/*/lib.js^');
+
+  // Still about the same script: a different path does not overlap.
+  const other = exception({ pattern: '||amazon-adsystem.com/aax2/other.js', urlFilter: '||amazon-adsystem.com/aax2/other.js' });
+  assert.equal(cancellationCondition(redirect, other), null);
 });

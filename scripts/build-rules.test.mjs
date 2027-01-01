@@ -1210,7 +1210,7 @@ test('the vendored lists: every joined redirect-rule sits in one file with a blo
         assert.equal(rule.action.type, 'redirect', where);
         assert.ok(rule.priority > anchor.priority && rule.priority < DNR_PRIORITY.IMPORTANT_BLOCK
           || rule.priority > DNR_PRIORITY.IMPORTANT_BLOCK && anchor.priority === DNR_PRIORITY.IMPORTANT_BLOCK, where);
-        assert.ok(patternCovers(anchor.condition.urlFilter, rule.condition.urlFilter, { strict: true }), `${where} is not covered by ${anchor.condition.urlFilter}`);
+        assert.ok(patternCovers(anchor.condition.urlFilter, rule.condition.urlFilter), `${where} is not covered by ${anchor.condition.urlFilter}`);
         assert.ok(!anchor.condition.domainType || anchor.condition.domainType === rule.condition.domainType, where);
         assert.ok(!rule.condition.resourceTypes?.includes('main_frame'), where);
         if (anchor.condition.resourceTypes) assert.ok(subsetOf(rule.condition.resourceTypes, anchor.condition.resourceTypes), where);

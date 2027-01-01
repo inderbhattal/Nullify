@@ -16,8 +16,12 @@
  *
  * The overlap is worked out syntactically, at build time, from the two
  * filters' texts. That is an approximation and it is deliberately one-sided:
- * where the two cannot be shown to overlap, nothing is emitted and the
- * redirect stands (the exception is reported as unmatched in the skip log).
+ * one of the two has to be shown to match EVERY URL the other matches — the
+ * narrower one is then the overlap — and where neither can be, nothing is
+ * emitted and the redirect stands (the exception is reported as unmatched in
+ * the skip log). A looser comparison is not safe in either direction: taken
+ * wide on the exception's side it blocks a URL the redirect never matched,
+ * which is a request no filter blocks.
  *
  * Pure functions over plain data; no imports. `scripts/build-rules.mjs`
  * prepares the exceptions (`prepareRedirectException`) and calls
@@ -38,21 +42,19 @@ export const isMatchAllPattern = (pattern) => pattern === '' || pattern === '*';
 
 /**
  * An ABP network pattern as a RegExp over a lower-cased URL, or null for a
- * `/regex/` literal. A trailing `^` or `*` is dropped first: for the question
- * asked here ("does A match what B matches") `…/gpt.js^` and `…/gpt.js` are
- * the same filter. `strict` keeps the trailing `^`, for a caller to whom
- * they are not.
+ * `/regex/` literal. A trailing `*` says nothing and is dropped; a trailing
+ * `^` is kept — `…/ads^` and `…/ads` are different filters, and `||ads.com^`
+ * read without its `^` would match `ads.community.org`.
  */
 const regExpCache = new Map();
-function patternToRegExp(pattern, strict = false) {
-  const key = `${strict ? 's' : 'l'}${pattern}`;
-  if (!regExpCache.has(key)) regExpCache.set(key, compilePattern(pattern, strict));
-  return regExpCache.get(key);
+function patternToRegExp(pattern) {
+  if (!regExpCache.has(pattern)) regExpCache.set(pattern, compilePattern(pattern));
+  return regExpCache.get(pattern);
 }
 
-function compilePattern(pattern, strict) {
+function compilePattern(pattern) {
   if (isRegexPattern(pattern)) return null;
-  let body = pattern.toLowerCase().replace(strict ? /\*+$/ : /[\^*]+$/, '');
+  let body = pattern.toLowerCase().replace(/\*+$/, '');
   let prefix = '';
   let suffix = '';
   if (body.startsWith('||')) {
@@ -74,17 +76,6 @@ function compilePattern(pattern, strict) {
   return new RegExp(prefix + source + suffix);
 }
 
-/**
- * URLs that pattern `b` certainly matches — the shortest one, and for a
- * pattern with wildcards two variants that differ in what the wildcard
- * stood for. Null when no sample can be built (a `/regex/` literal).
- */
-const sampleCache = new Map();
-function sampleUrls(pattern) {
-  if (!sampleCache.has(pattern)) sampleCache.set(pattern, buildSampleUrls(pattern));
-  return sampleCache.get(pattern);
-}
-
 /** One URL `pattern` matches: `*` standing for `wildcard`, `^` for `separator`. */
 function fillPattern(pattern, wildcard, separator) {
   let body = pattern.toLowerCase().replace(/\|$/, '');
@@ -101,32 +92,37 @@ function fillPattern(pattern, wildcard, separator) {
   return url.replaceAll('*', wildcard).replaceAll('^', separator);
 }
 
-function buildSampleUrls(pattern) {
-  if (isRegexPattern(pattern) || isMatchAllPattern(pattern)) return null;
-  const fill = (wildcard) => fillPattern(pattern, wildcard, '/');
-  return pattern.includes('*') ? [fill('aa'), fill('zz9')] : [fill('')];
-}
-
 /**
- * The strict question: does `re` match EVERY URL `pattern` matches? Still
- * answered from samples, but from the ones that tell patterns apart at their
- * edges: each separator as a slash and as a `?`, a trailing separator as the
- * end of the URL too, and — unless the pattern is anchored at its end — each
- * of those again with more URL after it, since a pattern that does not end
- * the URL matches every continuation of what it matched.
+ * Does `re` match EVERY URL `pattern` matches? Answered from sample URLs —
+ * the ones that tell patterns apart at their edges: a wildcard standing for
+ * two different texts, each separator as a slash and as a `?`, a trailing
+ * separator as the end of the URL too, and — unless the pattern is anchored
+ * at its end — each of those again with more URL after it, since a pattern
+ * that does not end the URL matches every continuation of what it matched.
  */
 function matchesAllOf(re, pattern) {
   if (isRegexPattern(pattern) || isMatchAllPattern(pattern)) return false;
   const text = pattern.replace(/\*+$/, '');
   const open = !text.endsWith('|');
   const wildcards = text.includes('*') ? ['aa', 'zz9'] : [''];
+  // `||host…` matches on any scheme and on any subdomain of the host, so each
+  // sample is tried the other way round as well.
+  const origins = text.startsWith('||')
+    ? [(url) => url, (url) => url.replace(/^https:\/\//, 'http://x7.')]
+    : [(url) => url];
   for (const wildcard of wildcards) {
-    for (const separator of ['/', '?']) {
-      const url = fillPattern(text, wildcard, separator);
-      if (!re.test(url)) return false;
-      if (open && !re.test(`${url}q7`)) return false;
+    const samples = [fillPattern(text, wildcard, '/'), fillPattern(text, wildcard, '?')];
+    const ends = text.endsWith('^') ? [fillPattern(text.slice(0, -1), wildcard, '/')] : [];
+    for (const onOrigin of origins) {
+      for (const sample of samples) {
+        const url = onOrigin(sample);
+        if (!re.test(url)) return false;
+        if (open && !re.test(`${url}q7`)) return false;
+      }
+      for (const sample of ends) {
+        if (!re.test(onOrigin(sample))) return false;
+      }
     }
-    if (text.endsWith('^') && !re.test(fillPattern(text.slice(0, -1), wildcard, '/'))) return false;
   }
   return true;
 }
@@ -136,26 +132,23 @@ function matchesAllOf(re, pattern) {
  *
  * Answered from the texts alone, and "no" whenever it cannot be shown:
  *  - `a` matches everything;
- *  - the two are the same text (trailing `^`/`*` aside);
- *  - `a`, as a regular expression, matches the URLs `b` is built around.
+ *  - the two are the same text (a trailing `*` aside);
+ *  - `a`, as a regular expression, matches the URLs `b` is built around,
+ *    at their edges as well (see `matchesAllOf`).
  *
- * That treats `…/ads^` and `…/ads` as one filter, which suits an exception:
- * taking it a little wide leaves a request blocked. `strict` is for a caller
- * that must not be wide — one about to rewrite whatever `b` matches on the
- * strength of `a` blocking it. There a trailing `^` counts, and `a` has to
- * match what `b` matches at its edges as well (see `matchesAllOf`).
+ * Both callers act on the answer for every URL `b` matches — one rewrites
+ * those requests on the strength of `a` blocking them, the other blocks them
+ * on the strength of `a` redirecting them — so there is no looser mode: a
+ * trailing `^` counts, and `…/ads^` does not cover `…/ads`.
  */
-export function patternCovers(a, b, { strict = false } = {}) {
+export function patternCovers(a, b) {
   if (isMatchAllPattern(a)) return true;
   if (isMatchAllPattern(b)) return false;
-  const trim = (p) => p.toLowerCase().replace(strict ? /\*+$/ : /[\^*]+$/, '');
+  const trim = (p) => p.toLowerCase().replace(/\*+$/, '');
   if (trim(a) === trim(b)) return true;
-  const re = patternToRegExp(a, strict);
+  const re = patternToRegExp(a);
   if (!re) return false;
-  if (strict) return matchesAllOf(re, b.toLowerCase());
-  const samples = sampleUrls(b);
-  if (!samples) return false;
-  return samples.every((url) => re.test(url));
+  return matchesAllOf(re, b.toLowerCase());
 }
 
 /** Is `host` the domain `domain` or one of its subdomains? */
@@ -178,21 +171,44 @@ function intersectDomains(ruleDomains, exceptionDomains) {
   return out;
 }
 
+/** Does a pattern stop at its last character, with no `^`, `|` or `*` to say what may follow? */
+const endsOpen = (pattern) => !/[\^|*]$/.test(pattern);
+
 /**
- * Which of the two URL patterns is the overlap of a redirect's filter and an
- * exception: `'rule'` when the exception is at least as wide (the rule's own
- * filter stands), `'exception'` when the exception is the narrower one and
- * can be written as a `urlFilter`, null when neither covers the other.
- * Remembered per pair of patterns — lists repeat both.
+ * The URLs a redirect's filter and an exception have in common, as the URL
+ * condition of the block rule: `{ urlFilter: null }` when the exception is at
+ * least as wide (the rule's own condition stands), `{ urlFilter }` when the
+ * overlap is narrower than the rule and can be written as a `urlFilter`,
+ * null when no overlap can be shown.
+ *
+ * One of the two has to match every URL of the other (`patternCovers`), with
+ * one allowance. Lists write the same script as `…/lib.js` in one filter and
+ * `…/lib.js^` in another, and then neither covers the other: the first also
+ * matches `…/lib.json`, the second does not. The open one ended in a
+ * separator is a pattern inside both, and that is the overlap.
  */
+function computeUrlOverlap(rulePattern, ruleUrlFilter, exception) {
+  if (patternCovers(exception.pattern, rulePattern)) return { urlFilter: null };
+  if (exception.urlFilter) {
+    if (patternCovers(rulePattern, exception.pattern)) return { urlFilter: exception.urlFilter };
+    if (endsOpen(exception.pattern) && patternCovers(rulePattern, `${exception.pattern}^`)) {
+      return { urlFilter: `${exception.urlFilter}^` };
+    }
+  }
+  if (ruleUrlFilter && endsOpen(rulePattern) && patternCovers(exception.pattern, `${rulePattern}^`)) {
+    return { urlFilter: `${ruleUrlFilter}^` };
+  }
+  return null;
+}
+
+/** `computeUrlOverlap`, remembered per pair of filters — lists repeat both. */
 const overlapCache = new Map();
-function urlOverlap(rulePattern, exception) {
-  const key = `${rulePattern}\n${exception.pattern}\n${exception.urlFilter ? 1 : 0}`;
+function urlOverlap(rule, exception) {
+  const ruleUrlFilter = rule.condition.urlFilter ?? null;
+  const key = `${rule.pattern}\n${ruleUrlFilter ?? ''}\n${exception.pattern}\n${exception.urlFilter ?? ''}`;
   let overlap = overlapCache.get(key);
   if (overlap === undefined) {
-    if (patternCovers(exception.pattern, rulePattern)) overlap = 'rule';
-    else if (exception.urlFilter && patternCovers(rulePattern, exception.pattern)) overlap = 'exception';
-    else overlap = null;
+    overlap = computeUrlOverlap(rule.pattern, ruleUrlFilter, exception);
     overlapCache.set(key, overlap);
   }
   return overlap;
@@ -225,12 +241,12 @@ export function cancellationCondition(rule, exception) {
   // --- URL ----------------------------------------------------------------
   // Decided before anything is copied: nearly every pair of filters is about
   // different URLs, and this runs for each redirect against each exception.
-  const overlap = urlOverlap(rule.pattern, exception);
+  const overlap = urlOverlap(rule, exception);
   if (overlap === null) return null;
   const condition = structuredClone(rule.condition);
-  if (overlap === 'exception') {
+  if (overlap.urlFilter !== null) {
     delete condition.regexFilter;
-    condition.urlFilter = exception.urlFilter;
+    condition.urlFilter = overlap.urlFilter;
   }
 
   // --- request types ------------------------------------------------------

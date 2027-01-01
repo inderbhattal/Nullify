@@ -209,7 +209,7 @@ export function joinRedirectRule(index, candidate) {
   for (const entry of entriesFor(index, host)) {
     // The block has to match every URL the filter matches: a stand-in for a
     // URL this block lets through would rewrite a request nothing blocked.
-    if (!patternCovers(entry.pattern, pattern, { strict: true })) continue;
+    if (!patternCovers(entry.pattern, pattern)) continue;
     covered = true;
     const types = commonTypes(options, entry);
     const party = types && commonParty(options.thirdParty, entry.party);

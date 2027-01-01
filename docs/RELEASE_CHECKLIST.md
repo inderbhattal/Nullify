@@ -728,8 +728,9 @@ node scripts/serve-detectors.mjs   # loopback only; prints each page load's resu
         (`scriptlets-main.js`, `scriptlet-relay.js`, and with tables the
         three table sources). Note the extension's and one tab's memory in
         Chrome's Task Manager before and after the tables are registered:
-        with every list on they are about 66 user scripts, 2.2 MB of code
-        and 25,500 match patterns, and what Chrome pays to hold and match
+        with every list on they are about 66 user scripts, 2.4 MB of code
+        and 27,100 match patterns (about 190 of those patterns are hosts
+        that only an entity-scoped rule brings in), and what Chrome pays to hold and match
         them is not known. A frame on a table host also gets one more
         JavaScript world, the user-script world the table runs in: what
         that costs in time and memory per frame is not known either, and
@@ -767,6 +768,43 @@ node scripts/serve-detectors.mjs   # loopback only; prints each page load's resu
         `GET_ERROR_REPORT` shows no `scriptlet:registration` entry, the
         pair and the tables carry `detectors.localhost` in
         `excludeMatches`, and no trap is named. Remove both entries.
+- [ ] **`docStartScriptlets`: entity-scoped rules in the tables.** With the
+      flag on and user scripts allowed:
+  - [ ] An entity-scoped rule at `document_start`. Add
+        `detectors.*##+js(set-constant, __probeEntity, true)` to My
+        Filters beside the fixture's lines and save. The fixture's own
+        lines name `detectors.localhost`, so the user's table carries
+        the rule there. In DevTools → Sources → Event Listener
+        Breakpoints tick Script → "Script First Statement", reload the
+        fixture, and at the first stop inside the page's own first
+        inline script evaluate `__probeEntity`: `true` with user scripts
+        allowed, `undefined` without (the reply brings it later; it is
+        `true` once the page has loaded either way). Then change the line
+        to `detectors-elsewhere.*##+js(…)`: nothing names a host for that
+        entity, the `…-table-user-…` id changes, and `__probeEntity`
+        stays `undefined` on the fixture. Remove the line.
+  - [ ] The same for a list rule, as far as the registrations show it. In
+        the worker console:
+        `(await chrome.userScripts.getScripts()).filter((s) => s.matches.includes('*://*.notebookcheck.net/*')).length`
+        is 1. No scriptlet rule names that host: a rule scoped to
+        `notebookcheck.*` is entered there because a cosmetic rule is
+        scoped to it. (The call reads every table's code, megabytes of it;
+        once, by hand, is fine.)
+  - [ ] The compiler's number. The stamp
+        (`(await chrome.userScripts.getScripts({ ids: ['nullify-scriptlet-table-stamp'] }))[0].js[0].code`)
+        carries `"c":3`. Tables a build without that number left behind
+        are replaced whole on the first start of this one, whatever
+        Chrome did with them on the update: note whether the reload
+        itself had already cleared them (the stamp is gone before the
+        worker's first sync) or not (it is there, without `c`, and is
+        replaced). Nobody has observed which it is for an unpacked copy.
+  - [ ] The bound. Paste 501 lines into My Filters: one
+        `many.t0,many.t1,…##+js(noeval)` naming 250 hosts, and 500 of
+        `many.*##+js(aopr, k0)` … `k499`. Saving answers at once; About
+        then reads "… The compile of the tables met its bound: 100
+        entries were left out and arrive with the page's first message."
+        and `GET_ERROR_REPORT` has one `scriptlet:tableBound` entry.
+        Remove the lines: the sentence goes, and no second entry appears.
 - [ ] **`docStartScriptlets`: off again.** Store `false`. (Removing the
       key now works too: what was registered is on record under
       `docStartRegistered`, and a worker that finds that record with no

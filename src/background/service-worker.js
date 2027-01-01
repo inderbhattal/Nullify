@@ -86,6 +86,9 @@ import {
   NATIVE_FUNCTIONAL_PSEUDO_CLASSES,
 } from '../shared/proc-ops.js';
 import { createYouTubeShieldSync } from './youtube-shield-sync.js';
+import { createScriptletRegistration } from './scriptlet-registration.js';
+import { encodeScriptletSpecs } from '../shared/scriptlet-channel.js';
+import { KNOWN_SCRIPTLET_NAMES } from '../shared/scriptlet-names.js';
 import { buildPersonas, detectChromeMajor } from '../shared/personas.js';
 import {
   COSMETIC_SELECTOR_DENYLIST,
@@ -257,6 +260,32 @@ async function syncYouTubeShieldRegistration() {
   return getYouTubeShieldSync().syncRegistration();
 }
 
+// `docStartScriptlets` — the scriptlet boot and its relay as registered
+// content scripts (./scriptlet-registration.js). Lazy for the same reason as
+// the shield sync above. The three-way state is what keeps a user who never
+// stored the flag at exactly the Chrome calls they had before it existed:
+// 'unset' syncs are no-ops, and only a stored `false` goes looking for a
+// registration an earlier flag-on life may have left.
+let _scriptletRegistration = null;
+function docStartFlagState() {
+  if (isFeatureEnabled('docStartScriptlets')) return 'on';
+  return hasStoredFeatureFlag('docStartScriptlets') ? 'off' : 'unset';
+}
+function getScriptletRegistration() {
+  if (_scriptletRegistration) return _scriptletRegistration;
+  _scriptletRegistration = createScriptletRegistration({
+    chrome,
+    runtimeAssetPath,
+    getAllowlist: () => cachedAllowlist,
+    getFlagState: docStartFlagState,
+    reportError: (err) => reportError('scriptlet:registration', err),
+  });
+  return _scriptletRegistration;
+}
+async function syncScriptletRegistration() {
+  return getScriptletRegistration().sync();
+}
+
 function setCachedDomainRules(hostname, bundle) {
   // Evict oldest entry when at capacity (Map preserves insertion order)
   if (domainRulesCache.size >= CONFIG.DOMAIN_RULES_CACHE_MAX) {
@@ -304,8 +333,15 @@ const FEATURE_DEFAULTS = Object.freeze({
   privacyRulesDiff: true, // §5.2 — A2c: write only the privacy rules that changed
   singleCssInjection: true, // §5.11 — A2f: report the early CSS so the content script can skip its copy
   shieldNoReinject: true, // §5.18 — F2/A2g: do not re-inject an unchanged shield registration
+  // Release 3 — scriptlets reach a page through a registered document_start
+  // boot and the GET_INIT_DATA reply, not through executeScript. OFF for the
+  // release that introduces it.
+  docStartScriptlets: false,
 });
 let cachedFeatureFlags = { ...FEATURE_DEFAULTS };
+// The stored object as read, before defaults are applied: the only place that
+// tells "never set" from "set to its default".
+let cachedStoredFeatureFlags = null;
 let _featureFlagsPromise = null;
 
 /** Same rule as storage.js `getFeatureFlag`: only a stored boolean overrides a default. */
@@ -323,10 +359,18 @@ function isFeatureEnabled(name) {
   return cachedFeatureFlags[name] === true;
 }
 
+/** Has the user (or a release checklist) stored a value for this flag at all? */
+function hasStoredFeatureFlag(name) {
+  return typeof cachedStoredFeatureFlags?.[name] === 'boolean';
+}
+
 function ensureFeatureFlagsLoaded() {
   if (!_featureFlagsPromise) {
     _featureFlagsPromise = getStorageOrDefault(StorageKeys.FEATURE_FLAGS, null)
-      .then((stored) => { cachedFeatureFlags = normalizeFeatureFlags(stored); })
+      .then((stored) => {
+        cachedFeatureFlags = normalizeFeatureFlags(stored);
+        cachedStoredFeatureFlags = stored;
+      })
       .catch((err) => {
         _featureFlagsPromise = null;
         throw err;
@@ -1990,6 +2034,7 @@ async function _rebuildAllowlistStateNow(allowlist) {
   // Dependent caches must be cleared AFTER DNR rules are updated
   domainRulesCache.clear();
   await syncYouTubeShieldRegistration();
+  await syncScriptletRegistration();
 }
 
 /** Serialized entry point for full allowlist state rebuilds. */
@@ -2031,6 +2076,7 @@ async function refreshMemoryCache() {
   // Lenient by construction: an absent or malformed value is the defaults,
   // and the failed-read branch above leaves the previous cache in place.
   cachedFeatureFlags = normalizeFeatureFlags(data[StorageKeys.FEATURE_FLAGS]);
+  cachedStoredFeatureFlags = data[StorageKeys.FEATURE_FLAGS];
   const rawAllowlist = data[StorageKeys.ALLOWLIST] || [];
   // §4.8: validation applies to stored state too — a legacy allowlist entry
   // like `co.uk` (persisted before write-side validation existed) must be
@@ -2085,6 +2131,7 @@ async function refreshMemoryCache() {
   domainRulesCache.clear();
   if (!allowlistStateRebuilt) {
     await syncYouTubeShieldRegistration();
+    await syncScriptletRegistration();
   }
 }
 
@@ -4779,6 +4826,51 @@ function filterTrustedScriptlets(rules, origin) {
 }
 
 /**
+ * Everything one frame is to run: the rules that matched its hostname, plus
+ * the scriptlets the user's settings add to a top frame. Shared by
+ * GET_INIT_DATA and the `docStartScriptlets` fallback so the two can never
+ * disagree about a frame.
+ */
+function frameScriptlets({ hostname, settings, isTopFrame, scriptletRules }) {
+  const scriptletsToRun = [...scriptletRules];
+
+  const youtubeHostnames = new Set(YOUTUBE_SHIELD_TARGETS.map(t => t.hostname));
+  if (!youtubeHostnames.has(hostname) && isTopFrame && settings.fingerprintProtection === true) {
+    scriptletsToRun.push({ name: 'fingerprint-noise', args: [] });
+    scriptletsToRun.push({ name: 'battery-spoof', args: [] });
+  }
+  if (isTopFrame && settings.enhancedStealth === true) {
+    scriptletsToRun.push({ name: 'bot-stealth', args: [settings.stealthPersona || 'default'] });
+  }
+  if (isTopFrame && settings.stealthPersona && settings.stealthPersona !== 'default') {
+    scriptletsToRun.push({ name: 'persona-spoof', args: [settings.stealthPersona] });
+  }
+  return scriptletsToRun;
+}
+
+/**
+ * `docStartScriptlets` — drop specs naming a scriptlet the bundle does not
+ * have, counting each miss when asked to.
+ *
+ * On the executeScript path the page bundle counts these and
+ * `executeScriptlets` carries the counters back (§5.22). The document-start
+ * boot sends nothing back, so the worker counts them itself, from the same
+ * names (src/shared/scriptlet-names.js is pinned against the registry), and
+ * spares the page the dead entries.
+ */
+function knownScriptletsOnly(specs, { count }) {
+  const known = [];
+  for (const spec of specs) {
+    if (KNOWN_SCRIPTLET_NAMES.has(spec?.name)) {
+      known.push(spec);
+    } else if (count) {
+      bumpScriptletDiagnostic(scriptletDiagnostics.unknown, spec?.name, 1);
+    }
+  }
+  return known;
+}
+
+/**
  * Inject scriptlets into a tab/frame via chrome.scripting.executeScript
  * in the MAIN world — this allows intercepting window-level properties.
  */
@@ -5045,6 +5137,9 @@ const MESSAGE_SENDER_POLICY = {
   APPEND_USER_FILTER: SENDER_ANY,     // element picker; single validated line
   REPORT_CONTENT_ERROR: SENDER_ANY,
   CHECK_SEMANTIC_AD: SENDER_ANY,
+  // docStartScriptlets: "no boot took this frame's specs". Carries nothing the
+  // worker acts on; the frame is the sender's own and the specs are recomputed.
+  SCRIPTLETS_UNDELIVERED: SENDER_ANY,
 
   // Extension pages only — settings/allowlist/filter/ruleset writers, bulk
   // readers of user data, diagnostics, and destructive operations.
@@ -5086,6 +5181,7 @@ const NEEDS_CRITICAL_CACHE = new Set([
   'GET_TAB_STATS',
   'GET_DAILY_BLOCKED_TOTAL',
   'GET_INIT_DATA',
+  'SCRIPTLETS_UNDELIVERED', // reads the allowlist, like GET_INIT_DATA
 ]);
 
 /**
@@ -5261,22 +5357,20 @@ async function handleMessage(message, sender) {
 
       const isTopFrame = (sender.frameId || 0) === 0;
 
-      if (!isAllowed && sender.tab?.id) {
-        const scriptletsToRun = [...scriptletRules];
+      // `docStartScriptlets` — with the flag on the specs travel in this reply
+      // and the content script hands them to the registered boot: no
+      // executeScript, and the reply no longer waits behind five of them.
+      const docStart = isFeatureEnabled('docStartScriptlets');
+      let handedOver = '';
 
-        const youtubeHostnames = new Set(YOUTUBE_SHIELD_TARGETS.map(t => t.hostname));
-        if (!youtubeHostnames.has(hostname) && isTopFrame && settings.fingerprintProtection === true) {
-          scriptletsToRun.push({ name: 'fingerprint-noise', args: [] });
-          scriptletsToRun.push({ name: 'battery-spoof', args: [] });
-        }
-        if (isTopFrame && settings.enhancedStealth === true) {
-          scriptletsToRun.push({ name: 'bot-stealth', args: [settings.stealthPersona || 'default'] });
-        }
-        if (isTopFrame && settings.stealthPersona && settings.stealthPersona !== 'default') {
-          scriptletsToRun.push({ name: 'persona-spoof', args: [settings.stealthPersona] });
-        }
+      if (!isAllowed && sender.tab?.id) {
+        const scriptletsToRun = frameScriptlets({ hostname, settings, isTopFrame, scriptletRules });
         if (scriptletsToRun.length > 0) {
-          await injectScriptlets(sender.tab.id, sender.frameId || 0, scriptletsToRun);
+          if (docStart) {
+            handedOver = encodeScriptletSpecs(knownScriptletsOnly(scriptletsToRun, { count: true }));
+          } else {
+            await injectScriptlets(sender.tab.id, sender.frameId || 0, scriptletsToRun);
+          }
         }
       }
 
@@ -5297,6 +5391,12 @@ async function handleMessage(message, sender) {
       if (isFeatureEnabled('singleCssInjection')) {
         responseData.earlyCssApplied =
           isEarlyCssApplied(sender.tab?.id, sender.frameId || 0, sender.url);
+      }
+
+      // Present only under the flag, so with it off the reply is byte-for-byte
+      // what it was. Always a string: empty means "nothing to run here".
+      if (docStart) {
+        responseData.scriptlets = handedOver;
       }
 
       if (wasmReady && !isAllowed && cosmeticBundle.cosmeticRulesBinary) {
@@ -5522,6 +5622,38 @@ async function handleMessage(message, sender) {
       // "Update All" ignores each list's Expires window (§4.5, A2a).
       return await checkFilterListUpdates({ force: true });
     }
+    case 'SCRIPTLETS_UNDELIVERED': {
+      // `docStartScriptlets` — a content script got specs in its reply and no
+      // boot took them: the pair is not registered yet, an update cleared it,
+      // the frame's scheme is not http(s), or an injection failed. Inject the
+      // way the flag-off path does.
+      //
+      // The message is a trigger and nothing else. The frame is the sender's
+      // own (`sender.tab.id`/`frameId`), the hostname is derived from
+      // `sender.url` exactly as GET_INIT_DATA derives it, and the specs are
+      // recomputed here: nothing in the payload is run. With the flag off this
+      // same injection is what GET_INIT_DATA performs for any content script
+      // that asks, so a hostile renderer gains no capability it did not have.
+      if (!isFeatureEnabled('docStartScriptlets') || !sender.tab?.id) return { ok: false };
+      const hostname = resolveRequestHostname(sender, payload?.hostname);
+      const [isAllowed, settings, scriptletRules] = await Promise.all([
+        isHostnameAllowedCached(hostname),
+        getStorageOrDefault(StorageKeys.SETTINGS, {}),
+        getScriptletRulesForPage(hostname),
+      ]);
+      if (isAllowed) return { ok: false };
+      // GET_INIT_DATA already counted this frame's unknown names; leaving them
+      // out here keeps the page bundle from reporting them a second time.
+      const scriptletsToRun = knownScriptletsOnly(
+        frameScriptlets({ hostname, settings, isTopFrame: (sender.frameId || 0) === 0, scriptletRules }),
+        { count: false }
+      );
+      if (scriptletsToRun.length > 0) {
+        await injectScriptlets(sender.tab.id, sender.frameId || 0, scriptletsToRun);
+      }
+      return { ok: true };
+    }
+
     case 'REPORT_CONTENT_ERROR': {
       // Content-script init failures used to die in a bare `.catch(() => {})`.
       // Funnel them here so GET_ERROR_REPORT reflects a broken content side

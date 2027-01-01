@@ -29,6 +29,8 @@ export default (_env = {}, argv = {}) => ({
     // The same scriptlets behind the document-start boot, which keeps no
     // global. Registered by the service worker under `docStartScriptlets`.
     'scriptlets-main': './src/scriptlets/main-boot.js',
+    // Its isolated-world partner: hands the page's specs to that boot.
+    'scriptlet-relay': './src/content/scriptlet-relay.js',
   },
 
   output: {

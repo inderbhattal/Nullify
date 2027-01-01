@@ -239,6 +239,11 @@ test('5.3: the renderer-reachable set is exactly the content-script critical pat
   assert.deepEqual(reachable, [
     'APPEND_USER_FILTER', 'CHECK_SEMANTIC_AD', 'CONTENT_BLOCKED',
     'GET_INIT_DATA', 'REPORT_CONTENT_ERROR',
+    // docStartScriptlets: "no boot took this frame's specs". Refused with the
+    // flag off; with it on it triggers, for the sender's own frame and from
+    // specs the worker recomputes, the injection GET_INIT_DATA performs with
+    // the flag off (tests/sw-harness/sw-docstart-scriptlets.test.mjs).
+    'SCRIPTLETS_UNDELIVERED',
   ], 'widening the renderer-reachable surface is a decision, not an accident');
 
   // The table is only a claim; the gate is what enforces it. Every type the

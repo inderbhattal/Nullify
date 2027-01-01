@@ -14,6 +14,7 @@ import { activatePicker, deactivatePicker } from './element-picker.js';
 import { normalizeHostname } from '../shared/hostname.js';
 import { resolvePageRules } from '../shared/rule-transport.js';
 import { PROC_OP_REGEX } from '../shared/proc-ops.js';
+import { RELAY_HOOK } from '../shared/scriptlet-channel.js';
 
 // The page's real hostname, `www.` label included: the service worker looks
 // rules up under it, and lists key rules on the exact host (REVIEW-2026-12 Y2).
@@ -55,6 +56,39 @@ function injectStyle(id, cssText, append = false) {
   else parent.prepend(style);
 }
 
+/**
+ * `docStartScriptlets` — pass this frame's scriptlet specs to the
+ * document-start boot.
+ *
+ * With the flag on, the worker's reply carries the specs as one string and
+ * injects nothing. A second isolated-world script, registered only while the
+ * flag is on (scriptlet-relay.js), has already met the MAIN-world boot and
+ * left a one-shot hook in this world; the string goes through it untouched.
+ * If there is no hook, or no boot took the string, the worker is told and
+ * injects the way it always has. It recomputes the specs itself: the message
+ * carries only the hostname GET_INIT_DATA was already sent.
+ *
+ * With the flag off the reply has no `scriptlets` field and this returns at
+ * its first line.
+ */
+function handOverScriptlets(payload) {
+  if (typeof payload !== 'string' || payload === '') return;
+
+  let taken = false;
+  try {
+    const relay = globalThis[RELAY_HOOK];
+    taken = typeof relay === 'function' && relay(payload) === true;
+  } catch {
+    taken = false;
+  }
+  if (taken) return;
+
+  try {
+    Promise.resolve(chrome.runtime.sendMessage({ type: 'SCRIPTLETS_UNDELIVERED', payload: { hostname } }))
+      .catch(() => { /* SW asleep or context invalidated */ });
+  } catch { /* same, thrown synchronously */ }
+}
+
 async function main() {
   // Fire a single consolidated request to avoid messaging overhead and SW wake-up contention.
   let initRes;
@@ -74,6 +108,10 @@ async function main() {
   const { isAllowed, cssText, earlyCssApplied } = initRes || {};
 
   if (isAllowed === true) return;
+
+  // First: scriptlets are traps, and every millisecond before they are set is
+  // one the page's own scripts can use.
+  handOverScriptlets(initRes?.scriptlets);
 
   // §5.11 (2026-09): `performEarlyInjection` has usually already inserted this
   // same CSS as a user-origin sheet, so these two were a second copy of it in

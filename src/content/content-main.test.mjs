@@ -28,6 +28,7 @@ import vm from 'node:vm';
 
 import { PROC_OP_REGEX } from '../shared/proc-ops.js';
 import { normalizeHostname } from '../shared/hostname.js';
+import { RELAY_HOOK } from '../shared/scriptlet-channel.js';
 
 const SOURCE_URL = new URL('./content-main.js', import.meta.url);
 
@@ -138,6 +139,8 @@ function makeEnv({
     resolvePageRules: (res) => res?.rules ?? { generic: [], domainSpecific: [], exceptions: [] },
     // The real shared list: the point of §3.2 is that this module reads it.
     PROC_OP_REGEX,
+    // The real name: the relay bundle and this one must agree on it.
+    RELAY_HOOK,
   };
   context.globalThis = context;
   vm.createContext(context);
@@ -455,4 +458,99 @@ test('5.11 (didn\'t re-break): the <style> is added when the field is absent or 
       `earlyCssApplied=${String(earlyCssApplied)}`
     );
   }
+});
+
+// ---------------------------------------------------------------------------
+// docStartScriptlets — the hand-over to the document-start boot
+// ---------------------------------------------------------------------------
+// Under the flag the worker's reply carries the frame's scriptlet specs as one
+// string and injects nothing itself. The relay (a second isolated-world script,
+// registered only with the flag on) leaves a hook; this module passes the
+// string through it, and tells the worker when nothing took it.
+
+const SPEC_PAYLOAD = '[["set-constant",["adsEnabled","false"]],["noeval",[]]]';
+const sentTypes = (env) => env.state.sent.map((msg) => msg.type);
+
+test('docStart (flag off): a reply without the field changes nothing this script does', async () => {
+  const env = makeEnv({ hostname: 'news.example', initRes: { isAllowed: false, cssText: '.ad{display:none}' } });
+  const hookCalls = [];
+  env.context[RELAY_HOOK] = (payload) => { hookCalls.push(payload); return true; };
+
+  await run(env);
+
+  assert.deepEqual(sentTypes(env), ['GET_INIT_DATA'], 'no second message');
+  assert.deepEqual(hookCalls, [], 'a relay left behind by an earlier flag-on run is never called');
+  assert.equal(env.state.styles.length, 1, 'and the rest of the start-up is what it was');
+});
+
+test('docStart: the specs go through the relay\'s hook, once, before anything else is done', async () => {
+  const env = makeEnv({
+    hostname: 'news.example',
+    initRes: { isAllowed: false, cssText: '.ad{display:none}', scriptlets: SPEC_PAYLOAD },
+  });
+  const hookCalls = [];
+  env.context[RELAY_HOOK] = (payload) => {
+    hookCalls.push({ payload, stylesAlreadyInjected: env.state.styles.length });
+    return true;
+  };
+
+  await run(env);
+
+  assert.deepEqual(hookCalls, [{ payload: SPEC_PAYLOAD, stylesAlreadyInjected: 0 }],
+    'the string is passed through untouched, ahead of the cosmetic work');
+  assert.deepEqual(sentTypes(env), ['GET_INIT_DATA'], 'taken: the worker is not asked to inject');
+});
+
+test('docStart: an empty payload means nothing to run — no hook call, no message', async () => {
+  const env = makeEnv({ hostname: 'news.example', initRes: { isAllowed: false, scriptlets: '' } });
+  const hookCalls = [];
+  env.context[RELAY_HOOK] = (payload) => { hookCalls.push(payload); return true; };
+  await run(env);
+  assert.deepEqual(hookCalls, []);
+  assert.deepEqual(sentTypes(env), ['GET_INIT_DATA']);
+});
+
+for (const [label, hook] of [
+  ['no relay in this frame', undefined],
+  ['a relay that found no boot', () => false],
+  ['a relay that throws', () => { throw new Error('relay broke'); }],
+  ['something that is not a function', 'not-a-function'],
+]) {
+  test(`docStart: ${label} — the worker is told, and given nothing but the hostname`, async () => {
+    const env = makeEnv({ hostname: 'news.example', initRes: { isAllowed: false, scriptlets: SPEC_PAYLOAD } });
+    if (hook !== undefined) env.context[RELAY_HOOK] = hook;
+
+    await run(env);
+
+    assert.deepEqual(sentTypes(env), ['GET_INIT_DATA', 'SCRIPTLETS_UNDELIVERED']);
+    // Serialised, as the message bus would: the object belongs to the script's realm.
+    assert.equal(JSON.stringify(env.state.sent[1]),
+      '{"type":"SCRIPTLETS_UNDELIVERED","payload":{"hostname":"news.example"}}',
+      'the specs themselves never travel back: the worker recomputes them');
+  });
+}
+
+test('docStart: an allowlisted page hands nothing over, whatever the reply carries', async () => {
+  const env = makeEnv({ hostname: 'news.example', initRes: { isAllowed: true, scriptlets: SPEC_PAYLOAD } });
+  const hookCalls = [];
+  env.context[RELAY_HOOK] = (payload) => { hookCalls.push(payload); return true; };
+  await run(env);
+  assert.deepEqual(hookCalls, []);
+  assert.deepEqual(sentTypes(env), ['GET_INIT_DATA']);
+});
+
+test('docStart: a worker that is gone when the fallback is sent does not break the page', async () => {
+  const sent = [];
+  const env = makeEnv({
+    hostname: 'news.example',
+    sendMessage: (msg) => {
+      sent.push(msg.type);
+      if (msg.type === 'GET_INIT_DATA') return Promise.resolve({ isAllowed: false, cssText: '.ad{}', scriptlets: SPEC_PAYLOAD });
+      if (msg.type === 'SCRIPTLETS_UNDELIVERED') return Promise.reject(new Error('Extension context invalidated.'));
+      return Promise.resolve({});
+    },
+  });
+  await run(env);
+  assert.deepEqual(sent, ['GET_INIT_DATA', 'SCRIPTLETS_UNDELIVERED'], 'no error report follows');
+  assert.equal(env.state.styles.length, 1, 'the cosmetic start-up still ran');
 });

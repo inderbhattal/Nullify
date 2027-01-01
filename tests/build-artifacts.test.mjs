@@ -955,3 +955,36 @@ test('the boot-key bundle is the only one that still names the boot key', async 
   const names = legacy.flatMap(({ ast }) => survivingText(ast)).map(([, text]) => text);
   assert.ok(names.includes('__nullifyBootKey'), 'precondition: the boot-key boot still reads its key');
 });
+
+test('the relay is a bundle of its own, three small modules and no scriptlet', async () => {
+  for (const [mode, config] of await webpackConfigs()) {
+    assert.equal(config.entry['scriptlet-relay'], './src/content/scriptlet-relay.js', mode);
+  }
+  const files = (await importGraph('src/content/scriptlet-relay.js')).map(({ file }) => file).sort();
+  assert.deepEqual(files, [
+    'src/content/relay-channel.js',
+    'src/content/scriptlet-relay.js',
+    'src/shared/scriptlet-channel.js',
+  ], 'it is evaluated in every frame: nothing else belongs in it');
+});
+
+test('the worker registers the pair under the file names webpack emits', async () => {
+  const [[, config]] = await webpackConfigs();
+  const registration = fs.readFileSync(path.join(ROOT, 'src/background/scriptlet-registration.js'), 'utf8');
+  for (const entry of ['scriptlets-main', 'scriptlet-relay']) {
+    assert.ok(entry in config.entry, `webpack must emit ${entry}.js`);
+    assert.ok(registration.includes(`'${entry}.js'`),
+      `scriptlet-registration.js must register ${entry}.js by that name`);
+  }
+});
+
+test('the worker and the content script know scriptlets by name only', async () => {
+  // Importing the registry would put every scriptlet implementation into a
+  // bundle that never runs one — the worker's, or the 136 KB one in every frame.
+  for (const entry of ['src/background/service-worker.js', 'src/content/content-main.js']) {
+    const files = (await importGraph(entry)).map(({ file }) => file);
+    assert.deepEqual(files.filter((file) => file.startsWith('src/scriptlets/')), [], entry);
+  }
+  const worker = (await importGraph('src/background/service-worker.js')).map(({ file }) => file);
+  assert.ok(worker.includes('src/shared/scriptlet-names.js'), 'the names-only mirror is what the worker reads');
+});

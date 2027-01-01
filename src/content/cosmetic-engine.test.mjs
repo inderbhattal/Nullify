@@ -615,17 +615,55 @@ test(':style() on <body> is refused only when the declaration blanks the page (�
 // ---------------------------------------------------------------------------
 
 test('LRU bookkeeping is O(1) per access, not a 500-entry array scan (§5.15)', () => {
+  // What is asserted is the work itself, not how long it took. This test used
+  // to time 250,000 accesses and require them under 200 ms: true of the code,
+  // and false of a busy machine, where the same code took 210 to 380 ms.
+  const KEYS = 500;
+  const ACCESSES = 5000;
   const e = engine();
-  for (let k = 0; k < 500; k++) e._matchCache.set(`has-text|arg${k}`, new WeakMap());
+  const work = { get: 0, delete: 0, set: 0, walks: 0 };
+  const cache = new (class extends Map {
+    get(key) { work.get += 1; return super.get(key); }
+    delete(key) { work.delete += 1; return super.delete(key); }
+    set(key, value) { work.set += 1; return super.set(key, value); }
+    keys() { work.walks += 1; return super.keys(); }
+    values() { work.walks += 1; return super.values(); }
+    entries() { work.walks += 1; return super.entries(); }
+    forEach(...args) { work.walks += 1; return super.forEach(...args); }
+    [Symbol.iterator]() { work.walks += 1; return super[Symbol.iterator](); }
+  })();
+  e._matchCache = cache;
+  const order = [];
+  for (let k = 0; k < KEYS; k++) {
+    cache.set(`has-text|arg${k}`, new WeakMap());
+    order.push(`has-text|arg${k}`);
+  }
+  for (const count of Object.keys(work)) work[count] = 0;
 
-  const started = process.hrtime.bigint();
-  for (let i = 0; i < 250000; i++) e._recordCacheAccess(`has-text|arg${i % 500}`);
-  const ms = Number(process.hrtime.bigint() - started) / 1e6;
+  for (let i = 0; i < ACCESSES; i++) {
+    const key = `has-text|arg${(i * 7) % KEYS}`;
+    e._recordCacheAccess(key);
+    // The test's own model of "least recently used first": a list, moved by hand.
+    order.splice(order.indexOf(key), 1);
+    order.push(key);
+  }
 
-  // Measured on the prior implementation: 432–485 ms. Map insertion order
-  // brings it to ~20 ms; the bound leaves an order of magnitude of headroom
-  // for a loaded CI box while still failing the array scan.
-  assert.ok(ms < 200, `LRU bookkeeping took ${ms.toFixed(1)}ms for 250k accesses`);
+  // One lookup, one removal and one insertion for an access, whatever the
+  // number of keys, and never a walk over them. The prior implementation
+  // searched and spliced a 500-entry array each time.
+  assert.deepEqual(work, { get: ACCESSES, delete: ACCESSES, set: ACCESSES, walks: 0 });
+  // The cache's own order is the order of use...
+  assert.deepEqual([...Map.prototype.keys.call(cache)], order);
+  // ...and the engine keeps no second record of it that grows with the keys.
+  for (const [name, value] of Object.entries(e)) {
+    const size = Array.isArray(value) ? value.length : (value instanceof Set || (value instanceof Map && value !== cache) ? value.size : 0);
+    assert.ok(size < KEYS, `engine.${name} holds ${size} entries after ${KEYS} keys were cached`);
+  }
+  // So the first key is the one to give up (`_evictCacheIfNeeded`).
+  e._cacheAccessLimit = KEYS - 1;
+  e._evictCacheIfNeeded();
+  assert.equal(cache.has(order[0]), false);
+  assert.equal(cache.has(order[1]), true);
 });
 
 test('a rule step reorders the LRU once, not once per element (§5.15)', () => {

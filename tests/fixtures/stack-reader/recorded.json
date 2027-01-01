@@ -1,0 +1,352 @@
+[
+ [
+  null,
+  "",
+  "stackDepth:-1"
+ ],
+ [
+  null,
+  "Error: nothing but a message",
+  "stackDepth:-1"
+ ],
+ [
+  null,
+  "Error: @@ABORT@@\n    at get (https://site.example/reader/chapter-12:10:5)\n    at run (https://cdn.example/lib.js:1:200)\n    at https://site.example/reader/chapter-12:20:1",
+  "stackDepth:2\t run https://cdn.example/lib.js:1:1\t https://site.example/reader/chapter-12:20:1"
+ ],
+ [
+  null,
+  "Error\n    at Object.<anonymous> (https://a.example/x.js:3:9)\n    at eval (eval at go (https://a.example/x.js:5:1), <anonymous>:1:1)\n    at <anonymous>:1:1",
+  "stackDepth:2\t eval (eval at go (https://a.example/x.js:5:1), injectedScript:1:1\t injectedScript:1:1"
+ ],
+ [
+  null,
+  "get@https://site.example/reader/chapter-12:10:5\nrun@https://cdn.example/lib.js:1:200\n@https://site.example/reader/chapter-12:20:1",
+  "stackDepth:2\t run https://cdn.example/lib.js:1:1\t https://site.example/reader/chapter-12:20:1"
+ ],
+ [
+  null,
+  "Error\r\n    at a (https://a.example/x.js:1:2)\r\n\r\n    at b (https://a.example/y.js:3:4)\r\n",
+  "stackDepth:1\t b https://a.example/y.js:3:1"
+ ],
+ [
+  null,
+  "Error\n    at async load (https://a.example/x.js:1:2)\n    at new Widget (https://a.example/w.js:7:8)\n    at at (https://a.example/at.js:1:1)",
+  "stackDepth:2\t new Widget https://a.example/w.js:7:1\t at https://a.example/at.js:1:1"
+ ],
+ [
+  null,
+  "Error\n    at (index):12:3\n    at https://site.example/reader/chapter-12#fragment:1:1\n    at https://site.example/reader/chapter-12?query:2:2",
+  "stackDepth:2\t https://site.example/reader/chapter-12#fragment:1:1\t https://site.example/reader/chapter-12?query:2:1"
+ ],
+ [
+  null,
+  "no frames here\njust text",
+  "stackDepth:-1"
+ ],
+ [
+  null,
+  "Error\n    at f (https://site.example/reader/chapter-12:1:1)\n    at @@ABORT@@ (https://site.example/reader/chapter-12:2:2)\n    at g (https://site.example/reader/chapter-12:3:3)",
+  "stackDepth:1\t g https://site.example/reader/chapter-12:3:1"
+ ],
+ [
+  null,
+  "   \n\n  at lonely (https://a.example/only.js:9:9)  \n",
+  "stackDepth:0"
+ ],
+ [
+  null,
+  "ReferenceError: @@ABORT@@\n    at trap (https://cdn.example/bundle.js:1:65076)\n    at Object.apply (https://cdn.example/bundle.js:1:18204)\n    at HTMLDocument.ready (https://site.example/reader/chapter-12:41:17)\n    at j (https://cdn.example/jquery.min.js:2:27309)\n    at Object.fireWith [as resolveWith] (https://cdn.example/jquery.min.js:2:28122)\n    at Function.ready (https://cdn.example/jquery.min.js:2:29956)\n    at HTMLDocument.J (https://cdn.example/jquery.min.js:2:30322)",
+  "stackDepth:6\t Object.apply https://cdn.example/bundle.js:1:1\t HTMLDocument.ready https://site.example/reader/chapter-12:41:1\t j https://cdn.example/jquery.min.js:2:1\t Object.fireWith [as resolveWith] https://cdn.example/jquery.min.js:2:1\t Function.ready https://cdn.example/jquery.min.js:2:1\t HTMLDocument.J https://cdn.example/jquery.min.js:2:1"
+ ],
+ [
+  null,
+  "Error\n    at Array.forEach (<anonymous>)\n    at check (https://site.example/reader/chapter-12:7:3)\n    at new Promise (<anonymous>)\n    at async Promise.all (index 0)\n    at https://cdn.example/app.js?v=3:1:1",
+  "stackDepth:1\t https://cdn.example/app.js?v=3:1:1"
+ ],
+ [
+  null,
+  "TypeError: x\n    at Object.get [as value] (webpack://app/./src/a.js?:12:9)\n    at blob:https://site.example/0b1c:1:1\n    at https://site.example/reader/chapter-12:1:1",
+  "stackDepth:2\t blob:https://site.example/0b1c:1:1\t https://site.example/reader/chapter-12:1:1"
+ ],
+ [
+  "https://site.example/reader/chapter-12",
+  "",
+  "stackDepth:-1"
+ ],
+ [
+  "https://site.example/reader/chapter-12",
+  "Error: nothing but a message",
+  "stackDepth:-1"
+ ],
+ [
+  "https://site.example/reader/chapter-12",
+  "Error: @@ABORT@@\n    at get (https://site.example/reader/chapter-12:10:5)\n    at run (https://cdn.example/lib.js:1:200)\n    at https://site.example/reader/chapter-12:20:1",
+  "stackDepth:2\t run https://cdn.example/lib.js:1:1\t inlineScript:20:1"
+ ],
+ [
+  "https://site.example/reader/chapter-12",
+  "Error\n    at Object.<anonymous> (https://a.example/x.js:3:9)\n    at eval (eval at go (https://a.example/x.js:5:1), <anonymous>:1:1)\n    at <anonymous>:1:1",
+  "stackDepth:2\t eval (eval at go (https://a.example/x.js:5:1), injectedScript:1:1\t injectedScript:1:1"
+ ],
+ [
+  "https://site.example/reader/chapter-12",
+  "get@https://site.example/reader/chapter-12:10:5\nrun@https://cdn.example/lib.js:1:200\n@https://site.example/reader/chapter-12:20:1",
+  "stackDepth:2\t run https://cdn.example/lib.js:1:1\t inlineScript:20:1"
+ ],
+ [
+  "https://site.example/reader/chapter-12",
+  "Error\r\n    at a (https://a.example/x.js:1:2)\r\n\r\n    at b (https://a.example/y.js:3:4)\r\n",
+  "stackDepth:1\t b https://a.example/y.js:3:1"
+ ],
+ [
+  "https://site.example/reader/chapter-12",
+  "Error\n    at async load (https://a.example/x.js:1:2)\n    at new Widget (https://a.example/w.js:7:8)\n    at at (https://a.example/at.js:1:1)",
+  "stackDepth:2\t new Widget https://a.example/w.js:7:1\t at https://a.example/at.js:1:1"
+ ],
+ [
+  "https://site.example/reader/chapter-12",
+  "Error\n    at (index):12:3\n    at https://site.example/reader/chapter-12#fragment:1:1\n    at https://site.example/reader/chapter-12?query:2:2",
+  "stackDepth:2\t https://site.example/reader/chapter-12#fragment:1:1\t https://site.example/reader/chapter-12?query:2:1"
+ ],
+ [
+  "https://site.example/reader/chapter-12",
+  "no frames here\njust text",
+  "stackDepth:-1"
+ ],
+ [
+  "https://site.example/reader/chapter-12",
+  "Error\n    at f (https://site.example/reader/chapter-12:1:1)\n    at @@ABORT@@ (https://site.example/reader/chapter-12:2:2)\n    at g (https://site.example/reader/chapter-12:3:3)",
+  "stackDepth:1\t g inlineScript:3:1"
+ ],
+ [
+  "https://site.example/reader/chapter-12",
+  "   \n\n  at lonely (https://a.example/only.js:9:9)  \n",
+  "stackDepth:0"
+ ],
+ [
+  "https://site.example/reader/chapter-12",
+  "ReferenceError: @@ABORT@@\n    at trap (https://cdn.example/bundle.js:1:65076)\n    at Object.apply (https://cdn.example/bundle.js:1:18204)\n    at HTMLDocument.ready (https://site.example/reader/chapter-12:41:17)\n    at j (https://cdn.example/jquery.min.js:2:27309)\n    at Object.fireWith [as resolveWith] (https://cdn.example/jquery.min.js:2:28122)\n    at Function.ready (https://cdn.example/jquery.min.js:2:29956)\n    at HTMLDocument.J (https://cdn.example/jquery.min.js:2:30322)",
+  "stackDepth:6\t Object.apply https://cdn.example/bundle.js:1:1\t HTMLDocument.ready inlineScript:41:1\t j https://cdn.example/jquery.min.js:2:1\t Object.fireWith [as resolveWith] https://cdn.example/jquery.min.js:2:1\t Function.ready https://cdn.example/jquery.min.js:2:1\t HTMLDocument.J https://cdn.example/jquery.min.js:2:1"
+ ],
+ [
+  "https://site.example/reader/chapter-12",
+  "Error\n    at Array.forEach (<anonymous>)\n    at check (https://site.example/reader/chapter-12:7:3)\n    at new Promise (<anonymous>)\n    at async Promise.all (index 0)\n    at https://cdn.example/app.js?v=3:1:1",
+  "stackDepth:1\t https://cdn.example/app.js?v=3:1:1"
+ ],
+ [
+  "https://site.example/reader/chapter-12",
+  "TypeError: x\n    at Object.get [as value] (webpack://app/./src/a.js?:12:9)\n    at blob:https://site.example/0b1c:1:1\n    at https://site.example/reader/chapter-12:1:1",
+  "stackDepth:2\t blob:https://site.example/0b1c:1:1\t inlineScript:1:1"
+ ],
+ [
+  "https://site.example/reader/chapter-12#part-2",
+  "",
+  "stackDepth:-1"
+ ],
+ [
+  "https://site.example/reader/chapter-12#part-2",
+  "Error: nothing but a message",
+  "stackDepth:-1"
+ ],
+ [
+  "https://site.example/reader/chapter-12#part-2",
+  "Error: @@ABORT@@\n    at get (https://site.example/reader/chapter-12:10:5)\n    at run (https://cdn.example/lib.js:1:200)\n    at https://site.example/reader/chapter-12:20:1",
+  "stackDepth:2\t run https://cdn.example/lib.js:1:1\t inlineScript:20:1"
+ ],
+ [
+  "https://site.example/reader/chapter-12#part-2",
+  "Error\n    at Object.<anonymous> (https://a.example/x.js:3:9)\n    at eval (eval at go (https://a.example/x.js:5:1), <anonymous>:1:1)\n    at <anonymous>:1:1",
+  "stackDepth:2\t eval (eval at go (https://a.example/x.js:5:1), injectedScript:1:1\t injectedScript:1:1"
+ ],
+ [
+  "https://site.example/reader/chapter-12#part-2",
+  "get@https://site.example/reader/chapter-12:10:5\nrun@https://cdn.example/lib.js:1:200\n@https://site.example/reader/chapter-12:20:1",
+  "stackDepth:2\t run https://cdn.example/lib.js:1:1\t inlineScript:20:1"
+ ],
+ [
+  "https://site.example/reader/chapter-12#part-2",
+  "Error\r\n    at a (https://a.example/x.js:1:2)\r\n\r\n    at b (https://a.example/y.js:3:4)\r\n",
+  "stackDepth:1\t b https://a.example/y.js:3:1"
+ ],
+ [
+  "https://site.example/reader/chapter-12#part-2",
+  "Error\n    at async load (https://a.example/x.js:1:2)\n    at new Widget (https://a.example/w.js:7:8)\n    at at (https://a.example/at.js:1:1)",
+  "stackDepth:2\t new Widget https://a.example/w.js:7:1\t at https://a.example/at.js:1:1"
+ ],
+ [
+  "https://site.example/reader/chapter-12#part-2",
+  "Error\n    at (index):12:3\n    at https://site.example/reader/chapter-12#fragment:1:1\n    at https://site.example/reader/chapter-12?query:2:2",
+  "stackDepth:2\t https://site.example/reader/chapter-12#fragment:1:1\t https://site.example/reader/chapter-12?query:2:1"
+ ],
+ [
+  "https://site.example/reader/chapter-12#part-2",
+  "no frames here\njust text",
+  "stackDepth:-1"
+ ],
+ [
+  "https://site.example/reader/chapter-12#part-2",
+  "Error\n    at f (https://site.example/reader/chapter-12:1:1)\n    at @@ABORT@@ (https://site.example/reader/chapter-12:2:2)\n    at g (https://site.example/reader/chapter-12:3:3)",
+  "stackDepth:1\t g inlineScript:3:1"
+ ],
+ [
+  "https://site.example/reader/chapter-12#part-2",
+  "   \n\n  at lonely (https://a.example/only.js:9:9)  \n",
+  "stackDepth:0"
+ ],
+ [
+  "https://site.example/reader/chapter-12#part-2",
+  "ReferenceError: @@ABORT@@\n    at trap (https://cdn.example/bundle.js:1:65076)\n    at Object.apply (https://cdn.example/bundle.js:1:18204)\n    at HTMLDocument.ready (https://site.example/reader/chapter-12:41:17)\n    at j (https://cdn.example/jquery.min.js:2:27309)\n    at Object.fireWith [as resolveWith] (https://cdn.example/jquery.min.js:2:28122)\n    at Function.ready (https://cdn.example/jquery.min.js:2:29956)\n    at HTMLDocument.J (https://cdn.example/jquery.min.js:2:30322)",
+  "stackDepth:6\t Object.apply https://cdn.example/bundle.js:1:1\t HTMLDocument.ready inlineScript:41:1\t j https://cdn.example/jquery.min.js:2:1\t Object.fireWith [as resolveWith] https://cdn.example/jquery.min.js:2:1\t Function.ready https://cdn.example/jquery.min.js:2:1\t HTMLDocument.J https://cdn.example/jquery.min.js:2:1"
+ ],
+ [
+  "https://site.example/reader/chapter-12#part-2",
+  "Error\n    at Array.forEach (<anonymous>)\n    at check (https://site.example/reader/chapter-12:7:3)\n    at new Promise (<anonymous>)\n    at async Promise.all (index 0)\n    at https://cdn.example/app.js?v=3:1:1",
+  "stackDepth:1\t https://cdn.example/app.js?v=3:1:1"
+ ],
+ [
+  "https://site.example/reader/chapter-12#part-2",
+  "TypeError: x\n    at Object.get [as value] (webpack://app/./src/a.js?:12:9)\n    at blob:https://site.example/0b1c:1:1\n    at https://site.example/reader/chapter-12:1:1",
+  "stackDepth:2\t blob:https://site.example/0b1c:1:1\t inlineScript:1:1"
+ ],
+ [
+  "https://other.example/",
+  "",
+  "stackDepth:-1"
+ ],
+ [
+  "https://other.example/",
+  "Error: nothing but a message",
+  "stackDepth:-1"
+ ],
+ [
+  "https://other.example/",
+  "Error: @@ABORT@@\n    at get (https://site.example/reader/chapter-12:10:5)\n    at run (https://cdn.example/lib.js:1:200)\n    at https://site.example/reader/chapter-12:20:1",
+  "stackDepth:2\t run https://cdn.example/lib.js:1:1\t https://site.example/reader/chapter-12:20:1"
+ ],
+ [
+  "https://other.example/",
+  "Error\n    at Object.<anonymous> (https://a.example/x.js:3:9)\n    at eval (eval at go (https://a.example/x.js:5:1), <anonymous>:1:1)\n    at <anonymous>:1:1",
+  "stackDepth:2\t eval (eval at go (https://a.example/x.js:5:1), injectedScript:1:1\t injectedScript:1:1"
+ ],
+ [
+  "https://other.example/",
+  "get@https://site.example/reader/chapter-12:10:5\nrun@https://cdn.example/lib.js:1:200\n@https://site.example/reader/chapter-12:20:1",
+  "stackDepth:2\t run https://cdn.example/lib.js:1:1\t https://site.example/reader/chapter-12:20:1"
+ ],
+ [
+  "https://other.example/",
+  "Error\r\n    at a (https://a.example/x.js:1:2)\r\n\r\n    at b (https://a.example/y.js:3:4)\r\n",
+  "stackDepth:1\t b https://a.example/y.js:3:1"
+ ],
+ [
+  "https://other.example/",
+  "Error\n    at async load (https://a.example/x.js:1:2)\n    at new Widget (https://a.example/w.js:7:8)\n    at at (https://a.example/at.js:1:1)",
+  "stackDepth:2\t new Widget https://a.example/w.js:7:1\t at https://a.example/at.js:1:1"
+ ],
+ [
+  "https://other.example/",
+  "Error\n    at (index):12:3\n    at https://site.example/reader/chapter-12#fragment:1:1\n    at https://site.example/reader/chapter-12?query:2:2",
+  "stackDepth:2\t https://site.example/reader/chapter-12#fragment:1:1\t https://site.example/reader/chapter-12?query:2:1"
+ ],
+ [
+  "https://other.example/",
+  "no frames here\njust text",
+  "stackDepth:-1"
+ ],
+ [
+  "https://other.example/",
+  "Error\n    at f (https://site.example/reader/chapter-12:1:1)\n    at @@ABORT@@ (https://site.example/reader/chapter-12:2:2)\n    at g (https://site.example/reader/chapter-12:3:3)",
+  "stackDepth:1\t g https://site.example/reader/chapter-12:3:1"
+ ],
+ [
+  "https://other.example/",
+  "   \n\n  at lonely (https://a.example/only.js:9:9)  \n",
+  "stackDepth:0"
+ ],
+ [
+  "https://other.example/",
+  "ReferenceError: @@ABORT@@\n    at trap (https://cdn.example/bundle.js:1:65076)\n    at Object.apply (https://cdn.example/bundle.js:1:18204)\n    at HTMLDocument.ready (https://site.example/reader/chapter-12:41:17)\n    at j (https://cdn.example/jquery.min.js:2:27309)\n    at Object.fireWith [as resolveWith] (https://cdn.example/jquery.min.js:2:28122)\n    at Function.ready (https://cdn.example/jquery.min.js:2:29956)\n    at HTMLDocument.J (https://cdn.example/jquery.min.js:2:30322)",
+  "stackDepth:6\t Object.apply https://cdn.example/bundle.js:1:1\t HTMLDocument.ready https://site.example/reader/chapter-12:41:1\t j https://cdn.example/jquery.min.js:2:1\t Object.fireWith [as resolveWith] https://cdn.example/jquery.min.js:2:1\t Function.ready https://cdn.example/jquery.min.js:2:1\t HTMLDocument.J https://cdn.example/jquery.min.js:2:1"
+ ],
+ [
+  "https://other.example/",
+  "Error\n    at Array.forEach (<anonymous>)\n    at check (https://site.example/reader/chapter-12:7:3)\n    at new Promise (<anonymous>)\n    at async Promise.all (index 0)\n    at https://cdn.example/app.js?v=3:1:1",
+  "stackDepth:1\t https://cdn.example/app.js?v=3:1:1"
+ ],
+ [
+  "https://other.example/",
+  "TypeError: x\n    at Object.get [as value] (webpack://app/./src/a.js?:12:9)\n    at blob:https://site.example/0b1c:1:1\n    at https://site.example/reader/chapter-12:1:1",
+  "stackDepth:2\t blob:https://site.example/0b1c:1:1\t https://site.example/reader/chapter-12:1:1"
+ ],
+ [
+  "not a url",
+  "",
+  "stackDepth:-1"
+ ],
+ [
+  "not a url",
+  "Error: nothing but a message",
+  "stackDepth:-1"
+ ],
+ [
+  "not a url",
+  "Error: @@ABORT@@\n    at get (https://site.example/reader/chapter-12:10:5)\n    at run (https://cdn.example/lib.js:1:200)\n    at https://site.example/reader/chapter-12:20:1",
+  "stackDepth:2\t run https://cdn.example/lib.js:1:1\t https://site.example/reader/chapter-12:20:1"
+ ],
+ [
+  "not a url",
+  "Error\n    at Object.<anonymous> (https://a.example/x.js:3:9)\n    at eval (eval at go (https://a.example/x.js:5:1), <anonymous>:1:1)\n    at <anonymous>:1:1",
+  "stackDepth:2\t eval (eval at go (https://a.example/x.js:5:1), injectedScript:1:1\t injectedScript:1:1"
+ ],
+ [
+  "not a url",
+  "get@https://site.example/reader/chapter-12:10:5\nrun@https://cdn.example/lib.js:1:200\n@https://site.example/reader/chapter-12:20:1",
+  "stackDepth:2\t run https://cdn.example/lib.js:1:1\t https://site.example/reader/chapter-12:20:1"
+ ],
+ [
+  "not a url",
+  "Error\r\n    at a (https://a.example/x.js:1:2)\r\n\r\n    at b (https://a.example/y.js:3:4)\r\n",
+  "stackDepth:1\t b https://a.example/y.js:3:1"
+ ],
+ [
+  "not a url",
+  "Error\n    at async load (https://a.example/x.js:1:2)\n    at new Widget (https://a.example/w.js:7:8)\n    at at (https://a.example/at.js:1:1)",
+  "stackDepth:2\t new Widget https://a.example/w.js:7:1\t at https://a.example/at.js:1:1"
+ ],
+ [
+  "not a url",
+  "Error\n    at (index):12:3\n    at https://site.example/reader/chapter-12#fragment:1:1\n    at https://site.example/reader/chapter-12?query:2:2",
+  "stackDepth:2\t https://site.example/reader/chapter-12#fragment:1:1\t https://site.example/reader/chapter-12?query:2:1"
+ ],
+ [
+  "not a url",
+  "no frames here\njust text",
+  "stackDepth:-1"
+ ],
+ [
+  "not a url",
+  "Error\n    at f (https://site.example/reader/chapter-12:1:1)\n    at @@ABORT@@ (https://site.example/reader/chapter-12:2:2)\n    at g (https://site.example/reader/chapter-12:3:3)",
+  "stackDepth:1\t g https://site.example/reader/chapter-12:3:1"
+ ],
+ [
+  "not a url",
+  "   \n\n  at lonely (https://a.example/only.js:9:9)  \n",
+  "stackDepth:0"
+ ],
+ [
+  "not a url",
+  "ReferenceError: @@ABORT@@\n    at trap (https://cdn.example/bundle.js:1:65076)\n    at Object.apply (https://cdn.example/bundle.js:1:18204)\n    at HTMLDocument.ready (https://site.example/reader/chapter-12:41:17)\n    at j (https://cdn.example/jquery.min.js:2:27309)\n    at Object.fireWith [as resolveWith] (https://cdn.example/jquery.min.js:2:28122)\n    at Function.ready (https://cdn.example/jquery.min.js:2:29956)\n    at HTMLDocument.J (https://cdn.example/jquery.min.js:2:30322)",
+  "stackDepth:6\t Object.apply https://cdn.example/bundle.js:1:1\t HTMLDocument.ready https://site.example/reader/chapter-12:41:1\t j https://cdn.example/jquery.min.js:2:1\t Object.fireWith [as resolveWith] https://cdn.example/jquery.min.js:2:1\t Function.ready https://cdn.example/jquery.min.js:2:1\t HTMLDocument.J https://cdn.example/jquery.min.js:2:1"
+ ],
+ [
+  "not a url",
+  "Error\n    at Array.forEach (<anonymous>)\n    at check (https://site.example/reader/chapter-12:7:3)\n    at new Promise (<anonymous>)\n    at async Promise.all (index 0)\n    at https://cdn.example/app.js?v=3:1:1",
+  "stackDepth:1\t https://cdn.example/app.js?v=3:1:1"
+ ],
+ [
+  "not a url",
+  "TypeError: x\n    at Object.get [as value] (webpack://app/./src/a.js?:12:9)\n    at blob:https://site.example/0b1c:1:1\n    at https://site.example/reader/chapter-12:1:1",
+  "stackDepth:2\t blob:https://site.example/0b1c:1:1\t https://site.example/reader/chapter-12:1:1"
+ ]
+]

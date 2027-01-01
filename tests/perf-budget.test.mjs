@@ -467,8 +467,8 @@ const BUNDLE_BUDGETS = {
   'popup.js': { recorded: 90137, margin: 4096 },
   'options.js': { recorded: 107318, margin: 4096 },
   'youtube-shield.js': { recorded: 10770, margin: 1024 },
-  'scriptlets-world.js': { recorded: 56424, margin: 4096 },
-  'scriptlets-main.js': { recorded: 58865, margin: 4096 },
+  'scriptlets-world.js': { recorded: 58926, margin: 4096 },
+  'scriptlets-main.js': { recorded: 61367, margin: 4096 },
   'scriptlet-relay.js': { recorded: 2209, margin: 512 },
   'scriptlet-table.js': { recorded: 2810, margin: 512 },
 };

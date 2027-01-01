@@ -26,9 +26,8 @@
 
 import {
   EARLY_RUN_MAX_CHARS, EARLY_RUN_MAX_ENTRIES, GREETING, RELAY_HOOK, ROLE_BOOT, ROLE_RELAY,
-  earlyNoticeName, partnerName, randomChannelName,
+  earlyNoticeName, leftToWorkerOnce, partnerName, randomChannelName,
 } from '../shared/scriptlet-channel.js';
-import { leftToWorker } from '../shared/left-to-worker.js';
 
 /**
  * Greet the boot and wait for it within `document_start`.
@@ -46,8 +45,9 @@ export function startRelay(env) {
   // no hook is left. No table reaches a boot here either (they ask the same
   // question), so nothing can have run early, and the worker injects such a
   // document itself. This world is the one to ask: the page cannot rewrite
-  // `top`, `parent` or `opener` in it.
-  if (leftToWorker(env)) return null;
+  // `top`, `parent` or `opener` in it. It is asked once for the document:
+  // the content script, which tells the worker, gets the very same answer.
+  if (leftToWorkerOnce(env)) return null;
   const doc = env.document;
   const own = randomChannelName(env.crypto);
   const noticeName = earlyNoticeName(own);

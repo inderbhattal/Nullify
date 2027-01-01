@@ -55,6 +55,8 @@
  * neither the product nor what it does.
  */
 
+import { leftToWorker } from './left-to-worker.js';
+
 /** The one fixed event name. Dispatched only while no page script has run. */
 export const GREETING = 'c7b1e09f';
 
@@ -81,6 +83,38 @@ export const EARLY_RUN_MAX_CHARS = 262144;
 
 /** The isolated-world property the relay leaves for the content script. */
 export const RELAY_HOOK = '__scriptletRelay';
+
+/**
+ * Where the isolated world keeps its answer to `leftToWorker` for this
+ * document. Two scripts ask there, the relay and the content script, and what
+ * the content script tells the worker has to be what the relay did: a worker
+ * that is told "left to you" injects without asking whether a boot has run
+ * anything. So the question is asked once, by whichever of the two runs
+ * first, and the other takes that answer whatever has changed in between (a
+ * prerendered document can be activated at any moment). Not enumerable, and
+ * in a world the page cannot see.
+ */
+export const LEFT_MARK = '__scriptletLeft';
+
+/**
+ * `leftToWorker`, answered once per document for the world `env` is the
+ * global of.
+ * @param {object} env the isolated world's global
+ * @returns {boolean}
+ */
+export function leftToWorkerOnce(env) {
+  let answer = true;
+  try {
+    const given = env[LEFT_MARK];
+    if (given === true || given === false) return given;
+    answer = leftToWorker(env);
+    Object.defineProperty(env, LEFT_MARK, { value: answer, enumerable: false, configurable: false, writable: false });
+  } catch {
+    // Could not be kept: the answer stands for this call, and "left to the
+    // worker" if there was none.
+  }
+  return answer;
+}
 
 /**
  * Where a table's data waits, for the length of one injection, for the runtime

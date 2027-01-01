@@ -309,7 +309,12 @@ node scripts/serve-detectors.mjs   # loopback only; prints each page load's resu
         It must still be served by the worker: `'__nullifyBootKey' in window`
         is `true` in its console and every trap is named. If the key is
         missing there, the relay took the page's word for where it sits:
-        that is a release blocker for the flag. Then
+        that is a release blocker for the flag. The window is not served
+        later than without the flag either: its content script tells the
+        worker in its first message that no relay will take a hand-over
+        there, so the worker injects at once. Compare the worst "+N ms" of
+        its `head-script-race` with the flag-off figure for the same
+        window: it should not be the larger one. Then
         `window.open(location.href, '_blank', 'noopener')`: that window has
         no opener, is served through the channel, and its `new-globals` is
         `pass`.

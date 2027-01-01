@@ -1048,6 +1048,9 @@ test('the table compiler is part of the worker, and brings no scriptlet with it'
   const files = (await importGraph('src/background/scriptlet-tables.js')).map(({ file }) => file).sort();
   assert.deepEqual(files, [
     'src/background/scriptlet-tables.js',
+    // Through scriptlet-channel.js, for the relay and the content script; the
+    // worker calls nothing of it, and none of it survives in its bundle.
+    'src/shared/left-to-worker.js',
     'src/shared/psl.js',
     'src/shared/scriptlet-channel.js',
     'src/shared/scriptlet-names.js',

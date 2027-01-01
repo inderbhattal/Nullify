@@ -605,3 +605,42 @@ test('a subframe under the flag is served call for call as it is without the fla
   assert.deepEqual(Object.keys(reply).sort(), Object.keys(plain).sort(), 'and a reply with the same fields');
   done(unset);
 });
+
+// ---------------------------------------------------------------------------
+// A top-level document that says it is left to the worker
+// ---------------------------------------------------------------------------
+
+const saying = (chrome, declined, sender = contentSender()) =>
+  chrome.runtime.sendMessage({ type: 'GET_INIT_DATA', payload: { hostname: 'example.com', declined } }, sender);
+
+test('a top-level document that says it is left to the worker is injected when it first asks, call for call as without the flag', async () => {
+  const on = await life(null, FLAG_ON);
+  const injections = scriptPageAnswers(on.chrome);
+  on.chrome.calls.clear();
+  const reply = await saying(on.chrome, true);
+  assert.equal('scriptlets' in reply, false, 'nothing is handed over: no relay would take it');
+  assert.equal(injected(injections).length, 1, 'and the specs are not left for a second message');
+  const withFlag = frameCalls(on.chrome);
+  done(on);
+
+  // The field comes from a renderer. What a false claim buys is what every
+  // document gets without the flag.
+  const unset = await life(null, {});
+  scriptPageAnswers(unset.chrome);
+  unset.chrome.calls.clear();
+  const plain = await saying(unset.chrome, true);
+  assert.deepEqual(withFlag, frameCalls(unset.chrome), 'the same Chrome calls, in the same order');
+  assert.deepEqual(Object.keys(reply).sort(), Object.keys(plain).sort(), 'and a reply with the same fields');
+  done(unset);
+});
+
+test('only `true` says so: anything else in that field is a document the path serves', async () => {
+  const loaded = await life(null, FLAG_ON);
+  const injections = scriptPageAnswers(loaded.chrome);
+  for (const value of [false, 'true', 1, {}, null, undefined]) {
+    const reply = await saying(loaded.chrome, value);
+    assert.equal(typeof reply.scriptlets, 'string', `handed over: ${JSON.stringify(value)}`);
+  }
+  assert.equal(injections.length, 0);
+  done(loaded);
+});

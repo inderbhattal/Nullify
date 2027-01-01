@@ -14,13 +14,23 @@ import { activatePicker, deactivatePicker } from './element-picker.js';
 import { normalizeHostname } from '../shared/hostname.js';
 import { resolvePageRules } from '../shared/rule-transport.js';
 import { PROC_OP_REGEX } from '../shared/proc-ops.js';
-import { RELAY_HOOK } from '../shared/scriptlet-channel.js';
+import { RELAY_HOOK, leftToWorkerOnce } from '../shared/scriptlet-channel.js';
 
 // The page's real hostname, `www.` label included: the service worker looks
 // rules up under it, and lists key rules on the exact host (REVIEW-2026-12 Y2).
 // The worker re-derives it from `sender.url` for real frames; this value only
 // decides for `about:blank`-style frames and for error reports.
 const hostname = normalizeHostname(location.hostname, { stripWww: false });
+// `docStartScriptlets` — is this a top-level document that the document-start
+// path leaves to the worker (a window its opener could have prepared, a page
+// that is being prerendered)? Then the first message says so, and the worker
+// injects at once instead of handing over specs that no relay will take.
+// The relay asks the same question in this world, and the two take one answer
+// between them (`leftToWorkerOnce`): when this is true that relay has said
+// nothing, whichever of the two scripts ran first, and no boot has run
+// anything. A frame is not asked: the worker knows a frame by its id and never
+// hands it anything, so a frame's message is what it always was.
+const leftAtTop = globalThis.top === globalThis && leftToWorkerOnce(globalThis);
 // Per-document random tokens, not fixed names (§5.10, 2026-09): the ids were
 // `__nullify_frame_css__` / `__nullify_exception_css__` on every page, which
 // made `document.getElementById(…)` a one-line blocker probe and a handle for
@@ -103,7 +113,8 @@ async function main() {
   // Fire a single consolidated request to avoid messaging overhead and SW wake-up contention.
   let initRes;
   try {
-    initRes = await chrome.runtime.sendMessage({ type: 'GET_INIT_DATA', payload: { hostname } });
+    const payload = leftAtTop ? { hostname, declined: true } : { hostname };
+    initRes = await chrome.runtime.sendMessage({ type: 'GET_INIT_DATA', payload });
   } catch {
     // SW not ready — proceed with defaults
   }

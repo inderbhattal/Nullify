@@ -15,6 +15,7 @@ import { makeDocument, makeWorld, otherWindow, settle } from '../../tests/helper
 import {
   EARLY_RUN_MAX_CHARS, EARLY_RUN_MAX_ENTRIES, GREETING, RELAY_HOOK, ROLE_BOOT, ROLE_RELAY, ROLE_TABLE,
   earlyNoticeName, encodeScriptletSpecs,
+  LEFT_MARK, leftToWorkerOnce,
 } from '../shared/scriptlet-channel.js';
 import { startBoot } from '../scriptlets/boot-channel.js';
 import { installRelayHook, startRelay } from './relay-channel.js';
@@ -418,4 +419,28 @@ test('a top-level document still gets its relay, whoever opened it from another 
     assert.equal(relay.deliver(PAYLOAD), true);
     assert.deepEqual(ran, AS_RUN);
   }
+});
+
+// ---------------------------------------------------------------------------
+// One answer for the relay and the content script
+// ---------------------------------------------------------------------------
+
+test('the relay and the content script share one answer: whoever asks first decides, whatever has changed since', () => {
+  // The content script tells the worker "left to you" and the worker then
+  // injects without asking whether a boot has run anything. That is only safe
+  // if the relay, a second script in the same world, did what the content
+  // script said. A prerendered document can be activated between the two.
+  const prerendered = makeWorld(makeDocument());
+  prerendered.document.prerendering = true;
+  assert.equal(leftToWorkerOnce(prerendered), true, 'the content script asked first');
+  prerendered.document.prerendering = false;
+  assert.equal(startRelay(prerendered), null, 'the relay takes that answer: a greeting now would be a boot running beside the injection');
+
+  const served = makeWorld(makeDocument());
+  assert.notEqual(startRelay(served), null, 'the relay asked first, and greets');
+  served.opener = otherWindow({ sameOrigin: true });
+  assert.equal(leftToWorkerOnce(served), false, 'the content script says nothing of it: the hand-over has a relay to take it');
+
+  assert.equal(Object.keys(served).includes(LEFT_MARK), false, 'kept out of sight in this world; the page\'s world never sees it');
+  assert.equal(Object.getOwnPropertyDescriptor(served, LEFT_MARK).writable, false);
 });

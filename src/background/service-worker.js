@@ -5600,7 +5600,16 @@ async function handleMessage(message, sender) {
       // right here, exactly as without the flag, its reply carries no
       // `scriptlets` field, and nothing is asked about what is registered on
       // its account.
-      const docStart = isTopFrame && (await docStartHandsOver());
+      //
+      // A top-level document can say the same of itself (`payload.declined`:
+      // a window its opener could have prepared, a page being prerendered).
+      // Its content script asks the question the relay asks, in the relay's
+      // world and by the same function, so when it says so that relay has
+      // said nothing and no boot has run anything: the injection here is the
+      // only run. The field comes from a renderer. A false "yes" buys what
+      // every document gets without the flag, an injection into the sender's
+      // own frame; anything but `true` is the hand-over it had coming.
+      const docStart = isTopFrame && payload?.declined !== true && (await docStartHandsOver());
       let handedOver = '';
 
       if (!isAllowed && sender.tab?.id) {

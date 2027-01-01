@@ -28,7 +28,7 @@ import vm from 'node:vm';
 
 import { PROC_OP_REGEX } from '../shared/proc-ops.js';
 import { normalizeHostname } from '../shared/hostname.js';
-import { RELAY_HOOK } from '../shared/scriptlet-channel.js';
+import { LEFT_MARK, RELAY_HOOK, leftToWorkerOnce } from '../shared/scriptlet-channel.js';
 
 const SOURCE_URL = new URL('./content-main.js', import.meta.url);
 
@@ -141,6 +141,8 @@ function makeEnv({
     PROC_OP_REGEX,
     // The real name: the relay bundle and this one must agree on it.
     RELAY_HOOK,
+    // The real question: the relay asks it too, and the two share the answer.
+    leftToWorkerOnce,
   };
   context.globalThis = context;
   vm.createContext(context);
@@ -633,4 +635,72 @@ test('docStart: a worker that is gone when the fallback is sent does not break t
   await run(env);
   assert.deepEqual(sent, ['GET_INIT_DATA', 'SCRIPTLETS_UNDELIVERED'], 'no error report follows');
   assert.equal(env.state.styles.length, 1, 'the cosmetic start-up still ran');
+});
+
+// ---------------------------------------------------------------------------
+// docStart: a top-level document the path leaves to the worker says so
+// ---------------------------------------------------------------------------
+
+// Through JSON, as the message travels: the object was made in another realm.
+const initPayload = (env) => JSON.parse(JSON.stringify(env.state.sent.find((msg) => msg.type === 'GET_INIT_DATA').payload));
+const readable = () => ({ length: 0, location: { href: 'https://news.example/opener' } });
+const unreadable = () => ({ length: 0, get location() { throw new Error('cross-origin'); } });
+/** Make the context a top-level window, as a content script sees one. */
+function atTop(env, { opener = null, prerendering = false } = {}) {
+  const win = env.context;
+  win.top = win;
+  win.parent = win;
+  win.length = 0;
+  win.opener = opener;
+  win.document.prerendering = prerendering;
+  return env;
+}
+
+test('docStart: a top-level document its opener could have prepared says so in its first message', async () => {
+  const env = atTop(makeEnv({ hostname: 'news.example', initRes: { isAllowed: false } }), { opener: readable() });
+  await run(env);
+  assert.deepEqual(initPayload(env), { hostname: 'news.example', declined: true },
+    'the worker can inject at once: no relay will take a hand-over here');
+  assert.deepEqual(sentTypes(env), ['GET_INIT_DATA']);
+});
+
+test('docStart: a document that is being prerendered says so too', async () => {
+  const env = atTop(makeEnv({ hostname: 'news.example', initRes: { isAllowed: false } }), { prerendering: true });
+  await run(env);
+  assert.deepEqual(initPayload(env), { hostname: 'news.example', declined: true });
+});
+
+test('docStart: a top-level document the path serves says nothing about it', async () => {
+  for (const opener of [null, unreadable()]) {
+    const env = atTop(makeEnv({ hostname: 'news.example', initRes: { isAllowed: false } }), { opener });
+    await run(env);
+    assert.deepEqual(initPayload(env), { hostname: 'news.example' }, 'the message is what it always was');
+  }
+});
+
+test('docStart: a frame says nothing about itself and looks at no other window', async () => {
+  // The worker knows a frame by its id. Its message is byte for byte what it
+  // is without the flag, and nothing is read to compose it.
+  const env = makeEnv({ hostname: 'news.example', initRes: { isAllowed: false } });
+  const win = env.context;
+  win.top = new Proxy({}, { get() { throw new Error('the top window was touched'); } });
+  for (const key of ['parent', 'opener']) {
+    Object.defineProperty(win, key, { get() { throw new Error(`${key} was read`); } });
+  }
+  await run(env);
+  assert.deepEqual(initPayload(env), { hostname: 'news.example' });
+});
+
+test('docStart: the content script takes the answer the relay already gave, and gives its own to a relay that comes later', async () => {
+  // The relay ran first and greeted; an opener has appeared since (it cannot,
+  // but the two must not disagree whatever changes).
+  const after = atTop(makeEnv({ hostname: 'news.example', initRes: { isAllowed: false } }), { opener: readable() });
+  Object.defineProperty(after.context, LEFT_MARK, { value: false });
+  await run(after);
+  assert.deepEqual(initPayload(after), { hostname: 'news.example' }, 'the relay is live: the worker must hand over, not inject');
+
+  const first = atTop(makeEnv({ hostname: 'news.example', initRes: { isAllowed: false } }), { prerendering: true });
+  await run(first);
+  assert.equal(first.context[LEFT_MARK], true, 'the answer is left for the relay');
+  assert.equal(Object.keys(first.context).includes(LEFT_MARK), false);
 });

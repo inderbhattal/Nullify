@@ -466,9 +466,9 @@ const BUNDLE_BUDGETS = {
   'content.js': { recorded: 137717, margin: 4096 },
   'popup.js': { recorded: 90137, margin: 4096 },
   'options.js': { recorded: 107318, margin: 4096 },
-  'youtube-shield.js': { recorded: 10770, margin: 1024 },
-  'scriptlets-world.js': { recorded: 59226, margin: 4096 },
-  'scriptlets-main.js': { recorded: 61667, margin: 4096 },
+  'youtube-shield.js': { recorded: 11145, margin: 1024 },
+  'scriptlets-world.js': { recorded: 59971, margin: 4096 },
+  'scriptlets-main.js': { recorded: 62397, margin: 4096 },
   'scriptlet-relay.js': { recorded: 2209, margin: 512 },
   'scriptlet-table.js': { recorded: 2810, margin: 512 },
 };

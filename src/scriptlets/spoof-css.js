@@ -66,6 +66,7 @@ export function spoofCss(selector, ...args) {
       const result = origGCS.call(this, el, pseudo);
       if (pseudo || !matches(el)) return result;
       return new Proxy(result, {
+        __proto__: null,
         get(target, key) {
           if (typeof key === 'string' && cssPairs.has(toCamelCase(key))) {
             return cssPairs.get(toCamelCase(key));

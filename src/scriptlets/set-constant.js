@@ -115,6 +115,7 @@ function trapDeferredParent(owner, prop, onAssigned) {
 
   try {
     Object.defineProperty(owner, prop, {
+      __proto__: null,
       configurable: true,
       enumerable: descriptor === undefined ? true : descriptor.enumerable !== false,
       get() {
@@ -148,6 +149,7 @@ function defineConstant(owner, prop, resolvedValue) {
   if (prop === '') return;
   try {
     Object.defineProperty(owner, prop, {
+      __proto__: null,
       configurable: true,
       enumerable: true,
       get() { return resolvedValue; },

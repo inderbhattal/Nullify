@@ -47,6 +47,7 @@ if (typeof bootKey === 'string' && BOOT_KEY_SHAPE.test(bootKey)) {
     // widening the shape costs nothing against a forger, who could always
     // satisfy the one-key form.
     Object.defineProperty(window, bootKey, {
+      __proto__: null,
       value: Object.freeze({ run, getUnknownScriptlets }),
       writable: false,
       configurable: false,

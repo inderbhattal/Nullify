@@ -140,7 +140,7 @@ export function preventXhr(propsToMatch = '', directive = '') {
 function defineAll(xhr, props) {
   for (const [key, desc] of Object.entries(props)) {
     try {
-      Object.defineProperty(xhr, key, { configurable: true, ...desc });
+      Object.defineProperty(xhr, key, { __proto__: null, configurable: true, ...desc });
     } catch { /* frozen instance — best effort */ }
   }
 }

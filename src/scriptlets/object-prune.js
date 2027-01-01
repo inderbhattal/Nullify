@@ -20,6 +20,7 @@ export function objectPrune(prop, paths) {
   }
 
   Object.defineProperty(obj, lastProp, {
+    __proto__: null,
     configurable: true,
     enumerable: true,
     set(value) {
@@ -37,7 +38,7 @@ export function objectPrune(prop, paths) {
           }
         }
       }
-      Object.defineProperty(obj, lastProp, { configurable: true, writable: true, value });
+      Object.defineProperty(obj, lastProp, { __proto__: null, configurable: true, writable: true, value });
     },
   });
 }

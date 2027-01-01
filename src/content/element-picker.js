@@ -584,7 +584,7 @@ function siteScope() {
  * (review R5).
  */
 function scopeRefusal(site) {
-  if (!site || !SITE_HOSTNAME.test(site)) return 'its name can\'t scope a rule';
+  if (!site || site.length > MAX_HOSTNAME_LENGTH || !SITE_HOSTNAME.test(site)) return 'its name can\'t scope a rule';
   if (isPublicSuffix(site)) return 'it is a public suffix, shared by many sites';
   if (NUMERIC_TAIL.test(site) && !IPV4.test(site)) return 'it is not a whole IP address';
   if (isSingleLabel(site)) return 'a single-label name reaches every host under it';
@@ -999,12 +999,25 @@ const SITE_HOSTNAME = /^[a-z0-9-]+(?:\.[a-z0-9-]+)*$/;
 const NUMERIC_TAIL = /(?:^|\.)(?:\d+|0x[0-9a-f]*)\.?$/;
 const IPV4 = /^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/;
 
+// The longest a hostname can be. A longer name is no host to block and no
+// scope, here and at the gate (`MAX_HOSTNAME_LENGTH` in the service worker).
+const MAX_HOSTNAME_LENGTH = 253;
+
+/**
+ * Its trailing dots aside, has `host` no dot? Counted by hand:
+ * `host.replace(/\.+$/, '')` is quadratic in a run of dots that is not at the
+ * end, and the host of an element's URL is the page's to choose.
+ */
 function isSingleLabel(host) {
-  return !host.startsWith('[') && !host.replace(/\.+$/, '').includes('.');
+  if (host.startsWith('[')) return false;
+  let end = host.length;
+  while (end > 0 && host.charCodeAt(end - 1) === 46) end -= 1;
+  return end === 0 || host.lastIndexOf('.', end - 1) === -1;
 }
 
 function scopeTooBroad(host) {
-  return isPublicSuffix(host) || (NUMERIC_TAIL.test(host) && !IPV4.test(host)) || isSingleLabel(host);
+  return host.length > MAX_HOSTNAME_LENGTH || isPublicSuffix(host) ||
+    (NUMERIC_TAIL.test(host) && !IPV4.test(host)) || isSingleLabel(host);
 }
 
 const NETWORK_TYPES = new Set(['image', 'subdocument', 'media', 'object']);

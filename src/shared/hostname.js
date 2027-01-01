@@ -4,6 +4,22 @@
 import { ancestorDomains, isPublicSuffix } from './psl.js';
 
 /**
+ * `value` without the dots at its two ends.
+ *
+ * A loop, and not `value.replace(/^\.+|\.+$/g, '')`. On a run of dots that is
+ * not at an end, that expression tries `\.+$` from every dot of the run and
+ * fails each time: quadratic in the run, 3.5 s for 80,000 dots. The string is
+ * a page's to choose (the host of an image's URL, a hostname a frame claims).
+ */
+function trimDots(value) {
+  let start = 0;
+  let end = value.length;
+  while (start < end && value.charCodeAt(start) === 46) start += 1;
+  while (end > start && value.charCodeAt(end - 1) === 46) end -= 1;
+  return value.slice(start, end);
+}
+
+/**
  * Convert a user-entered hostname or URL-ish string into a canonical hostname.
  * We intentionally collapse `www.example.com` to `example.com` so allowlisting
  * the common host also covers the apex site.
@@ -36,7 +52,7 @@ export function normalizeHostname(input, { stripWww = true } = {}) {
     }
   }
 
-  value = value.replace(/^\.+|\.+$/g, '');
+  value = trimDots(value);
 
   if (stripWww && value.startsWith('www.') && value.includes('.', 4)) {
     const stripped = value.slice(4);
@@ -123,7 +139,7 @@ export function normalizeAllowlist(domains) {
  * @returns {string[]}
  */
 export function entityKeys(hostname) {
-  const host = String(hostname || '').trim().toLowerCase().replace(/^\.+|\.+$/g, '');
+  const host = trimDots(String(hostname || '').trim().toLowerCase());
   if (!host || host.includes(':') || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) return [];
   const chain = [...ancestorDomains(host)];
   // A TLD the list does not name is still a public suffix (the list's implicit

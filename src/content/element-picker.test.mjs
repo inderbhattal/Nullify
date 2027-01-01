@@ -2318,3 +2318,59 @@ test('R7: the picker\'s own dialog and toast are not counted', () => {
     () => generateSelectors(target).find((x) => x.selector.includes(':has-text(')));
   assert.deepEqual(c?.matches, [target]);
 });
+
+// A name longer than a hostname can be (253 characters). The URL parser takes
+// such a host and a page can put one in a `src`; no site has one. The gate
+// refuses it as a host to block and as a scope, and so does the picker, before
+// either asks anything about it. Judging a host also has to take time in
+// proportion to its length: "has it a dot, its trailing dots aside" was a
+// regular expression that is quadratic in a run of dots, and one click on an
+// image with 160,000 of them in its host held the page's thread for about
+// twenty seconds.
+
+test('a host longer than a hostname can be is no host to block and no scope', () => {
+  const label = (n) => 'a'.repeat(n);
+  const at253 = `${label(63)}.${label(63)}.${label(63)}.${label(57)}.com`;
+  const at254 = `${label(63)}.${label(63)}.${label(63)}.${label(58)}.com`;
+  assert.deepEqual([at253.length, at254.length], [253, 254]);
+  const opts = { type: 'image', domain: 'example.test' };
+  assert.equal(urlToNetworkPattern(`https://${at253}/x.png`, opts), `||${at253}/x.png^$image,domain=example.test`);
+  assert.equal(urlToNetworkPattern(`https://${at254}/x.png`, opts), null);
+  assert.equal(urlToNetworkPattern('https://ads.example/x.png', { type: 'image', domain: at253 }), `||ads.example/x.png^$image,domain=${at253}`);
+  assert.equal(urlToNetworkPattern('https://ads.example/x.png', { type: 'image', domain: at254 }), null);
+
+  docState.byLevel = new Map();
+  docState.all = [];
+  const img = () => tagged('IMG', { src: 'https://ads.example/b.png' }, { classList: ['ad-slot'] });
+  onSite(at254, () => {
+    assert.ok(generateSelectors(img()).every((c) => c.domain === null), 'no hide is scoped to it');
+    assert.deepEqual(generateNetworkCandidates(img()), [], 'and no block');
+  });
+  onSite(at253, () => {
+    assert.ok(generateSelectors(img()).every((c) => c.domain === at253));
+    assert.equal(generateNetworkCandidates(img())[0].domain, at253);
+  });
+});
+
+test('judging a host with 160,000 dots in it takes no time, and single labels are judged as they were', () => {
+  docState.byLevel = new Map();
+  docState.all = [];
+  const started = process.hrtime.bigint();
+  const offered = generateNetworkCandidates(tagged('IMG', { src: `https://a${'.'.repeat(160_000)}a/x.png` }));
+  const ms = Number(process.hrtime.bigint() - started) / 1e6;
+  assert.deepEqual(offered, []);
+  assert.ok(ms < 1000, `took ${ms.toFixed(0)} ms; it was about 19,500`);
+
+  // Didn't re-break. A host is a single label when it has no dot once its
+  // trailing dots are set aside; a bracketed IPv6 literal never is.
+  const opts = { type: 'image', domain: 'example.test' };
+  for (const host of ['intranet', 'localhost.', 'lan...']) {
+    assert.equal(urlToNetworkPattern(`http://${host}/ad.png`, opts), null, host);
+  }
+  assert.equal(urlToNetworkPattern('http://ads.example./ad.png', opts), '||ads.example./ad.png^$image,domain=example.test');
+  assert.equal(urlToNetworkPattern('http://a..b/ad.png', opts), '||a..b/ad.png^$image,domain=example.test');
+  assert.equal(urlToNetworkPattern('http://[::1]/ad.png', opts), '||[::1]/ad.png^$image,domain=example.test');
+  for (const domain of ['intranet', 'localhost']) {
+    assert.equal(urlToNetworkPattern('https://ads.example/b.png', { type: 'image', domain }), null, domain);
+  }
+});

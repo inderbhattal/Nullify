@@ -4281,6 +4281,8 @@ const PICKER_EXTENDED_MARKER = /#[@?$%+]/;
 // The picker's own hostname (the page's host less `www.`) for a scoped hide
 // or `domain=`: ASCII lowercase labels, no wildcard, list or negation.
 const PICKER_HOSTNAME = /^[a-z0-9-]+(?:\.[a-z0-9-]+)*$/;
+// The longest a hostname can be (253 characters as written).
+const MAX_HOSTNAME_LENGTH = 253;
 // A last label the URL parser reads as a number (WHATWG "ends in a number":
 // decimal, or `0x` hex), and the dotted quad it then serializes the host as.
 // The parser yields no other numeric-tailed host, so nothing it produces is
@@ -4325,13 +4327,27 @@ function rustTrim(text) {
 
 /** Would a rule scoped to `host` reach past one site? See 3. above. */
 function isPickerScopeTooBroad(host) {
-  return isPublicSuffix(host)
+  // Longer than a hostname can be: not a host to block, and no scope.
+  return host.length > MAX_HOSTNAME_LENGTH
+    || isPublicSuffix(host)
     || (PICKER_NUMERIC_TAIL.test(host) && !PICKER_IPV4.test(host))
     // Code review R10 — the list's implicit `*` rule: a single label it does
     // not know (`lan`, `local`, `corp`, `home`) is a suffix all the same, so
     // `lan##.login-form` reached every *.lan router page. `localhost` too:
     // every *.localhost is loopback. A bracketed IPv6 literal is one host.
-    || (!host.startsWith('[') && !host.replace(/\.+$/, '').includes('.'));
+    || isPickerSingleLabel(host);
+}
+
+/**
+ * Its trailing dots aside, has `host` no dot? Counted by hand:
+ * `host.replace(/\.+$/, '')` is quadratic in a run of dots that is not at the
+ * end, and a renderer chooses the `||` host of an APPEND_USER_FILTER line.
+ */
+function isPickerSingleLabel(host) {
+  if (host.startsWith('[')) return false;
+  let end = host.length;
+  while (end > 0 && host.charCodeAt(end - 1) === 46) end -= 1;
+  return end === 0 || host.lastIndexOf('.', end - 1) === -1;
 }
 
 /**
@@ -5830,7 +5846,11 @@ function isExtensionPageSender(sender) {
  * hostname visits both keys.
  */
 function ruleLookupHostname(input) {
-  return normalizeHostname(input, { stripWww: false });
+  const hostname = normalizeHostname(input, { stripWww: false });
+  // No document is served from a name longer than a hostname can be, and a
+  // renderer chooses this string (`payload.hostname` of a frame that has no
+  // URL of its own). Every lookup made with it walks the name label by label.
+  return hostname.length > MAX_HOSTNAME_LENGTH ? '' : hostname;
 }
 
 function hostnameFromSenderUrl(url) {
@@ -7024,6 +7044,7 @@ export const __testHooks = {
   isAllowlistCacheTrusted: () => allowlistCacheTrusted,
   isHostnameAllowedCached,
   allowlistCoversHostname,
+  ruleLookupHostname,
   partitionAllowlistInput,
   // Scriptlet boot-key hardening (§4.24)
   seedBootKey,

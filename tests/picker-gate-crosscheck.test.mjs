@@ -98,11 +98,14 @@ const printable = (s) => s.replace(/[^\x20-\x7e]/g, (c) => `\\u{${c.codePointAt(
 // A hex escape that is itself unescaped (an even run of backslashes before it).
 const ENDS_IN_HEX_ESCAPE = /(?:^|[^\\])(?:\\\\)*\\[0-9a-fA-F]{1,6}$/;
 
+// Longer than a hostname can be (253): the URL parser takes such a host, a
+// page can put one in a `src`, and neither side makes a rule of it.
+const OVER_LONG_HOST = `${'a.'.repeat(130)}example`;
 const SITES = ['example.test', 'www.ck', 'www.example.com', 'localhost', '192.168.1.1', 'www.github.io',
-  'sub.shop.example.co.uk', 'github.io', 'intranet'];
+  'sub.shop.example.co.uk', 'github.io', 'intranet', OVER_LONG_HOST];
 // Sites the gate will not scope a rule to (a public suffix, a single label):
 // every line picked on one is unscoped (review R5, R10).
-const UNSCOPABLE_SITES = new Set(['localhost', 'github.io', 'intranet']);
+const UNSCOPABLE_SITES = new Set(['localhost', 'github.io', 'intranet', OVER_LONG_HOST]);
 const URLS = [
   'https://cdn.ads.example/a/banner.png?bust=1', 'https://cdn.ads.example/a$script/x.png',
   'https://x$important,domain=bank.example/p.png', 'https://*/x.png', 'https://ads.example:8443/x.png',
@@ -111,6 +114,7 @@ const URLS = [
   'https://1.2.3.4/x.png', 'https://xn--bcher-kva.example/x.png', 'ads/rel.png', '/root.png',
   'https://ads.example/', 'https://ads.example/$', 'https://a..b/x.png', 'https://-a-.example/x.png',
   'data:image/png;base64,AAAA', 'blob:https://ads.example/1', 'http://intranet/x.png', 'http://localhost./x.png',
+  `https://${OVER_LONG_HOST}/x.png`, `https://a${'.'.repeat(300)}a/x.png`, `https://www.${'a'.repeat(300)}.ck/x.png`,
 ];
 const KINDS = [['IMG', 'src'], ['IFRAME', 'src'], ['EMBED', 'src'], ['OBJECT', 'data'], ['VIDEO', 'poster'],
   ['AUDIO', 'src']];

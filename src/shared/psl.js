@@ -7049,7 +7049,15 @@ function publicSuffixes() {
  * invariant unconditional instead of a caller obligation.
  */
 function canonicalizeHost(hostname) {
-  return String(hostname || '').trim().toLowerCase().replace(/^\.+|\.+$/g, '');
+  const host = String(hostname || '').trim().toLowerCase();
+  // The dots at the two ends, counted by hand. A regular expression for the
+  // same thing (one or more dots, anchored at either end) is quadratic in a
+  // run of dots that is not at an end, and a page chooses this string.
+  let start = 0;
+  let end = host.length;
+  while (start < end && host.charCodeAt(start) === 46) start += 1;
+  while (end > start && host.charCodeAt(end - 1) === 46) end -= 1;
+  return host.slice(start, end);
 }
 
 /**

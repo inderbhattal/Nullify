@@ -205,7 +205,7 @@ export function makeChromeStub({ extensionId = 'nullify-test-id', userScripts: u
     let readGate = null;
     const settle = (result, cb, gate) => {
       if (typeof cb === 'function') {
-        if (gate) gate.then(() => cb(result));
+        if (gate) void gate.then(() => cb(result));
         else queueMicrotask(() => cb(result));
         return undefined;
       }
@@ -238,7 +238,7 @@ export function makeChromeStub({ extensionId = 'nullify-test-id', userScripts: u
             runtime.lastError = null;
           }
         };
-        if (gate) gate.then(fire);
+        if (gate) void gate.then(fire);
         else queueMicrotask(fire);
         return undefined;
       }

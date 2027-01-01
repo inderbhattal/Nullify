@@ -215,13 +215,13 @@ function bindEvents() {
   // Reload button
   $('btnRefresh').addEventListener('click', () => {
     if (!currentTab?.id) return;
-    chrome.tabs.reload(currentTab.id);
+    void chrome.tabs.reload(currentTab.id);
     window.close();
   });
 
   // Open dashboard
   $('btnDashboard').addEventListener('click', () => {
-    chrome.runtime.openOptionsPage();
+    void chrome.runtime.openOptionsPage();
     window.close();
   });
 
@@ -246,13 +246,13 @@ function bindEvents() {
       await call('UPDATE_SETTINGS', { stealthPersona: persona });
 
       if (!currentTab?.id) return;
-      chrome.tabs.reload(currentTab.id);
+      void chrome.tabs.reload(currentTab.id);
       window.close();
     } catch (err) {
       console.error('Failed to update persona:', err);
       showPopupStatus('Could not update persona');
       // Re-sync the selector with the SW's authoritative state.
-      loadSettings();
+      void loadSettings();
     }
   });
 }

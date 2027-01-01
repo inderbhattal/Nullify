@@ -633,7 +633,7 @@ function loadScript(doc, src, timeoutMs, sleep) {
     script.onerror = () => finish('error');
     script.src = src;
     (doc.head || doc.documentElement).appendChild(script);
-    sleep(timeoutMs).then(() => finish('timeout'));
+    void sleep(timeoutMs).then(() => finish('timeout'));
   });
 }
 
@@ -965,7 +965,7 @@ function loadImage(doc, src, timeoutMs, sleep) {
     img.onload = () => finish('load');
     img.onerror = () => finish('error');
     img.src = src;
-    sleep(timeoutMs).then(() => finish('timeout'));
+    void sleep(timeoutMs).then(() => finish('timeout'));
   });
 }
 
@@ -1006,7 +1006,7 @@ function playClip(doc, tag, src, timeoutMs, sleep) {
         finishIfRefused();
       });
     }
-    sleep(timeoutMs).then(finish);
+    void sleep(timeoutMs).then(finish);
   });
 }
 

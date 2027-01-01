@@ -47,7 +47,7 @@ test('5.3: a bundle computed during a rebuild is never persisted', async () => {
   const lookupPromise = hooks.getCosmeticBundleForPage('racehost.example');
   // New code path: the lookup finishes without persisting; then let the
   // rebuild proceed.
-  lookupPromise.then(() => releaseGate());
+  void lookupPromise.then(() => releaseGate());
 
   await rebuildPromise;
   await lookupPromise;

@@ -264,7 +264,7 @@ export class RulesDB {
     return new Promise((resolve, reject) => {
       this._pendingCosmeticLookups.push({ hostname, resolve, reject });
       if (this._pendingCosmeticLookups.length === 1) {
-        queueMicrotask(() => { this._flushCosmeticLookups(); });
+        queueMicrotask(() => { void this._flushCosmeticLookups(); });
       }
     });
   }

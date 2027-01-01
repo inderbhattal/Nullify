@@ -272,7 +272,7 @@ async function initMyFilters() {
   // Ctrl+Enter / Cmd+Enter to apply
   $('userFiltersArea').addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
-      saveFilters();
+      void saveFilters();
     }
   });
 

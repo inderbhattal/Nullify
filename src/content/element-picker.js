@@ -1264,9 +1264,9 @@ function updatePickerDialog(dialog) {
     const rule = candidateLine(candidate, scopeOf());
     if (!rule) return;
     if (candidate.kind === 'network') {
-      savePickerRule(rule, null, hostname, dialog, 'network', candidate.matches);
+      void savePickerRule(rule, null, hostname, dialog, 'network', candidate.matches);
     } else {
-      savePickerRule(rule, candidate.selector, hostname, dialog);
+      void savePickerRule(rule, candidate.selector, hostname, dialog);
     }
   });
 }

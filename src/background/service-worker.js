@@ -1861,7 +1861,7 @@ chrome.runtime.onInstalled.addListener(async (details) => {
  */
 async function rearmFilterUpdateAlarmAfterUpdate() {
   const periodInMinutes = filterUpdatePeriodMinutes(await readFilterListsMeta());
-  chrome.alarms.create(ALARM_FILTER_UPDATE, { delayInMinutes: 1, periodInMinutes });
+  void chrome.alarms.create(ALARM_FILTER_UPDATE, { delayInMinutes: 1, periodInMinutes });
 }
 
 // ---- Startup Orchestration (Speed Optimized) ----
@@ -1990,11 +1990,11 @@ function startInitialization() {
 }
 
 // Ensure startup begins immediately
-startInitialization();
+void startInitialization();
 
 chrome.runtime.onStartup.addListener(() => {
   registerContextMenus();
-  startInitialization();
+  void startInitialization();
 });
 
 /** Rebuild the AllowlistMatcher after any allowlist mutation. */
@@ -2830,14 +2830,14 @@ async function scheduleFilterUpdateAlarm() {
       const elapsedMinutes = (Date.now() - lastCheck) / 60000;
       delayInMinutes = Math.max(1, periodInMinutes - elapsedMinutes);
     }
-    chrome.alarms.create(ALARM_FILTER_UPDATE, {
+    void chrome.alarms.create(ALARM_FILTER_UPDATE, {
       delayInMinutes,
       periodInMinutes,
     });
   }
 
   if (!(await chrome.alarms.get(ALARM_STATS_CLEANUP))) {
-    chrome.alarms.create(ALARM_STATS_CLEANUP, {
+    void chrome.alarms.create(ALARM_STATS_CLEANUP, {
       delayInMinutes: STATS_CLEANUP_INTERVAL_MINUTES,
       periodInMinutes: STATS_CLEANUP_INTERVAL_MINUTES,
     });
@@ -2950,7 +2950,7 @@ async function reconcileFilterUpdateAlarmPeriod(meta) {
   const periodInMinutes = filterUpdatePeriodMinutes(meta);
   const alarm = await chrome.alarms.get(ALARM_FILTER_UPDATE);
   if (alarm && alarm.periodInMinutes === periodInMinutes) return;
-  chrome.alarms.create(ALARM_FILTER_UPDATE, { delayInMinutes: periodInMinutes, periodInMinutes });
+  void chrome.alarms.create(ALARM_FILTER_UPDATE, { delayInMinutes: periodInMinutes, periodInMinutes });
   log(`[AdBlock] Filter update period is now ${periodInMinutes} min`);
 }
 
@@ -3148,7 +3148,7 @@ async function restorePersistedStats() {
 }
 
 // Kick the restore off at module load — before any listener can fire.
-ensureStatsRestored();
+void ensureStatsRestored();
 
 let _persistTimeout = null;
 function schedulePersistTabStats() {
@@ -3157,7 +3157,7 @@ function schedulePersistTabStats() {
   mirrorStatsToSession();
   if (_persistTimeout) clearTimeout(_persistTimeout);
   _persistTimeout = setTimeout(() => {
-    persistTabStats();
+    void persistTabStats();
     _persistTimeout = null;
   }, 1500);
 }
@@ -4697,7 +4697,7 @@ function setRulesetEnabled(rulesetId, enabled) {
     await setStorage(StorageKeys.ENABLED_RULESETS, meta);
 
     const enabledMap = await _applyRulesetsNow();
-    scheduleActiveIndexRebuild();
+    void scheduleActiveIndexRebuild();
     return enabledMap;
   });
 }

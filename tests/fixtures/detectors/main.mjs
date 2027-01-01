@@ -117,7 +117,7 @@ function wireControls() {
 
 async function main() {
   wireControls();
-  showFilters();
+  void showFilters();
 
   // Let late arrivals arrive: scriptlets injected after a message round trip,
   // cosmetic CSS, and the first script's own three-second watch.

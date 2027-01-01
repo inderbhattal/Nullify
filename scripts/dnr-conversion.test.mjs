@@ -1147,26 +1147,45 @@ test('a typeless $redirect= answers every request type except the navigation', (
   assert.deepEqual(negated[0].condition.excludedResourceTypes, ['image', 'xmlhttprequest', 'main_frame']);
 });
 
-test('a $redirect= rule never answers a navigation', () => {
+test('a $redirect= rule never answers a navigation — and the navigation stays blocked', () => {
   // An extension path as the target of a main_frame redirect would navigate
-  // the tab to a page of ours.
+  // the tab to a page of ours. But in uBO `$redirect=` is a block AND a
+  // stand-in for it: where no stand-in can answer, the block is still the
+  // filter. Emitting nothing would let the navigation through.
+  const shape = (rules) => rules.map((r) => [r.action.type, r.priority, r.condition.resourceTypes ?? null]);
   for (const line of [
     '||ads.example.com^$doc,redirect=noop.html',
     '||ads.example.com^$document,redirect=noopjs',
     '||ads.example.com^$popup,redirect=noop.html',
   ]) {
     const { droppedRecords, dnrRules } = buildDNRRules([parseLine(line)]);
-    assert.deepEqual(dnrRules, [], line);
-    assert.match(droppedRecords[0].reason, /^redirect-navigation:/, line);
+    assert.deepEqual(shape(dnrRules), [['block', DNR_PRIORITY.BLOCK, ['main_frame']]], line);
+    assert.equal(dnrRules[0].condition.urlFilter, '||ads.example.com^', line);
+    assert.deepEqual(droppedRecords, [], `${line}: nothing was lost`);
   }
-  // Named together with other types, the navigation is simply left out.
-  const mixed = convertAll('||ads.example.com^$doc,frame,redirect=noop.html');
-  assert.deepEqual(mixed.map((r) => r.condition.resourceTypes), [['sub_frame']]);
+  assert.deepEqual(shape(convertAll('||ads.example.com^$doc,important,redirect=noop.html')),
+    [['block', DNR_PRIORITY.IMPORTANT_BLOCK, ['main_frame']]]);
+
+  // Named together with other types: a stand-in for those, a block for the
+  // navigation. An exception beats both, as it beats the filter in uBO.
+  assert.deepEqual(shape(convertAll('||ads.example.com^$doc,frame,redirect=noop.html')), [
+    ['redirect', DNR_PRIORITY.REDIRECT, ['sub_frame']],
+    ['block', DNR_PRIORITY.BLOCK, ['main_frame']],
+  ]);
   const all = convertAll('||ads.example.com^$all,redirect=noop.txt');
-  for (const rule of all) {
-    assert.ok(!(rule.condition.resourceTypes ?? []).includes('main_frame'), '$all minus the document');
+  assert.deepEqual(all.map((r) => [r.action.type, r.condition.resourceTypes.length]),
+    [['redirect', 10], ['redirect', 1], ['block', 1]]);
+  for (const rule of all.filter((r) => r.action.type === 'redirect')) {
+    assert.ok(!rule.condition.resourceTypes.includes('main_frame'), '$all minus the document');
   }
-  assert.deepEqual(all.map((r) => r.condition.resourceTypes.length).sort(), [1, 10]);
+  assert.deepEqual(all[2].condition.resourceTypes, ['main_frame']);
+
+  // A typeless filter names no navigation, so there is none to block —
+  // except on a security list, whose blocks exist to stop one.
+  assert.deepEqual(convertAll('||ads.example.com^$redirect=noopjs').map((r) => r.action.type), ['redirect', 'redirect']);
+  const onSecurityList = buildDNRRules([parseLine('||bad.example.com^$redirect=noopjs')], { coverDocuments: true }).dnrRules;
+  assert.deepEqual(shape(onSecurityList).at(-1), ['block', DNR_PRIORITY.BLOCK, ['main_frame']]);
+  assert.equal(onSecurityList.filter((r) => r.action.type === 'redirect').length, 2);
 });
 
 test('`empty` is an empty body of the type that was asked for', () => {
@@ -1214,15 +1233,28 @@ test('`none` blocks with no stand-in, at the priority where it outranks one', ()
   assert.equal(convert('||adsco.re^$script,important,redirect=none').priority, DNR_PRIORITY.IMPORTANT_REDIRECT);
 });
 
-test('an unknown resource name drops the rule, under a reason of its own', () => {
+test('an unknown resource name loses the stand-in and keeps the block, under a reason of its own', () => {
+  // The lists can name a resource before this build has it — the next list
+  // refresh may. In uBO the filter still blocks; emitting nothing would turn
+  // every such line into "let it through" until someone read the skip log.
   const { dnrRules, droppedRecords } = buildDNRRules([
     parseLine('||ads.example.com^$script,redirect=no-such-resource.js'),
-    parseLine('||ads.example.com^$script,redirect='),
+    parseLine('||ads.example.net^$script,redirect='),
+    parseLine('||ads.example.org^$xhr,important,redirect=no-such-resource.js:5'),
+    parseLine('||ads.example.edu^$redirect=no-such-resource.js'),
   ]);
-  assert.deepEqual(dnrRules, []);
-  assert.equal(droppedRecords.length, 2);
+  assert.deepEqual(dnrRules.map((r) => [r.action.type, r.priority, r.condition.urlFilter, r.condition.resourceTypes ?? null]), [
+    // The plain block band, not the redirect one: a stand-in another filter
+    // offers for the same request may still answer it.
+    ['block', DNR_PRIORITY.BLOCK, '||ads.example.com^', ['script']],
+    ['block', DNR_PRIORITY.BLOCK, '||ads.example.net^', ['script']],
+    ['block', DNR_PRIORITY.IMPORTANT_BLOCK, '||ads.example.org^', ['xmlhttprequest']],
+    ['block', DNR_PRIORITY.BLOCK, '||ads.example.edu^', null],
+  ]);
+  assert.equal(droppedRecords.length, 4, 'still reported: the skip log is where a missing resource is noticed');
   assert.match(droppedRecords[0].reason, /^redirect-unknown-resource: "no-such-resource\.js"/);
   assert.match(droppedRecords[1].reason, /^redirect-unknown-resource: ""/);
+  assert.match(droppedRecords[2].reason, /^redirect-unknown-resource: "no-such-resource\.js"/);
   assert.equal(droppedRecords[0].pattern, '||ads.example.com^');
 });
 

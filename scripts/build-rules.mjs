@@ -1782,19 +1782,26 @@ function convertNetworkFilter(parsed, conversionOptions = {}) {
   //  - a resource: one redirect rule per target (see redirectVariants);
   //  - `none`: uBO's "block, and let no stand-in answer" — a block placed in
   //    the redirect band, where at equal priority it outranks a redirect;
-  //  - a name the table does not have: nothing to serve, so nothing ships.
+  //  - a name the table does not have: there is nothing to serve, but in uBO
+  //    `$redirect=x` is a block AND a stand-in for it, and the block does not
+  //    depend on the stand-in. The filter compiles as the plain block it is
+  //    without its option — in the block band, so that a stand-in some other
+  //    filter offers for the same request can still answer — and the missing
+  //    name goes to the skip log. Emitting nothing would let the request
+  //    through.
   // `:N`, uBO's rank among redirects competing for one request, is read off
   // the name here and applied to the priority below (RANKED_REDIRECT_STEP).
   let redirectResource = null;
   let redirectRank = 0;
+  let standInMissing = false;
   if (!exception && options.redirect !== null) {
     const { token, priority } = parseRedirectValue(options.redirect);
     redirectRank = priority;
     if (token !== REDIRECT_NONE) {
       redirectResource = resolveRedirectResource(token);
       if (!redirectResource) {
-        reportDrop(`redirect-unknown-resource: "${token}" is not a resource in src/shared/redirect-resources.js`, pattern);
-        return null;
+        reportDrop(`redirect-unknown-resource: "${token}" is not a resource in src/shared/redirect-resources.js; the filter ships as a plain block`, pattern);
+        standInMissing = true;
       }
     }
   }
@@ -1856,31 +1863,43 @@ function convertNetworkFilter(parsed, conversionOptions = {}) {
   // stays in the block band so a co-matching block wins the tie.
   // A `$document` exception's `allowAllRequests` (§5.6) is an exception like
   // any other: same two allow bands, so an $important block still beats it.
+  const blockPriority = options.important ? DNR_PRIORITY.IMPORTANT_BLOCK : DNR_PRIORITY.BLOCK;
   let rulePriority;
   if (exception) {
     rulePriority = options.important ? DNR_PRIORITY.IMPORTANT_ALLOW : DNR_PRIORITY.ALLOW;
-  } else if (options.redirect !== null) {
+  } else if (options.redirect !== null && !standInMissing) {
     rulePriority = (options.important ? DNR_PRIORITY.IMPORTANT_REDIRECT : DNR_PRIORITY.REDIRECT)
       + (redirectRank > 0 ? RANKED_REDIRECT_STEP : 0);
   } else {
-    rulePriority = options.important ? DNR_PRIORITY.IMPORTANT_BLOCK : DNR_PRIORITY.BLOCK;
+    rulePriority = blockPriority;
   }
 
   if (redirectResource) {
-    // `coverDocuments` does not apply: it exists so a security list's blocks
-    // stop a navigation, and a navigation is the one thing a redirect to a
-    // packaged file must never answer — the tab would land on a page of ours.
     const variants = redirectVariants(redirectResource, resourceTypes, excludedResourceTypes);
-    if (variants.length === 0) {
-      reportDrop('redirect-navigation: the only request type named is the document, and a $redirect= rule never answers a navigation', pattern);
-      return null;
-    }
     const rules = variants.map(({ typeFields, redirect }) => ({
       id: nextId(false),
       priority: rulePriority,
       condition: conditionWith(typeFields),
       action: { type: 'redirect', redirect },
     }));
+
+    // The navigation. A redirect to a packaged file must never answer one —
+    // the tab would land on a page of ours — but the filter still blocks it:
+    // where it names the document (`$doc`, `$all`, `$popup`), and on a
+    // security list, whose typeless filters exist to stop a navigation
+    // (`coverDocuments`). A plain block, so an exception beats it as it
+    // beats the filter in uBO.
+    const blocksNavigation = resourceTypes.includes('main_frame')
+      || (resourceTypes.length === 0 && conversionOptions.coverDocuments
+        && !excludedResourceTypes.includes('main_frame'));
+    const navigation = blocksNavigation
+      ? [{
+        id: nextId(false),
+        priority: blockPriority,
+        condition: conditionWith({ resourceTypes: ['main_frame'] }),
+        action: { type: 'block' },
+      }]
+      : [];
 
     // Where a `@@…$redirect-rule` exception applies, a block at the SAME
     // priority takes the request away from the redirect and leaves it
@@ -1901,7 +1920,7 @@ function convertNetworkFilter(parsed, conversionOptions = {}) {
         withheld.push({ id: nextId(false), priority: rule.priority, condition, action: { type: 'block' } });
       }
     }
-    return [...rules, ...withheld];
+    return [...rules, ...navigation, ...withheld];
   }
 
   const typeFields = {};

@@ -144,6 +144,14 @@ jobs:
       - name: Build extension
         run: npm run build:ext
 
+      # Ceilings on what the extension costs, in counts and bytes: Chrome calls
+      # per worker start and per frame, storage and IndexedDB reads, the size of
+      # each bundle and of a reply. Two of its groups read rules/ and dist/, so
+      # they are skipped wherever those have not been built, which is everywhere
+      # but here.
+      - name: Check performance budgets
+        run: node --test tests/perf-budget.test.mjs
+
       - name: Package extension ZIP
         env:
           TAG: ${{ github.ref_name || 'dev' }}

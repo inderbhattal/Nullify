@@ -6566,6 +6566,7 @@ export const __testHooks = {
   getActiveRuleDataVersion: () => activeRuleDataVersion,
   performEarlyInjection,
   earlyCssRecordCount: () => earlyCssFrames.size,
+  filterHolds: (key) => Boolean(bloom) && bloom.has(key) === true,
   MAX_EARLY_CSS_FRAMES,
   handleBeforeNavigate,
   handleCommitted,

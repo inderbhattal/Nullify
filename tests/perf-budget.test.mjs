@@ -1,0 +1,483 @@
+/**
+ * Performance budgets.
+ *
+ * What the extension costs is easy to raise without noticing: one more storage
+ * read in a message handler is paid by every frame of every site. These tests
+ * put a ceiling on the costs that can be counted exactly — Chrome API calls,
+ * storage and IndexedDB reads, fetches, bytes — and fail when a change goes
+ * through one. Nothing here is a timing: a wall-clock assertion fails on a
+ * busy machine and passes on a fast one, and says nothing about Chrome either
+ * way.
+ *
+ * The numbers are taken the way `npm run perf:baseline` takes them
+ * (scripts/perf/worker-env.mjs): the real worker source on the harness stubs.
+ * They count what the worker asks Chrome to do, not what Chrome then pays.
+ *
+ * A budget is `recorded`, the value measured when the budget was last set,
+ * plus `margin`. Counts have no margin: one more call per frame is exactly
+ * what this file is for. When a budget trips, the message says what was
+ * measured and what the calls were. If the rise is meant, set the budget to
+ * the new value in the same commit and say why there. If a value has fallen,
+ * lower the budget, so the gain cannot leak away again.
+ *
+ *   NULLIFY_BUDGET_PRINT=1 node --test tests/perf-budget.test.mjs
+ *
+ * prints every measured value beside its budget.
+ *
+ * Three groups:
+ *   - always: a small index served by the loader. Call counts do not depend on
+ *     how many rules there are.
+ *   - needs rules/: the shipped index, for the numbers that do (how often the
+ *     scriptlet pre-check lets a host through, what a reply weighs).
+ *   - needs dist/: the size of each bundle.
+ * The last two skip, and say so, where the builds have not run; the release
+ * workflow runs this file after both.
+ */
+
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import {
+  answerLikeAFreshPage, bootWorker, countDb, navigate, settle, tally, wake,
+} from '../scripts/perf/worker-env.mjs';
+import { entityKeys } from '../src/shared/hostname.js';
+import { lookupDomains } from '../src/shared/psl.js';
+import { samplePackagedSources } from './sw-harness/sw-loader.mjs';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const HAVE_RULES = existsSync(path.join(ROOT, 'rules', 'filter-sources.json'));
+const HAVE_DIST = existsSync(path.join(ROOT, 'dist', 'service-worker.js'));
+const PRINT = process.env.NULLIFY_BUDGET_PRINT === '1';
+
+const HOW_TO = ' If this rise is meant, record the new value in tests/perf-budget.test.mjs and say why in the commit;'
+  + ' NULLIFY_BUDGET_PRINT=1 prints every measured value.';
+
+/**
+ * Check a set of measurements against its budgets. Every measurement must have
+ * a budget and every budget a measurement, so neither list can rot.
+ *
+ * @param {import('node:test').TestContext} t
+ * @param {Record<string, {value: number, detail?: unknown}>} measured
+ * @param {Record<string, {recorded: number, margin?: number}>} budgets
+ */
+function check(t, measured, budgets) {
+  const describe = (detail) => (detail === undefined ? '' : ` (${typeof detail === 'string' ? detail : JSON.stringify(detail)})`);
+  if (PRINT) {
+    for (const [id, { value, detail }] of Object.entries(measured)) {
+      const budget = budgets[id];
+      const limit = budget ? `budget ${budget.recorded + (budget.margin || 0)}${budget.margin ? ` = ${budget.recorded} + ${budget.margin}` : ''}` : 'NO BUDGET';
+      console.log(`${id.padEnd(46)} ${String(value).padStart(8)}  ${limit}${describe(detail)}`);
+    }
+  }
+  assert.deepEqual(Object.keys(measured).sort(), Object.keys(budgets).sort(),
+    'every measurement has a budget, and every budget is measured');
+  const over = [];
+  for (const [id, { value, detail }] of Object.entries(measured)) {
+    const { recorded, margin = 0 } = budgets[id];
+    const limit = recorded + margin;
+    const shown = describe(detail);
+    if (value > limit) {
+      over.push(`${id}: ${value}, budget ${limit}${margin ? ` (${recorded} recorded + ${margin} margin)` : ''}${shown}`);
+    } else if (value < recorded) {
+      t.diagnostic(`${id}: ${value}, under the recorded ${recorded}. Lower the budget to keep the gain.`);
+    }
+  }
+  assert.deepEqual(over, [], `over budget:\n  ${over.join('\n  ')}\n${HOW_TO}`);
+}
+
+// ---------------------------------------------------------------------------
+// The worker on a small index: calls per start and per frame, by flag mode
+// ---------------------------------------------------------------------------
+
+const MODES = {
+  // What ships: the flag was never stored.
+  'flag-unset': { flags: null, userScripts: 'available' },
+  // `docStartScriptlets` on, user scripts not allowed: the pair alone.
+  'flag-on': { flags: { docStartScriptlets: true }, userScripts: 'absent' },
+  // The same with user scripts allowed: the pair and the tables.
+  'flag-on-tables': { flags: { docStartScriptlets: true }, userScripts: 'available' },
+};
+
+const FRAMES = {
+  // The sample index has one cosmetic rule and one scriptlet for example.com.
+  'rules-host': { url: 'https://example.com/' },
+  'no-rules-host': { url: 'https://no-rules.example.org/' },
+  'third-party-frame': { url: 'https://frame.adserver-unlisted.example/slot', frameId: 5, topUrl: 'https://example.com/' },
+};
+
+/** Chrome calls of a worker's first start, without the loader's own seeding write. */
+const ownCalls = (chrome) => chrome.calls.entries.filter((call, index) => !(index === 0 && call.api === 'storage.set'));
+
+async function measureMode(options) {
+  const sources = samplePackagedSources();
+  // A host with a style sheet and no scriptlet, for the racing frame below.
+  sources.easylist.cosmetic.domainSpecific['sheet-only.example.org'] = ['.sheet-only-ad'];
+  const measured = {};
+  const first = await bootWorker(ROOT, { ...options, sources });
+  await settle(20);
+  const atStart = ownCalls(first.chrome);
+  measured['start.first.chrome-calls'] = { value: atStart.length, detail: tally(atStart) };
+
+  first.newDocument = answerLikeAFreshPage(first.chrome);
+  const db = countDb(first.hooks.db);
+  for (const [frame, spec] of Object.entries(FRAMES)) {
+    const visit = await navigate(first, db, spec);
+    const repeat = await navigate(first, db, spec);
+    measured[`${frame}.first.chrome-calls`] = { value: visit.callCount, detail: visit.calls };
+    measured[`${frame}.first.db-calls`] = { value: visit.dbCalls, detail: visit.db };
+    measured[`${frame}.repeat.chrome-calls`] = { value: repeat.callCount, detail: repeat.calls };
+    measured[`${frame}.repeat.storage-gets`] = { value: repeat.storageGets };
+    measured[`${frame}.repeat.db-calls`] = { value: repeat.dbCalls, detail: repeat.db };
+  }
+
+  // The page's request while the commit's insertCSS is still out (see
+  // `request` in worker-env.mjs), on a host that has a sheet. The reply waits
+  // for that answer and then carries no sheet; one that went out first would
+  // carry it, and the content script would add the copy `singleCssInjection`
+  // is there to remove.
+  const racing = await navigate(first, db, { url: 'https://sheet-only.example.org/' }, { order: 'during-commit' });
+  measured['racing-frame.reply.css-bytes'] = { value: racing.cssBytes, detail: `earlyCssApplied=${racing.earlyCssApplied}` };
+  // The same on a host with a scriptlet. Where the scriptlets travel in the
+  // reply (`docStartScriptlets`, a top-level document) it is not held for the
+  // sheet, and the sheet travels too: what that costs, in bytes.
+  const racingWithScriptlets = await navigate(first, db, { url: 'https://example.com/' }, { order: 'during-commit' });
+  measured['racing-frame-with-scriptlets.reply.css-bytes'] = {
+    value: racingWithScriptlets.cssBytes,
+    detail: `earlyCssApplied=${racingWithScriptlets.earlyCssApplied}`,
+  };
+
+  first.hooks.cancelPendingStatsPersistForTest();
+  first.teardown();
+
+  const later = await wake(ROOT, first, { flags: options.flags, sources });
+  measured['start.later.chrome-calls'] = { value: Object.values(later.calls).reduce((a, b) => a + b, 0), detail: later.calls };
+  measured['start.later.source-fetches'] = { value: later.sourceFetches, detail: 'fetches of rules/filter-sources.json' };
+  later.hooks.cancelPendingStatsPersistForTest();
+  later.teardown();
+  return measured;
+}
+
+// First recorded at 3552601. A fix that lowers a count lowers its line here, in the same commit.
+const MODE_BUDGETS = {
+  'flag-unset': {
+    'start.first.chrome-calls': { recorded: 47 },
+    'rules-host.first.chrome-calls': { recorded: 12 },
+    'rules-host.first.db-calls': { recorded: 5 },
+    'rules-host.repeat.chrome-calls': { recorded: 11 },
+    'rules-host.repeat.storage-gets': { recorded: 2 },
+    'rules-host.repeat.db-calls': { recorded: 1 },
+    'no-rules-host.first.chrome-calls': { recorded: 7 },
+    'no-rules-host.first.db-calls': { recorded: 4 },
+    'no-rules-host.repeat.chrome-calls': { recorded: 6 },
+    'no-rules-host.repeat.storage-gets': { recorded: 2 },
+    'no-rules-host.repeat.db-calls': { recorded: 1 },
+    'third-party-frame.first.chrome-calls': { recorded: 4 },
+    'third-party-frame.first.db-calls': { recorded: 4 },
+    'third-party-frame.repeat.chrome-calls': { recorded: 3 },
+    'third-party-frame.repeat.storage-gets': { recorded: 2 },
+    'third-party-frame.repeat.db-calls': { recorded: 1 },
+    'racing-frame.reply.css-bytes': { recorded: 75 },
+    'racing-frame-with-scriptlets.reply.css-bytes': { recorded: 69 },
+    'start.later.chrome-calls': { recorded: 24 },
+    'start.later.source-fetches': { recorded: 1 },
+  },
+  'flag-on': {
+    'start.first.chrome-calls': { recorded: 51 },
+    'rules-host.first.chrome-calls': { recorded: 7 },
+    'rules-host.first.db-calls': { recorded: 5 },
+    'rules-host.repeat.chrome-calls': { recorded: 6 },
+    'rules-host.repeat.storage-gets': { recorded: 2 },
+    'rules-host.repeat.db-calls': { recorded: 1 },
+    'no-rules-host.first.chrome-calls': { recorded: 7 },
+    'no-rules-host.first.db-calls': { recorded: 4 },
+    'no-rules-host.repeat.chrome-calls': { recorded: 6 },
+    'no-rules-host.repeat.storage-gets': { recorded: 2 },
+    'no-rules-host.repeat.db-calls': { recorded: 1 },
+    'third-party-frame.first.chrome-calls': { recorded: 4 },
+    'third-party-frame.first.db-calls': { recorded: 4 },
+    'third-party-frame.repeat.chrome-calls': { recorded: 3 },
+    'third-party-frame.repeat.storage-gets': { recorded: 2 },
+    'third-party-frame.repeat.db-calls': { recorded: 1 },
+    'racing-frame.reply.css-bytes': { recorded: 75 },
+    'racing-frame-with-scriptlets.reply.css-bytes': { recorded: 69 },
+    'start.later.chrome-calls': { recorded: 25 },
+    'start.later.source-fetches': { recorded: 1 },
+  },
+  'flag-on-tables': {
+    'start.first.chrome-calls': { recorded: 57 },
+    'rules-host.first.chrome-calls': { recorded: 7 },
+    'rules-host.first.db-calls': { recorded: 5 },
+    'rules-host.repeat.chrome-calls': { recorded: 6 },
+    'rules-host.repeat.storage-gets': { recorded: 2 },
+    'rules-host.repeat.db-calls': { recorded: 1 },
+    'no-rules-host.first.chrome-calls': { recorded: 7 },
+    'no-rules-host.first.db-calls': { recorded: 4 },
+    'no-rules-host.repeat.chrome-calls': { recorded: 6 },
+    'no-rules-host.repeat.storage-gets': { recorded: 2 },
+    'no-rules-host.repeat.db-calls': { recorded: 1 },
+    'third-party-frame.first.chrome-calls': { recorded: 4 },
+    'third-party-frame.first.db-calls': { recorded: 4 },
+    'third-party-frame.repeat.chrome-calls': { recorded: 3 },
+    'third-party-frame.repeat.storage-gets': { recorded: 2 },
+    'third-party-frame.repeat.db-calls': { recorded: 1 },
+    'racing-frame.reply.css-bytes': { recorded: 75 },
+    'racing-frame-with-scriptlets.reply.css-bytes': { recorded: 69 },
+    'start.later.chrome-calls': { recorded: 26 },
+    'start.later.source-fetches': { recorded: 1 },
+  },
+};
+
+for (const [mode, options] of Object.entries(MODES)) {
+  test(`budget, ${mode}: Chrome calls per start and per frame, storage and IndexedDB reads per frame`, async (t) => {
+    check(t, await measureMode(options), MODE_BUDGETS[mode]);
+  });
+}
+
+// ---------------------------------------------------------------------------
+// The bundle store on a first visit
+// ---------------------------------------------------------------------------
+
+test('budget: rows a first visit reads back from the page-bundle store (forty bundles stored, cap 250)', async (t) => {
+  const w = await bootWorker(ROOT, { sources: samplePackagedSources() });
+  await settle(20);
+  w.newDocument = answerLikeAFreshPage(w.chrome);
+  const db = countDb(w.hooks.db);
+  // Forty hosts the store may hold bundles for, far under its cap of 250.
+  for (let i = 0; i < 40; i++) await navigate(w, db, { url: `https://seeded-${i}.example.net/` });
+  await settle(20);
+
+  w.idb._resetRowsRead();
+  await navigate(w, db, { url: 'https://first-visit.example.net/' });
+  await settle(20);
+  const rows = w.idb._rowsRead('page_bundles');
+
+  check(t, { 'first-visit.page-bundle-rows-read': { value: rows, detail: 'rows handed back by reads of the page_bundles store' } },
+    { 'first-visit.page-bundle-rows-read': { recorded: 41 } });
+  w.hooks.cancelPendingStatsPersistForTest();
+  w.teardown();
+});
+
+// ---------------------------------------------------------------------------
+// Where this file runs
+// ---------------------------------------------------------------------------
+
+test('the release workflow checks the budgets after both builds', () => {
+  // test.yml has neither rules/ nor dist/, so there the two groups that need
+  // them skip. build.yml is the one place all of this file runs.
+  const workflow = readFileSync(path.join(ROOT, '.github', 'workflows', 'build.yml'), 'utf8');
+  const at = (needle) => workflow.indexOf(needle);
+  const step = at('node --test tests/perf-budget.test.mjs');
+  assert.notEqual(step, -1, 'build.yml runs tests/perf-budget.test.mjs');
+  assert.ok(at('run: npm run build:rules') !== -1 && at('run: npm run build:rules') < step, 'after the rules are built');
+  assert.ok(at('run: npm run build:ext') !== -1 && at('run: npm run build:ext') < step, 'and after the bundles are');
+  assert.ok(step < at('zip -r'), 'and before anything is packaged');
+});
+
+// ---------------------------------------------------------------------------
+// The shipped index
+// ---------------------------------------------------------------------------
+
+const NEEDS_RULES = HAVE_RULES ? false : 'rules/ has not been built (npm run build:rules)';
+
+/**
+ * Hostnames nothing lists, each with lookup keys of its own: a real suffix and
+ * a registrable name no other host shares. Hosts under one made-up suffix
+ * share their parent keys (`example` is no suffix, so the walk reaches it),
+ * and then one accidental yes from the filter sends all of them to the store:
+ * the count says nothing about the code any more.
+ */
+const SUFFIXES = ['com', 'net', 'org', 'de', 'fr', 'co.uk'];
+const unlistedHosts = (count) => Array.from({ length: count },
+  (_, i) => `unlisted-${i}-nullify-budget.${SUFFIXES[i % SUFFIXES.length]}`);
+/** The keys a scriptlet lookup reads for a hostname, the generic one aside. */
+const keysRead = (hostname) => [...lookupDomains(hostname), ...entityKeys(hostname)];
+
+// Hosts that are sent to the scriptlet store although the filter holds none
+// of the keys their lookup reads. Before the pre-check asked the filter for a
+// host's own keys this was every host.
+const LOOKUP_BUDGETS = {
+  'unlisted-hosts-2000.looked-up-beyond-the-filter': { recorded: 1943 },
+};
+
+test('budget, shipped index: a host nothing is listed for is looked up only where the filter errs, and it errs as often as it was sized to', { skip: NEEDS_RULES }, async (t) => {
+  const w = await bootWorker(ROOT);
+  await settle(20);
+  const hosts = unlistedHosts(2000);
+  assert.equal(new Set(hosts.flatMap(keysRead)).size, hosts.length * 2, 'precondition: two keys a host, none shared');
+
+  const looked = new Set();
+  const getScriptletRules = w.hooks.db.getScriptletRules.bind(w.hooks.db);
+  w.hooks.db.getScriptletRules = async (hostname) => { looked.add(hostname); return getScriptletRules(hostname); };
+  for (const hostname of hosts) await w.hooks.getScriptletRulesForPage(hostname);
+
+  const everyHost = (await w.hooks.db.getAllScriptletRules()).some((rule) => rule.domains.length === 0);
+  if (everyHost) {
+    // A scriptlet with no domain runs everywhere: every host has to be looked up.
+    t.diagnostic('the shipped index has a scriptlet for every host; all hosts are looked up, as they must be');
+    assert.equal(looked.size, hosts.length);
+  } else {
+    // The code: a host is looked up exactly when the filter holds one of the
+    // keys its lookup reads. Nothing here depends on which keys those are.
+    const flagged = hosts.filter((hostname) => keysRead(hostname).some((key) => w.hooks.filterHolds(key)));
+    assert.deepEqual(flagged.filter((hostname) => !looked.has(hostname)), [],
+      'a host the filter holds a key of was not looked up');
+    check(t, {
+      'unlisted-hosts-2000.looked-up-beyond-the-filter': {
+        value: looked.size - flagged.length,
+        detail: `${looked.size} hosts sent to the scriptlet store; the filter holds a key of ${flagged.length}`,
+      },
+    }, LOOKUP_BUDGETS);
+
+    // The filter: it answers yes by accident as often as its size allows, and
+    // no oftener. The limit comes from that rate (bits a key and four hashes),
+    // not from one day's count: six standard deviations above the mean, which
+    // a list refresh does not reach and a filter that is too small does.
+    const bitsPerKey = w.hooks.CONFIG.BLOOM_BITS_PER_ITEM;
+    const perKey = (1 - Math.exp(-4 / bitsPerKey)) ** 4;
+    const perHost = 1 - (1 - perKey) ** 2;
+    const mean = hosts.length * perHost;
+    const limit = Math.ceil(mean + 6 * Math.sqrt(mean * (1 - perHost)));
+    t.diagnostic(`${flagged.length} of ${hosts.length} hosts nothing is listed for are looked up; the filter's designed rate gives ${mean.toFixed(1)}, the limit is ${limit}`);
+    assert.ok(flagged.length <= limit,
+      `${flagged.length} of ${hosts.length} unlisted hosts are sent to the scriptlet store, more than the filter's false-positive rate explains (${limit}).`
+      + ' The filter is too small for its keys, or the pre-check asks it for keys hosts share.');
+  }
+  w.hooks.cancelPendingStatsPersistForTest();
+  w.teardown();
+});
+
+// The rules and the sheet in a reply are the lists' content: they change with
+// every list refresh, and one more rule for every site would trip a budget on
+// the reply as a whole. What is budgeted is the rest, which only code changes.
+const LIST_CONTENT = ['cosmeticRules', 'cosmeticRulesBinary', 'genericProceduralRules', 'cssText'];
+const envelopeBytes = (visit) => visit.replyBytes - LIST_CONTENT.reduce((sum, field) => sum + (visit.fields[field] || 0), 0);
+
+test('budget, shipped index: what a page reply weighs beyond the rules in it, and when the sheet travels', { skip: NEEDS_RULES }, async (t) => {
+  const w = await bootWorker(ROOT);
+  await settle(20);
+  w.newDocument = answerLikeAFreshPage(w.chrome);
+  const db = countDb(w.hooks.db);
+  const spec = { url: 'https://reply-size-nullify-budget.com/' };
+  await navigate(w, db, spec);
+  const after = await navigate(w, db, spec);
+  const during = await navigate(w, db, spec, { order: 'during-commit' });
+  const before = await navigate(w, db, spec, { order: 'before-commit' });
+
+  t.diagnostic(`reply for a host nothing is listed for: ${after.replyBytes} B when the commit was dealt with first, `
+    + `${during.replyBytes} B when the request arrives during it, ${before.replyBytes} B when it arrives before (${before.cssBytes} B of that the sheet)`);
+  // Unchanged, and not a budget: a request that beats the commit is sent the sheet.
+  assert.equal(before.earlyCssApplied, false);
+  assert.ok(before.cssBytes > 0);
+
+  check(t, {
+    'no-rules-host.reply.envelope.bytes': { value: envelopeBytes(after), detail: after.fields },
+    'no-rules-host.reply.css-bytes': { value: after.cssBytes, detail: `earlyCssApplied=${after.earlyCssApplied}` },
+    'no-rules-host.during-commit.reply.css-bytes': { value: during.cssBytes, detail: `earlyCssApplied=${during.earlyCssApplied}` },
+  }, SHIPPED_BUDGETS);
+  w.hooks.cancelPendingStatsPersistForTest();
+  w.teardown();
+});
+
+test('shipped index: every host a scriptlet is listed for is still looked up', { skip: NEEDS_RULES }, async (t) => {
+  // The budget above is only worth having if the hosts that are skipped are
+  // the ones with nothing to find. The worker skips the store when the host
+  // filter holds none of the keys a lookup reads, so every key a scriptlet is
+  // filed under has to be in the filter. Walk all of them.
+  const w = await bootWorker(ROOT);
+  await settle(20);
+  const rules = await w.hooks.db.getAllScriptletRules();
+  const keys = new Set(rules.flatMap((rule) => rule.domains));
+  assert.ok(keys.size > 1000, `the shipped index has scriptlets for ${keys.size} keys`);
+
+  let asked = 0;
+  w.hooks.db.getScriptletRules = async () => { asked += 1; return []; };
+
+  const readFor = (hostname) => new Set([...lookupDomains(hostname), ...entityKeys(hostname)]);
+  const SUFFIXES = ['com', 'net', 'org', 'de', 'co.uk', 'com.br'];
+  const missed = [];
+  let unreachable = 0;
+  let triedBelow = 0;
+  for (const key of keys) {
+    // A hostname whose lookup reads this key: the key itself, or for an
+    // entity key (`name.*`) the name under some suffix.
+    const candidates = key.endsWith('.*') ? SUFFIXES.map((suffix) => key.slice(0, -1) + suffix) : [key];
+    const hostname = candidates.find((candidate) => readFor(candidate).has(key));
+    // Nothing reads it (a key that is not a hostname as the lookup spells it):
+    // no lookup could find the rule before either.
+    if (hostname === undefined) { unreachable += 1; continue; }
+    const before = asked;
+    await w.hooks.getScriptletRulesForPage(hostname);
+    if (asked === before) missed.push(`${key} (as ${hostname})`);
+    // A page two labels below it reads the same key, unless the key is itself
+    // a public suffix (those are matched on that host only).
+    const below = `deep.www.${hostname}`;
+    if (readFor(below).has(key)) {
+      triedBelow += 1;
+      const beforeBelow = asked;
+      await w.hooks.getScriptletRulesForPage(below);
+      if (asked === beforeBelow) missed.push(`${key} (as ${below})`);
+    }
+  }
+
+  t.diagnostic(`${keys.size} keys, ${keys.size - unreachable} of them read by some hostname, ${triedBelow} also tried from a page below, ${missed.length} skipped`);
+  assert.ok(triedBelow > keys.size / 2, `${triedBelow} keys were tried from a subdomain`);
+  assert.deepEqual(missed, [], 'a host with a scriptlet listed for it was not looked up');
+  assert.ok(unreachable < keys.size / 20, `${unreachable} of ${keys.size} keys are read by no hostname this test could find`);
+  w.hooks.cancelPendingStatsPersistForTest();
+  w.teardown();
+});
+
+// The reply of a host with no rules of its own, without the lists' content in
+// it (see LIST_CONTENT). The sheet is 0 bytes both when the commit was dealt
+// with first and when the request arrives while its insertCSS is out.
+const SHIPPED_BUDGETS = {
+  'no-rules-host.reply.envelope.bytes': { recorded: 249, margin: 16 },
+  'no-rules-host.reply.css-bytes': { recorded: 5893 },
+  'no-rules-host.during-commit.reply.css-bytes': { recorded: 5893 },
+};
+
+// ---------------------------------------------------------------------------
+// Bundles
+// ---------------------------------------------------------------------------
+
+const NEEDS_DIST = HAVE_DIST ? false : 'dist/ has not been built (npm run build:ext)';
+
+// The margin is room for ordinary growth; what it is there
+// to catch is a module dragged into a bundle whole (the public-suffix table is
+// 84 KB, the element picker 72 KB).
+const BUNDLE_BUDGETS = {
+  'service-worker.js': { recorded: 205597, margin: 8192 },
+  'content.js': { recorded: 137717, margin: 4096 },
+  'popup.js': { recorded: 90137, margin: 4096 },
+  'options.js': { recorded: 107318, margin: 4096 },
+  'youtube-shield.js': { recorded: 10770, margin: 1024 },
+  'scriptlets-world.js': { recorded: 56410, margin: 4096 },
+  'scriptlets-main.js': { recorded: 58851, margin: 4096 },
+  'scriptlet-relay.js': { recorded: 2209, margin: 512 },
+  'scriptlet-table.js': { recorded: 2810, margin: 512 },
+};
+
+test('budget: bytes of each bundle', { skip: NEEDS_DIST }, (t) => {
+  const measured = {};
+  for (const id of Object.keys(BUNDLE_BUDGETS)) {
+    const file = path.join(ROOT, 'dist', id);
+    // Not 0 for a missing file: that reads as a bundle that got smaller.
+    assert.ok(existsSync(file), `dist/${id} has a budget and is not built. Renamed or removed? Change its budget in the same commit.`);
+    measured[id] = { value: statSync(file).size };
+  }
+  for (const name of readdirJs(path.join(ROOT, 'dist'))) {
+    if (!(name in measured)) measured[name] = { value: statSync(path.join(ROOT, 'dist', name)).size, detail: 'a bundle with no budget' };
+  }
+  check(t, measured, BUNDLE_BUDGETS);
+});
+
+function readdirJs(dir) {
+  // Listed from the webpack entries, so a bundle that stops being built is
+  // noticed as well as one that appears.
+  const config = readFileSync(path.join(ROOT, 'webpack.config.js'), 'utf8');
+  const names = [...config.matchAll(/^\s*'([\w-]+)':\s*'\.\/src\//gm)].map((m) => `${m[1]}.js`);
+  return names.filter((name) => existsSync(path.join(dir, name)));
+}

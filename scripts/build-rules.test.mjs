@@ -14,6 +14,11 @@ import {
   prepareRedirectException,
   resolveRedirectExceptions,
   reportUnmatchedRedirectExceptions,
+  resolveRedirectRuleCandidates,
+  reportUnshippedRedirectRules,
+  sliceIntoShards,
+  orderRulesForSharding,
+  applyBadfilterSuppression,
   DNR_PRIORITY,
   buildSourceBundleFallback,
   verifySriHash,
@@ -28,20 +33,26 @@ import {
   LIST_CONFIG,
   MAX_PER_FILE,
 } from './build-rules.mjs';
+import { patternCovers } from './redirect-exceptions.mjs';
 import { shouldSkipGenericCosmeticForHostname } from '../src/shared/core-filter-source.js';
 
 // redirect-rule= is conditional on another filter blocking (something DNR
-// cannot express), so it is skipped at parse time (§5.42) — including the
-// legacy global sprite-killer form that used to need its own guard.
-test('redirect-rule= lines are skipped at parse time', () => {
-  for (const line of [
-    '*.svg#$image,redirect-rule=1x1.gif',
-    '||example.com/assets/*.svg#$image,redirect-rule=1x1.gif',
-  ]) {
-    const parsed = parseLine(line);
-    assert.equal(parsed.skip, true, `${line} must be skipped`);
-    assert.match(parsed.reason || '', /redirect-rule/);
-  }
+// cannot express), so on its own it compiles to nothing (§5.42) — including
+// the legacy global sprite-killer form that used to need its own guard. The
+// host-anchored form is kept as a candidate for the build to resolve against
+// the block rules that ship; every other form is skipped at parse time.
+test('redirect-rule= lines never ship on their own', () => {
+  const global = parseLine('*.svg#$image,redirect-rule=1x1.gif');
+  assert.equal(global.skip, true, 'the global form must be skipped');
+  assert.match(global.reason || '', /redirect-rule/);
+
+  const anchored = parseLine('||example.com/assets/*.svg#$image,redirect-rule=1x1.gif');
+  assert.equal(anchored.type, 'redirect-rule', 'the host-anchored form waits for the corpus');
+  assert.equal(networkFilterToDNR(anchored), null);
+  const list = parseFilterList('||example.com/assets/*.svg#$image,redirect-rule=1x1.gif\n*.svg#$image,redirect-rule=1x1.gif');
+  assert.deepEqual(list.networkRules, [], 'neither is a network rule');
+  assert.equal(list.redirectRuleCandidates.length, 1);
+  assert.equal(list.skippedRecords.length, 1);
 });
 
 test('drops legacy global fragment image redirects that overmatch DNR sprite URLs', () => {
@@ -642,6 +653,7 @@ function artifactlessCheckout() {
   }
   copy(path.join('scripts', 'build-rules.mjs'));
   copy(path.join('scripts', 'redirect-exceptions.mjs'));
+  copy(path.join('scripts', 'redirect-rule-join.mjs'));
   copy('web_accessible_resources');
   copy(path.join('scripts', 'filter-lists.lock.json'));
   copy(path.join('scripts', 'filter-lists'));
@@ -878,4 +890,349 @@ test('every $redirect= filter in the vendored lists compiles to a resource this 
   // The exceptions that can be applied are, and the rest are accounted for.
   const applied = redirectExceptions.filter((e) => e.matches > 0).length;
   assert.ok(applied >= 10, `redirect exceptions applied: ${applied}`);
+});
+
+// ---------------------------------------------------------------------------
+// `$redirect-rule=` joined to the block rules that ship
+// ---------------------------------------------------------------------------
+// The filter says "if this is blocked, serve a stand-in instead". Which
+// requests are blocked is known when the lists are compiled together, so the
+// host-anchored form can be decided then — and only then: the same line with
+// no block behind it would rewrite a request nothing blocks.
+//
+// Rulesets are switched on and off at run time, one file at a time, so "a
+// block behind it" has to mean a block in the same file. The redirect ships
+// directly after the block rule it stands on, in that rule's list.
+
+/** Parse `lists` (id → text) and run the corpus passes the build runs, in its order. */
+function settleLists(lists) {
+  const shipped = Object.entries(lists).map(([id, text]) => ({ id, parsed: parseFilterList(text) }));
+  const badfilterKeys = new Set(shipped.flatMap(({ parsed }) => [...parsed.badfilterKeys]));
+  for (const entry of shipped) {
+    entry.networkRules = applyBadfilterSuppression(entry.parsed.networkRules, badfilterKeys).rules;
+  }
+  const join = resolveRedirectRuleCandidates(shipped);
+  const redirectExceptions = resolveRedirectExceptions(shipped.map((entry) => entry.parsed));
+  const built = {};
+  for (const entry of shipped) {
+    built[entry.id] = buildDNRRules(entry.networkRules, { redirectExceptions, joinedRedirects: join.joined });
+  }
+  reportUnmatchedRedirectExceptions(redirectExceptions);
+  const unshipped = reportUnshippedRedirectRules(join.candidates);
+  const strip = ({ id: _id, ...rest }) => rest;
+  return {
+    // Of the host-anchored filters: how many became rules, how many did not.
+    totals: { emitted: unshipped.emitted, skipped: join.skipped + unshipped.skipped },
+    built,
+    rules: Object.fromEntries(shipped.map((entry) => [entry.id, built[entry.id].dnrRules.map(strip)])),
+    skips: Object.fromEntries(shipped.map((entry) => [
+      entry.id,
+      entry.parsed.skippedRecords.map((record) => [record.reason.split(':')[0], record.line]),
+    ])),
+  };
+}
+
+test('a host-anchored redirect-rule ships next to the block that covers it, in that block\'s list', () => {
+  const { totals, rules, built, skips } = settleLists({
+    easylist: '||first.example^\n||coinzillatag.example^$third-party\n||last.example^',
+    filters: '||coinzillatag.example^$script,redirect-rule=noopjs',
+  });
+  assert.deepEqual(totals, { emitted: 1, skipped: 0 });
+  assert.deepEqual(skips.filters, []);
+
+  // Not in the list that wrote it: that list can be on while the block is off.
+  assert.deepEqual(rules.filters, []);
+  // In the block's list, directly behind the block, one band above it.
+  assert.deepEqual(rules.easylist.map((r) => [r.condition.urlFilter, r.action.type]), [
+    ['||first.example^', 'block'],
+    ['||coinzillatag.example^', 'block'],
+    ['||coinzillatag.example^', 'redirect'],
+    ['||last.example^', 'block'],
+  ]);
+  assert.deepEqual(rules.easylist[2], {
+    priority: DNR_PRIORITY.REDIRECT,
+    condition: {
+      urlFilter: '||coinzillatag.example^',
+      isUrlFilterCaseSensitive: false,
+      resourceTypes: ['script'],
+      domainType: 'thirdParty',
+    },
+    action: { type: 'redirect', redirect: { extensionPath: '/web_accessible_resources/noop.js' } },
+  });
+  assert.ok(rules.easylist[2].priority > rules.easylist[1].priority, 'the stand-in replaces the block');
+  assert.equal(rules.easylist[2].condition.domainType, 'thirdParty',
+    'only where the block applies: first-party requests to the host are not blocked');
+
+  // The build is told which rules must not be cut off from the one before.
+  const { dnrRules, tied } = built.easylist;
+  assert.deepEqual(dnrRules.map((rule) => tied.has(rule)), [false, false, true, false]);
+  assert.equal(built.filters.tied.size, 0);
+});
+
+test('a redirect-rule with nothing to replace stays out of the build, with the reason logged', () => {
+  const { totals, rules, skips } = settleLists({
+    easylist: '||something-else.example^',
+    filters: '||coinzillatag.example^$script,redirect-rule=noopjs\n*$script,redirect-rule=noopjs,domain=site.example',
+  });
+  assert.deepEqual(totals, { emitted: 0, skipped: 1 });
+  assert.deepEqual(rules.filters, [], 'an unconditional redirect would rewrite a request nothing blocks');
+  assert.equal(rules.easylist.length, 1);
+  assert.deepEqual(skips.filters, [
+    ['redirect-rule-unsupported', '*$script,redirect-rule=noopjs,domain=site.example'],
+    ['redirect-rule-no-block', '||coinzillatag.example^$script,redirect-rule=noopjs'],
+  ]);
+});
+
+test('$badfilter: a cancelled block is not stood on, and a cancelled redirect-rule is not joined', () => {
+  // The join reads what ships, so it runs after corpus-wide suppression.
+  const cancelledBlock = settleLists({
+    easylist: '||coinzillatag.example^',
+    unbreak: '||coinzillatag.example^$badfilter',
+    filters: '||coinzillatag.example^$script,redirect-rule=noopjs',
+  });
+  assert.deepEqual(cancelledBlock.totals, { emitted: 0, skipped: 1 });
+  assert.deepEqual(cancelledBlock.rules.easylist, []);
+
+  // The directive may sit in any list, and names the filter it cancels in full.
+  const cancelledFilter = settleLists({
+    easylist: '||coinzillatag.example^',
+    filters: '||coinzillatag.example^$script,redirect-rule=noopjs\n||coinzillatag.example^$image,redirect-rule=1x1.gif',
+    unbreak: '||coinzillatag.example^$redirect-rule=noopjs,script,badfilter',
+  });
+  assert.deepEqual(cancelledFilter.totals, { emitted: 1, skipped: 1 }, 'the directive is not itself a filter to emit');
+  assert.deepEqual(cancelledFilter.skips.filters, [
+    ['badfilter-suppressed-cross-list', '||coinzillatag.example^$script,redirect-rule=noopjs'],
+  ]);
+  assert.deepEqual(cancelledFilter.rules.easylist.map((r) => [r.action.type, r.condition.resourceTypes]), [
+    ['block', undefined],
+    ['redirect', ['image']],
+  ]);
+  assert.deepEqual(cancelledFilter.rules.unbreak, []);
+});
+
+test('a joined redirect-rule is an ordinary redirect: split for XHR, ranked, and open to exceptions', () => {
+  const { rules, built } = settleLists({
+    easylist: '||mstm.example.com^',
+    filters: '||mstm.example.com^$script,xhr,redirect-rule=noopjs:5',
+    unbreak: '@@||mstm.example.com^$script,redirect-rule,domain=broken.example',
+  });
+  assert.deepEqual(rules.filters, []);
+  const redirects = rules.easylist.filter((r) => r.action.type === 'redirect');
+  assert.deepEqual(redirects.map((r) => r.condition.resourceTypes), [['script'], ['xmlhttprequest']]);
+  assert.equal(redirects[0].action.redirect.extensionPath, '/web_accessible_resources/noop.js');
+  assert.match(redirects[1].action.redirect.url, /^data:text\/javascript;base64,/, 'an XHR is answered inline');
+  assert.ok(redirects.every((r) => r.priority === DNR_PRIORITY.REDIRECT + 1), 'the rank applies');
+
+  // The block that withholds the stand-in on the excepted site travels with it.
+  const withheld = rules.easylist.filter((r) => r.action.type === 'block' && r.priority !== DNR_PRIORITY.BLOCK);
+  assert.equal(withheld.length, 1);
+  assert.deepEqual(withheld[0].condition.initiatorDomains, ['broken.example']);
+  assert.deepEqual(withheld[0].condition.resourceTypes, ['script']);
+  assert.equal(withheld[0].priority, redirects[0].priority);
+  const { dnrRules, tied } = built.easylist;
+  assert.deepEqual(dnrRules.map((rule) => tied.has(rule)), [false, true, true, true]);
+});
+
+test('the band of a joined redirect is the block\'s, and $important on the filter only shields it from exceptions', () => {
+  // Over an $important block: the important band, or the block would win.
+  // The filter is not $important itself, so an exception may still withhold it.
+  const lifted = settleLists({
+    easylist: '||imp.example^$important',
+    filters: '||imp.example^$script,redirect-rule=noopjs',
+    unbreak: '@@||imp.example^$script,redirect-rule,domain=broken.example',
+  });
+  assert.deepEqual(lifted.rules.easylist.map((r) => [r.action.type, r.priority, r.condition.initiatorDomains]), [
+    ['block', DNR_PRIORITY.IMPORTANT_BLOCK, undefined],
+    ['redirect', DNR_PRIORITY.IMPORTANT_REDIRECT, undefined],
+    ['block', DNR_PRIORITY.IMPORTANT_REDIRECT, ['broken.example']],
+  ]);
+
+  // Over a plain block: the plain band, where an ordinary exception for the
+  // request still un-blocks it — $important on a redirect-rule never blocked
+  // anything. What it does do is refuse `@@…$redirect-rule`.
+  const shielded = settleLists({
+    easylist: '||plain.example^',
+    filters: '||plain.example^$script,important,redirect-rule=noopjs',
+    unbreak: '@@||plain.example^$script,redirect-rule,domain=broken.example',
+  });
+  assert.deepEqual(shielded.rules.easylist.map((r) => [r.action.type, r.priority]), [
+    ['block', DNR_PRIORITY.BLOCK],
+    ['redirect', DNR_PRIORITY.REDIRECT],
+  ]);
+  assert.ok(DNR_PRIORITY.REDIRECT < DNR_PRIORITY.ALLOW);
+  assert.deepEqual(shielded.skips.unbreak.map(([reason]) => reason), ['redirect-exception-unmatched']);
+});
+
+test('a join is only as good as its block: one that does not ship carries nothing', () => {
+  // A duplicate block is dropped by the build; its twin carries the redirect, once.
+  const twins = settleLists({
+    easylist: '||dup.example^\n||other.example^\n||dup.example^',
+    filters: '||dup.example^$script,redirect-rule=noopjs',
+  });
+  assert.deepEqual(twins.totals, { emitted: 1, skipped: 0 });
+  assert.deepEqual(twins.rules.easylist.map((r) => [r.condition.urlFilter, r.action.type]), [
+    ['||dup.example^', 'block'],
+    ['||dup.example^', 'redirect'],
+    ['||other.example^', 'block'],
+  ]);
+
+  // A block the converter refuses takes its redirect with it, and the filter
+  // is logged in its own list as not shipped.
+  const block = parseLine('||gone.example^');
+  const candidate = { line: '||gone.example^$script,redirect-rule=noopjs', source: { skippedRecords: [] }, shipped: 0 };
+  const redirect = parseLine('||gone.example^$script,redirect=noopjs');
+  const refused = { ...block, options: { ...block.options, badfilter: true } }; // converts to nothing
+  const { dnrRules, tied } = buildDNRRules([refused], { joinedRedirects: new Map([[refused, [{ rule: redirect, candidate }]]]) });
+  assert.deepEqual(dnrRules, []);
+  assert.equal(tied.size, 0);
+  assert.deepEqual(reportUnshippedRedirectRules([candidate]), { emitted: 0, skipped: 1 });
+  assert.equal(candidate.source.skippedRecords.length, 1);
+  assert.match(candidate.source.skippedRecords[0].reason, /^redirect-rule-not-shipped:/);
+  assert.equal(candidate.source.skippedRecords[0].line, candidate.line);
+
+  // The same join over a block that does ship.
+  const kept = buildDNRRules([block], { joinedRedirects: new Map([[block, [{ rule: redirect, candidate }]]]) });
+  assert.deepEqual(kept.dnrRules.map((r) => r.action.type), ['block', 'redirect']);
+  assert.equal(candidate.shipped, 1);
+});
+
+test('a joined redirect is deduplicated only against its own block\'s', () => {
+  const shape = (rules) => rules.map((r) => [r.condition.urlFilter, r.action.type, r.condition.domainType ?? 'any']);
+
+  // Two blocks cover the filter with the same overlap. They may ship in
+  // different files, so each keeps its own copy.
+  const twoBlocks = settleLists({
+    easylist: '||ads.example^\n||between.example^\n||ads.example^$third-party',
+    filters: '||ads.example^$script,3p,redirect-rule=noopjs',
+  });
+  assert.deepEqual(shape(twoBlocks.rules.easylist), [
+    ['||ads.example^', 'block', 'any'],
+    ['||ads.example^', 'redirect', 'thirdParty'],
+    ['||between.example^', 'block', 'any'],
+    ['||ads.example^', 'block', 'thirdParty'],
+    ['||ads.example^', 'redirect', 'thirdParty'],
+  ]);
+  assert.deepEqual(twoBlocks.totals, { emitted: 1, skipped: 0 });
+
+  // A `$redirect=` filter the list wrote itself is not conditional on any
+  // block. It is neither dropped for looking like a joined one, nor is the
+  // joined one dropped for looking like it — in either order.
+  for (const easylist of [
+    '||ads.example^\n||ads.example^$script,redirect=noopjs',
+    '||ads.example^$script,redirect=noopjs\n||ads.example^',
+  ]) {
+    const { rules, built } = settleLists({ easylist, filters: '||ads.example^$script,redirect-rule=noopjs' });
+    assert.equal(rules.easylist.filter((r) => r.action.type === 'redirect').length, 2, easylist);
+    const { dnrRules, tied } = built.easylist;
+    const blockAt = dnrRules.findIndex((r) => r.action.type === 'block');
+    assert.equal(tied.has(dnrRules[blockAt + 1]), true, 'the joined one is the one behind the block');
+    assert.equal(tied.size, 1);
+  }
+
+  // The same line in two lists is one redirect behind the block, and both
+  // lines count as emitted.
+  const sameLine = settleLists({
+    easylist: '||ads.example^',
+    filters: '||ads.example^$script,redirect-rule=noopjs',
+    unbreak: '||ads.example^$redirect-rule=noopjs,script',
+  });
+  assert.deepEqual(shape(sameLine.rules.easylist), [
+    ['||ads.example^', 'block', 'any'],
+    ['||ads.example^', 'redirect', 'any'],
+  ]);
+  assert.deepEqual(sameLine.totals, { emitted: 2, skipped: 0 });
+  assert.deepEqual([sameLine.skips.filters, sameLine.skips.unbreak], [[], []]);
+});
+
+test('files are cut so that a joined redirect stays with its block', () => {
+  const rule = (name) => ({ name });
+  const [a, b, rb1, rb2, c, d] = ['a', 'b', 'rb1', 'rb2', 'c', 'd'].map(rule);
+  const tied = new Set([rb1, rb2]);
+  const names = ({ shards }) => shards.map((shard) => shard.map((r) => r.name).join(' '));
+
+  // A cut that would fall between `b` and what stands on it moves back to before `b`.
+  assert.deepEqual(names(sliceIntoShards([a, b, rb1, rb2, c, d], 3, 3, tied)), ['a', 'b rb1 rb2', 'c d']);
+  assert.deepEqual(names(sliceIntoShards([a, b, rb1, rb2, c, d], 3, 2, tied)).slice(0, 1), ['a']);
+  // Where no rule is tied this is plain slicing, empty trailing files included.
+  assert.deepEqual(names(sliceIntoShards([a, b, c, d], 3, 2)), ['a b', 'c d', '']);
+  assert.deepEqual(names(sliceIntoShards([a, b, c, d], 3, 3, tied)), ['a b c', 'd', '']);
+  assert.deepEqual(names(sliceIntoShards([], 2, 3, tied)), ['', '']);
+
+  // What does not fit is counted, never dropped without a number.
+  assert.equal(sliceIntoShards([a, b, c, d], 1, 3).overflow, 1);
+  assert.equal(sliceIntoShards([a, b, rb1, rb2, c, d], 2, 3, tied).overflow, 2, 'the early cut costs room at the end');
+  assert.equal(sliceIntoShards([a, b, rb1, rb2, c, d], 3, 3, tied).overflow, 0);
+  // A group longer than a file cannot be kept whole; it is cut rather than lost.
+  const long = sliceIntoShards([b, rb1, rb2, c], 2, 2, tied);
+  assert.deepEqual(names(long), ['b rb1', 'rb2 c']);
+  assert.equal(long.overflow, 0);
+
+  // Exceptions are hoisted to the front for sharding; a tied rule is never one,
+  // so it stays behind its block.
+  const allow = { action: { type: 'allow' } };
+  const blockRule = { action: { type: 'block' } };
+  const redirectRule = { action: { type: 'redirect' } };
+  const lastBlock = { action: { type: 'block' } };
+  assert.deepEqual(orderRulesForSharding([blockRule, redirectRule, allow, lastBlock]), [allow, blockRule, redirectRule, lastBlock]);
+});
+
+test('the vendored lists: every joined redirect-rule sits in one file with a block that covers it', () => {
+  const shipped = FILTER_LISTS.map((list) => ({
+    id: list.id,
+    parsed: parseFilterList(fs.readFileSync(vendoredListPath(list.id), 'utf8')),
+  }));
+  const badfilterKeys = new Set(shipped.flatMap(({ parsed }) => [...parsed.badfilterKeys]));
+  for (const entry of shipped) {
+    entry.networkRules = applyBadfilterSuppression(entry.parsed.networkRules, badfilterKeys).rules;
+  }
+  const candidates = shipped.reduce((n, entry) => n + entry.parsed.redirectRuleCandidates.length, 0);
+  const join = resolveRedirectRuleCandidates(shipped);
+  assert.equal(join.candidates.length + join.skipped, candidates, 'every candidate is either joined or skipped');
+  assert.equal(shipped.flatMap((entry) => entry.parsed.skippedRecords)
+    .filter((r) => /^redirect-rule-(no-block|unsupported)/.test(r.reason) && r.line.startsWith('||')).length,
+  join.skipped, 'and every skipped one is in its list\'s log');
+
+  const subsetOf = (inner, outer) => !outer || (inner ?? []).length > 0 && inner.every((x) => outer.includes(x));
+  let tiedRules = 0;
+  for (const entry of shipped) {
+    const config = LIST_CONFIG[entry.id] || { parts: 1 };
+    const { dnrRules, tied } = buildDNRRules(entry.networkRules, { joinedRedirects: join.joined });
+    const { shards } = sliceIntoShards(orderRulesForSharding(dnrRules), config.parts, MAX_PER_FILE, tied);
+    for (const shard of shards) {
+      let anchor = null;
+      for (const rule of shard) {
+        if (!tied.has(rule)) { anchor = rule; continue; }
+        tiedRules += 1;
+        const where = `${entry.id}: ${rule.condition.urlFilter}`;
+        assert.ok(anchor, `${where} opens a file, cut off from its block`);
+        // Enabled together, one band apart, and never wider than the block.
+        assert.equal(anchor.action.type, 'block', where);
+        assert.equal(rule.action.type, 'redirect', where);
+        assert.ok(rule.priority > anchor.priority && rule.priority < DNR_PRIORITY.IMPORTANT_BLOCK
+          || rule.priority > DNR_PRIORITY.IMPORTANT_BLOCK && anchor.priority === DNR_PRIORITY.IMPORTANT_BLOCK, where);
+        assert.ok(patternCovers(anchor.condition.urlFilter, rule.condition.urlFilter, { strict: true }), `${where} is not covered by ${anchor.condition.urlFilter}`);
+        assert.ok(!anchor.condition.domainType || anchor.condition.domainType === rule.condition.domainType, where);
+        assert.ok(!rule.condition.resourceTypes?.includes('main_frame'), where);
+        if (anchor.condition.resourceTypes) assert.ok(subsetOf(rule.condition.resourceTypes, anchor.condition.resourceTypes), where);
+        assert.ok(subsetOf(rule.condition.initiatorDomains, anchor.condition.initiatorDomains), where);
+        for (const field of ['requestDomains', 'excludedRequestDomains', 'requestMethods', 'excludedRequestMethods', 'responseHeaders']) {
+          assert.equal(anchor.condition[field], undefined, `${where}: a block limited by ${field} is not stood on`);
+        }
+      }
+    }
+  }
+
+  const totals = reportUnshippedRedirectRules(join.candidates);
+  assert.equal(totals.emitted + totals.skipped, join.candidates.length);
+  assert.ok(candidates >= 60, `host-anchored redirect-rule filters in the snapshots: ${candidates}`);
+  // A floor and a ceiling: the join must find the third-party ad hosts the
+  // lists plainly block, and must not start emitting what nothing covers.
+  assert.ok(totals.emitted >= 30, `emitted ${totals.emitted} of ${candidates}`);
+  assert.ok(candidates - totals.emitted >= 20, `left skipped: ${candidates - totals.emitted} of ${candidates}`);
+  assert.ok(tiedRules >= totals.emitted, 'each emitted filter added at least one rule');
+
+  // The site-wide form is untouched by this: still skipped at parse time.
+  const siteWide = shipped.flatMap((entry) => entry.parsed.skippedRecords)
+    .filter((record) => /^redirect-rule-unsupported/.test(record.reason) && /^\*?\$/.test(record.line));
+  assert.ok(siteWide.length > 300, `site-wide redirect-rule filters still skipped: ${siteWide.length}`);
 });

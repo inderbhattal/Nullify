@@ -80,6 +80,7 @@ import {
   resolveRedirectResource,
 } from '../src/shared/redirect-resources.js';
 import { cancellationCondition, isMatchAllPattern } from './redirect-exceptions.mjs';
+import { buildBlockIndex, joinRedirectRule } from './redirect-rule-join.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const RULES_DIR = path.resolve(__dirname, '../rules');
@@ -734,7 +735,19 @@ function parseLine(line) {
   // request; on its own it does nothing. DNR cannot express that
   // conditionality, and the previous conversion emitted an unconditional
   // redirect — rewriting requests that nothing would have blocked.
+  //
+  // What the other filters block is known at build time, though. The
+  // host-anchored form is handed to the build, which emits it as a redirect
+  // only where a shipped block rule covers the same URL
+  // (scripts/redirect-rule-join.mjs); on its own it still compiles to
+  // nothing. The site-wide form (`*$script,redirect-rule=…,domain=…`) asks
+  // for a stand-in for whatever is blocked on a site, and stays skipped.
+  // (With `$badfilter` the line is a directive that cancels such a filter;
+  // the build resolves those in the same pass.)
   if (options.redirectRule !== null) {
+    if (pattern.startsWith('||')) {
+      return { type: 'redirect-rule', pattern, options, exception: false };
+    }
     return skip('redirect-rule-unsupported: uBO applies redirect-rule= only when another filter blocks; DNR cannot express the conditionality, so emitting an unconditional redirect over-applies');
   }
 
@@ -1877,7 +1890,9 @@ function convertNetworkFilter(parsed, conversionOptions = {}) {
           condition: rule.condition,
           pattern,
           resourceName: redirectResource.name,
-          important: options.important,
+          // A joined `$redirect-rule=` takes its band from the block it
+          // stands on and carries its own `$important` separately.
+          important: options.redirectImportant ?? options.important,
         }, redirectException);
         if (!condition) continue;
         redirectException.matches += 1;
@@ -2096,6 +2111,10 @@ function parseFilterList(text) {
   // every list is parsed (`resolveRedirectExceptions`). Until then they are
   // neither rules nor skips.
   const redirectExceptions = [];
+  // Host-anchored `$redirect-rule=` lines, with their text: each becomes a
+  // redirect only if a block rule that ships — in any list — covers it, so
+  // the build resolves them once every list's rules are final.
+  const redirectRuleCandidates = [];
   const skippedRecords = []; // [{ reason, line }]
 
   for (const line of text.split('\n')) {
@@ -2111,6 +2130,8 @@ function parseFilterList(text) {
       networkRules.push(parsed);
     } else if (parsed.type === 'redirect-exception') {
       redirectExceptions.push({ parsed, line: line.trim() });
+    } else if (parsed.type === 'redirect-rule') {
+      redirectRuleCandidates.push({ parsed, line: line.trim() });
     } else if (parsed.type === 'cosmetic-scope-exception') {
       if (parsed.scopes.includes('generichide') || parsed.scopes.includes('elemhide')) {
         genericCosmeticExceptionDomains.push(...parsed.domains);
@@ -2150,8 +2171,107 @@ function parseFilterList(text) {
     scriptletRules,
     scriptletExceptions,
     redirectExceptions,
+    redirectRuleCandidates,
     skippedRecords,
   };
+}
+
+/**
+ * Resolve every list's host-anchored `$redirect-rule=` lines against the
+ * block rules the corpus ships (scripts/redirect-rule-join.mjs).
+ *
+ * Nothing is added to any list here. A filter that some block rule covers is
+ * recorded AGAINST that block rule, and `buildDNRRules` emits it directly
+ * after the rule, in the rule's own list: a ruleset file can be switched off
+ * at run time, and the redirect must go when the block it stands on goes.
+ * A filter no block covers goes to its list's skip log now; one whose joins
+ * all fail to ship is logged by `reportUnshippedRedirectRules` afterwards.
+ *
+ * @param {Array<{ parsed: object, networkRules: object[] }>} lists  one entry
+ *   per list, `networkRules` being what the list ships (after `$badfilter`
+ *   suppression and truncation).
+ * @returns {{ joined: Map<object, Array<{ rule: object, candidate: object }>>,
+ *             candidates: Array<{ line: string, source: object, shipped: number }>,
+ *             skipped: number }}
+ *   `joined` maps a parsed block rule to the `$redirect=` filters that stand
+ *   on it — pass it to `buildDNRRules` as `joinedRedirects`. `candidates` has
+ *   one record per joined filter; `shipped` counts the DNR rules it became.
+ *   `skipped` counts the filters that were not joined, and logged here.
+ */
+function resolveRedirectRuleCandidates(lists) {
+  const keyOf = (parsed) => `${canonicalNetworkKey(parsed)}\n${parsed.options.redirectRule}`;
+
+  // `X$badfilter` cancels the filter X wherever it is written, as it does for
+  // every other network filter. The directive itself is never a candidate.
+  const cancelledBy = new Map(); // key → the lists holding a directive for it
+  for (const entry of lists) {
+    for (const { parsed } of entry.parsed.redirectRuleCandidates ?? []) {
+      if (!parsed.options.badfilter) continue;
+      const key = keyOf(parsed);
+      if (!cancelledBy.has(key)) cancelledBy.set(key, new Set());
+      cancelledBy.get(key).add(entry);
+    }
+  }
+
+  const asked = lists.flatMap((entry) => (entry.parsed.redirectRuleCandidates ?? []).map(({ parsed }) => parsed));
+  const index = buildBlockIndex(lists.flatMap((entry) => entry.networkRules), asked);
+  const joined = new Map();
+  const candidates = [];
+  let skipped = 0;
+  for (const entry of lists) {
+    for (const { parsed, line } of entry.parsed.redirectRuleCandidates ?? []) {
+      if (parsed.options.badfilter) continue;
+      const cancelling = cancelledBy.get(keyOf(parsed));
+      if (cancelling) {
+        entry.parsed.skippedRecords.push({
+          reason: cancelling.has(entry)
+            ? 'badfilter-suppressed: cancelled by a matching $badfilter rule in this list'
+            : 'badfilter-suppressed-cross-list: cancelled by a matching $badfilter rule in another shipped list',
+          line,
+        });
+        skipped += 1;
+        continue;
+      }
+      const result = joinRedirectRule(index, parsed);
+      if (result.skip) {
+        entry.parsed.skippedRecords.push({ reason: result.skip, line });
+        skipped += 1;
+        continue;
+      }
+      const candidate = { line, source: entry.parsed, shipped: 0 };
+      candidates.push(candidate);
+      for (const { block, rule } of result.joins) {
+        if (!joined.has(block)) joined.set(block, []);
+        joined.get(block).push({ rule, candidate });
+      }
+    }
+  }
+  return { joined, candidates, skipped };
+}
+
+/**
+ * Close the books on `resolveRedirectRuleCandidates` once every list is
+ * compiled: a filter that was joined to a block but became no DNR rule — the
+ * block did not convert, or the redirect did not — is logged in its own list.
+ *
+ * @returns {{ emitted: number, skipped: number }} joined filters that ship,
+ *   and joined filters that do not.
+ */
+function reportUnshippedRedirectRules(candidates) {
+  let emitted = 0;
+  let skipped = 0;
+  for (const candidate of candidates) {
+    if (candidate.shipped > 0) {
+      emitted += 1;
+      continue;
+    }
+    skipped += 1;
+    candidate.source.skippedRecords.push({
+      reason: 'redirect-rule-not-shipped: a block rule covers this URL, but that block or the redirect itself did not convert to a DNR rule',
+      line: candidate.line,
+    });
+  }
+  return { emitted, skipped };
 }
 
 /**
@@ -2226,53 +2346,117 @@ function orderRulesForSharding(dnrRules) {
 /**
  * Convert parsed network rules to DNR rules, deduplicate, and return.
  * Populates `droppedRecords` with every rejection + dedup drop.
+ *
+ * `conversionOptions.joinedRedirects` (see `resolveRedirectRuleCandidates`)
+ * maps a parsed block rule to the `$redirect-rule=` filters that stand on
+ * it. Their rules are emitted directly after the block's own — and only if
+ * the block did become a rule here — and are returned in `tied`: rules that
+ * must stay in the same file as the rule before them (`sliceIntoShards`).
+ * A tied rule is deduplicated against the others behind the same block and
+ * against nothing else: a look-alike elsewhere in the list may end up in a
+ * different file, and each has to be present where its own file is enabled.
  */
 function buildDNRRules(networkRules, conversionOptions = {}) {
   const dnrRules = [];
   const seen = new Set();
   const droppedRecords = [];
+  const tied = new Set();
+  const joinedRedirects = conversionOptions.joinedRedirects;
 
   const prevSink = _currentDropSink;
   _currentDropSink = droppedRecords;
 
+  /**
+   * Convert one filter and keep what `seenKeys` has not seen; returns the
+   * rules kept, and how many were duplicates.
+   */
+  const emit = (parsed, seenKeys = seen) => {
+    const kept = [];
+    let duplicates = 0;
+    for (const rule of networkFilterToDNRRules(parsed, conversionOptions)) {
+      // The key must include priority and the FULL action payload. Keying on
+      // action.type alone collapsed `$removeparam=utm_source` with
+      // `$removeparam=utm_medium` (both `redirect`), so only the first
+      // parameter was ever stripped; omitting priority collapsed `||y.com^`
+      // with `||y.com^$important`, silently discarding the important flag.
+      const key = JSON.stringify({
+        uf: rule.condition.urlFilter || rule.condition.regexFilter,
+        rt: rule.condition.resourceTypes,
+        et: rule.condition.excludedResourceTypes,
+        id: rule.condition.initiatorDomains,
+        eid: rule.condition.excludedInitiatorDomains,
+        rd: rule.condition.requestDomains,
+        xrd: rule.condition.excludedRequestDomains,
+        rm: rule.condition.requestMethods,
+        xrm: rule.condition.excludedRequestMethods,
+        rh: rule.condition.responseHeaders,
+        dt: rule.condition.domainType,
+        cs: rule.condition.isUrlFilterCaseSensitive,
+        p: rule.priority,
+        a: rule.action,
+      });
+      if (seenKeys.has(key)) {
+        droppedRecords.push({ reason: 'dedup: duplicate of another DNR rule (same condition+priority+action)', pattern: parsed.pattern });
+        duplicates += 1;
+        continue;
+      }
+      seenKeys.add(key);
+
+      dnrRules.push(rule);
+      kept.push(rule);
+    }
+    return { kept, duplicates };
+  };
+
   try {
     for (const parsed of networkRules) {
-      for (const rule of networkFilterToDNRRules(parsed, conversionOptions)) {
-        // The key must include priority and the FULL action payload. Keying on
-        // action.type alone collapsed `$removeparam=utm_source` with
-        // `$removeparam=utm_medium` (both `redirect`), so only the first
-        // parameter was ever stripped; omitting priority collapsed `||y.com^`
-        // with `||y.com^$important`, silently discarding the important flag.
-        const key = JSON.stringify({
-          uf: rule.condition.urlFilter || rule.condition.regexFilter,
-          rt: rule.condition.resourceTypes,
-          et: rule.condition.excludedResourceTypes,
-          id: rule.condition.initiatorDomains,
-          eid: rule.condition.excludedInitiatorDomains,
-          rd: rule.condition.requestDomains,
-          xrd: rule.condition.excludedRequestDomains,
-          rm: rule.condition.requestMethods,
-          xrm: rule.condition.excludedRequestMethods,
-          rh: rule.condition.responseHeaders,
-          dt: rule.condition.domainType,
-          cs: rule.condition.isUrlFilterCaseSensitive,
-          p: rule.priority,
-          a: rule.action,
-        });
-        if (seen.has(key)) {
-          droppedRecords.push({ reason: 'dedup: duplicate of another DNR rule (same condition+priority+action)', pattern: parsed.pattern });
-          continue;
-        }
-        seen.add(key);
-
-        dnrRules.push(rule);
+      const own = emit(parsed).kept;
+      const standingOn = joinedRedirects?.get(parsed);
+      // A block that was dropped, or was a duplicate of one emitted earlier
+      // (possibly into an earlier file), is not here to stand on. The twin
+      // of a duplicate covers the same URLs and carries its own join.
+      if (!standingOn || !own.some((rule) => rule.action.type === 'block')) continue;
+      const behindThisBlock = new Set();
+      for (const { rule: redirectFilter, candidate } of standingOn) {
+        const { kept, duplicates } = emit(redirectFilter, behindThisBlock);
+        for (const rule of kept) tied.add(rule);
+        // A duplicate here is the same rule behind the same block: shipped.
+        candidate.shipped += kept.length + duplicates;
       }
     }
   } finally {
     _currentDropSink = prevSink;
   }
 
-  return { dnrRules, droppedRecords };
+  return { dnrRules, droppedRecords, tied };
+}
+
+/**
+ * Cut one list's ordered rules into its ruleset files: `parts` of them, at
+ * most `max` rules each, never opening a file with a rule in `tied`.
+ *
+ * Each file is a ruleset Chrome enables on its own — the manifest ships only
+ * the first shard of the large lists enabled, and the budget fallback stops
+ * wherever the static-rule allowance runs out. A redirect that stands on a
+ * block rule (`buildDNRRules`) must therefore be in that rule's file, so a
+ * cut that would separate them is made before the block instead.
+ *
+ * @returns {{ shards: object[][], overflow: number }}  `overflow` is the
+ *   number of rules left over after the last file.
+ */
+function sliceIntoShards(rules, parts, max, tied = new Set()) {
+  const shards = [];
+  let start = 0;
+  for (let i = 0; i < parts; i++) {
+    const limit = Math.min(start + max, rules.length);
+    let end = limit;
+    while (end > start && end < rules.length && tied.has(rules[end])) end -= 1;
+    // A run of tied rules longer than a file cannot be kept whole.
+    if (end === start) end = limit;
+    shards.push(rules.slice(start, end));
+    start = end;
+  }
+  return { shards, overflow: rules.length - start };
 }
 
 function buildSourceBundleFallback(parsed) {
@@ -3299,8 +3483,13 @@ async function buildFromVendoredLists(stagingDir) {
   const skipLogs = [];
 
   // -------------------------------------------------------------------------
-  // Phase 2 — suppress corpus-wide, then compile each list.
+  // Phase 2 — settle what each list ships: suppress corpus-wide, then trim.
+  //
+  // For every list before any is converted, because a `$redirect-rule=`
+  // filter is resolved against the block rules that ship in ANY list, and
+  // that set has to be final first.
   // -------------------------------------------------------------------------
+  const shipped = [];
   for (const { list, text, parsed } of loadedLists) {
     try {
       const config = LIST_CONFIG[list.id] || { parts: 1, totalLimit: MAX_PER_FILE };
@@ -3319,19 +3508,6 @@ async function buildFromVendoredLists(stagingDir) {
         log(`   🚫 ${list.id}: ${crossListSuppressed.length} rules cancelled by another list's $badfilter`);
       }
       let networkRules = unsuppressed;
-      let sourceBundle = null;
-      if (rustSourceParserReady) {
-        try {
-          sourceBundle = parseFilterSourceWithRust(text);
-        } catch (err) {
-          console.warn(`   ⚠️  Rust parse_filter_source failed for ${list.id} (${err.message}); using JS fallback.`);
-        }
-      }
-      if (!sourceBundle) sourceBundle = buildSourceBundleFallback(parsed);
-      sourceBundle = mergeParsedCosmeticScopeExceptions(sourceBundle, parsed);
-      sourceBundle = pruneDeniedCosmeticSelectors(sourceBundle);
-      // §4.5: when this snapshot was taken, for the SW's freshness model.
-      sourceBundle.generatedAt = generatedAtFor(list.id);
 
       // Clamp the configured limit to what the shards can physically hold —
       // a totalLimit above parts*MAX_PER_FILE used to let up to 5,000 rules
@@ -3350,9 +3526,44 @@ async function buildFromVendoredLists(stagingDir) {
         log(`   ✂️  Smart selection: ${networkRules.length} rules kept (${truncatedCount} trimmed by smartTruncate)`);
       }
 
-      const { dnrRules, droppedRecords } = buildDNRRules(networkRules, {
+      shipped.push({ list, text, parsed, config, networkRules, truncatedCount });
+    } catch (err) {
+      failures.push(list.id);
+      console.error(`❌ Failed to process ${list.id}: ${err.message}`);
+    }
+  }
+
+  if (failures.length > 0) {
+    throw new Error(`Failed to compile filter lists: ${failures.join(', ')}`);
+  }
+
+  // Which host-anchored `$redirect-rule=` filters have a shipped block rule
+  // behind them, and which rule: each is compiled directly after that rule.
+  const redirectRules = resolveRedirectRuleCandidates(shipped);
+
+  // -------------------------------------------------------------------------
+  // Phase 3 — compile each list.
+  // -------------------------------------------------------------------------
+  for (const { list, text, parsed, config, networkRules, truncatedCount } of shipped) {
+    try {
+      let sourceBundle = null;
+      if (rustSourceParserReady) {
+        try {
+          sourceBundle = parseFilterSourceWithRust(text);
+        } catch (err) {
+          console.warn(`   ⚠️  Rust parse_filter_source failed for ${list.id} (${err.message}); using JS fallback.`);
+        }
+      }
+      if (!sourceBundle) sourceBundle = buildSourceBundleFallback(parsed);
+      sourceBundle = mergeParsedCosmeticScopeExceptions(sourceBundle, parsed);
+      sourceBundle = pruneDeniedCosmeticSelectors(sourceBundle);
+      // §4.5: when this snapshot was taken, for the SW's freshness model.
+      sourceBundle.generatedAt = generatedAtFor(list.id);
+
+      const { dnrRules, droppedRecords, tied } = buildDNRRules(networkRules, {
         coverDocuments: SECURITY_LIST_IDS.has(list.id),
         redirectExceptions,
+        joinedRedirects: redirectRules.joined,
       });
 
       // A security list that cannot block a navigation is not doing its job.
@@ -3369,13 +3580,16 @@ async function buildFromVendoredLists(stagingDir) {
       }
 
       // Split and stage rules for a single final write. Exceptions first —
-      // see orderRulesForSharding.
+      // see orderRulesForSharding — and a redirect that stands on a block
+      // rule in that rule's file — see sliceIntoShards.
       const shardable = orderRulesForSharding(dnrRules);
+      const { shards, overflow: capacityOverflow } = sliceIntoShards(shardable, config.parts || 1, MAX_PER_FILE, tied);
 
       // Belt and braces for §5.47: anything beyond shard capacity would
       // vanish at the writer, so record it rather than losing it silently.
-      // (Unreachable while the pre-conversion clamp above holds.)
-      const capacityOverflow = Math.max(0, shardable.length - (config.parts || 1) * MAX_PER_FILE);
+      // (The pre-conversion clamp counts filters. A list at its limit can
+      // still land here: a `$redirect=` filter converts to more than one
+      // rule, and a joined `$redirect-rule=` adds rules after the clamp.)
       if (capacityOverflow > 0) {
         console.warn(`   ⚠️  ${list.id}: ${capacityOverflow} rules exceed shard capacity and will be dropped`);
       }
@@ -3389,7 +3603,7 @@ async function buildFromVendoredLists(stagingDir) {
       });
 
       for (let i = 0; i < config.parts; i++) {
-        const chunk = shardable.slice(i * MAX_PER_FILE, (i + 1) * MAX_PER_FILE);
+        const chunk = shards[i] ?? [];
         const suffix = i === 0 ? '' : `_${i + 1}`;
         rulesetOutputs[`${list.id}${suffix}.json`] = chunk;
         log(`✅ ${list.id}${suffix}.json — ${chunk.length} DNR rules staged`);
@@ -3423,6 +3637,8 @@ async function buildFromVendoredLists(stagingDir) {
 
   const unmatchedExceptions = reportUnmatchedRedirectExceptions(redirectExceptions);
   log(`↩️  redirect exceptions: ${redirectExceptions.length - unmatchedExceptions} applied, ${unmatchedExceptions} matched no shipped redirect\n`);
+  const joinedRedirectRules = reportUnshippedRedirectRules(redirectRules.candidates);
+  log(`↪️  $redirect-rule= (host-anchored): ${joinedRedirectRules.emitted} of ${redirectRules.candidates.length + redirectRules.skipped} emitted, each next to a shipped block that covers it; ${redirectRules.skipped} have no such block, ${joinedRedirectRules.skipped} did not convert\n`);
   for (const { listId, parseSkips, dnrDrops, truncatedCount, capacityOverflow } of skipLogs) {
     writeSkipLog(listId, {
       parseSkips,
@@ -3467,6 +3683,9 @@ export {
   prepareRedirectException,
   resolveRedirectExceptions,
   reportUnmatchedRedirectExceptions,
+  resolveRedirectRuleCandidates,
+  reportUnshippedRedirectRules,
+  sliceIntoShards,
   MAX_INLINE_REDIRECT_BYTES,
   RANKED_REDIRECT_STEP,
   buildSourceBundleFallback,

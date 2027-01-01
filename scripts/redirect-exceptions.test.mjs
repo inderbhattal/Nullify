@@ -83,6 +83,41 @@ const rule = (condition = {}, over = {}) => ({
   ...over,
 });
 
+test('patternCovers, strict: every URL the second pattern matches, not just the shortest one', () => {
+  const strict = (a, b) => patternCovers(a, b, { strict: true });
+  // The same text, a parent host, a path prefix: all of it is covered.
+  assert.equal(strict('||example.com/a.js', '||example.com/a.js'), true);
+  assert.equal(strict('||example.com^', '||example.com^'), true);
+  assert.equal(strict('||example.com^', '||cdn.example.com/lib/ads.js'), true);
+  assert.equal(strict('||example.com/lib/', '||example.com/lib/ads.js'), true);
+  assert.equal(strict('||example.com/ads', '||example.com/ads^'), true, 'the wider one covers the narrower');
+  assert.equal(strict('||example.com/*.js', '||example.com/*/ads.js'), true);
+
+  // A pattern with no end matches every continuation of itself. One that
+  // ends in a separator does not: `/ads^` lets `/adserver.js` through.
+  assert.equal(strict('||example.com/ads^', '||example.com/ads'), false);
+  assert.equal(strict('||example.com/a.js^', '||example.com/a.js'), false, '`/a.json` is matched by the second only');
+  assert.equal(strict('||example.com/ads^', '||example.com/adserver.js'), false);
+  assert.equal(strict('||example.com/a.js|', '||example.com/a.js'), false, 'an end anchor covers one URL');
+  // A separator stands for more than a slash: `||host^` matches `host:8080/`
+  // and `/ads^` matches `/ads?x=1`, which a pattern spelling out `/` does not.
+  assert.equal(strict('||example.com/', '||example.com^'), false);
+  assert.equal(strict('||example.com/ads/', '||example.com/ads^'), false);
+  assert.equal(strict('||example.com^', '||example.com/'), true);
+  // …which the lenient comparison, written for exceptions, treats as the same filter.
+  assert.equal(patternCovers('||example.com/a.js^', '||example.com/a.js'), true);
+  assert.equal(patternCovers('||example.com/ads^', '||example.com/adserver.js'), true);
+
+  // An end-anchored second pattern matches one URL; that one is enough.
+  assert.equal(strict('||example.com/a.js^', '||example.com/a.js|'), true);
+  assert.equal(strict('||example.com/a.js', '||example.com/a.js|'), true);
+
+  assert.equal(strict('||example.com/lib/ads.js', '||example.com/lib/'), false);
+  assert.equal(strict('||other.example^', '||example.com^'), false);
+  assert.equal(strict('*', '||example.com^'), true);
+  assert.equal(strict('||example.com^', '*'), false);
+});
+
 test('the overlap of a site-scoped exception and an unscoped redirect is the redirect, on that site', () => {
   const condition = cancellationCondition(rule(), exception({ types: ['script'], initiatorDomains: ['site.example'] }));
   assert.deepEqual(condition, {

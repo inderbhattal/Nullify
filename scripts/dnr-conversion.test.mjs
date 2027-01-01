@@ -971,10 +971,30 @@ test('5.6 (didn\'t re-break): a blocking $document rule is still a main_frame bl
 // redirect= / redirect-rule= (§5.42)
 // ---------------------------------------------------------------------------
 
-test('redirect-rule= is skipped — uBO applies it only when another filter blocks', () => {
-  const parsed = parseLine('||ads.example.com^$image,redirect-rule=1x1.gif');
-  assert.equal(parsed.skip, true);
-  assert.match(parsed.reason || '', /redirect-rule/);
+test('redirect-rule= never converts by itself — uBO applies it only when another filter blocks', () => {
+  // The host-anchored form is a candidate: the build emits it where a shipped
+  // block rule covers the same URL (scripts/redirect-rule-join.mjs). Parsed
+  // alone, with no corpus to look in, it is not a network rule and ships
+  // nothing.
+  const anchored = parseLine('||ads.example.com^$image,redirect-rule=1x1.gif');
+  assert.equal(anchored.type, 'redirect-rule');
+  assert.equal(anchored.options.redirectRule, '1x1.gif');
+  assert.equal(anchored.options.redirect, null);
+  assert.equal(networkFilterToDNR(anchored), null);
+  assert.deepEqual(networkFilterToDNRRules(anchored), []);
+  assert.deepEqual(buildDNRRules([anchored]).dnrRules, [], 'not even when handed straight to the converter');
+
+  // Every other form is still refused where it is parsed.
+  for (const line of [
+    '*$script,redirect-rule=noopjs,domain=site.example',
+    '$script,redirect-rule=noopjs,domain=site.example',
+    '/ads/banner.$image,redirect-rule=1x1.gif',
+    '*.svg#$image,redirect-rule=1x1.gif',
+  ]) {
+    const parsed = parseLine(line);
+    assert.equal(parsed.skip, true, line);
+    assert.match(parsed.reason || '', /^redirect-rule-unsupported:/, line);
+  }
 });
 
 test('$redirect= outranks a co-matching plain block but not an allow', () => {

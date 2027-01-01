@@ -40,17 +40,19 @@ export const isMatchAllPattern = (pattern) => pattern === '' || pattern === '*';
  * An ABP network pattern as a RegExp over a lower-cased URL, or null for a
  * `/regex/` literal. A trailing `^` or `*` is dropped first: for the question
  * asked here ("does A match what B matches") `…/gpt.js^` and `…/gpt.js` are
- * the same filter.
+ * the same filter. `strict` keeps the trailing `^`, for a caller to whom
+ * they are not.
  */
 const regExpCache = new Map();
-function patternToRegExp(pattern) {
-  if (!regExpCache.has(pattern)) regExpCache.set(pattern, compilePattern(pattern));
-  return regExpCache.get(pattern);
+function patternToRegExp(pattern, strict = false) {
+  const key = `${strict ? 's' : 'l'}${pattern}`;
+  if (!regExpCache.has(key)) regExpCache.set(key, compilePattern(pattern, strict));
+  return regExpCache.get(key);
 }
 
-function compilePattern(pattern) {
+function compilePattern(pattern, strict) {
   if (isRegexPattern(pattern)) return null;
-  let body = pattern.toLowerCase().replace(/[\^*]+$/, '');
+  let body = pattern.toLowerCase().replace(strict ? /\*+$/ : /[\^*]+$/, '');
   let prefix = '';
   let suffix = '';
   if (body.startsWith('||')) {
@@ -83,23 +85,50 @@ function sampleUrls(pattern) {
   return sampleCache.get(pattern);
 }
 
+/** One URL `pattern` matches: `*` standing for `wildcard`, `^` for `separator`. */
+function fillPattern(pattern, wildcard, separator) {
+  let body = pattern.toLowerCase().replace(/\|$/, '');
+  let url;
+  if (body.startsWith('||')) {
+    url = `https://${body.slice(2)}`;
+  } else if (body.startsWith('|')) {
+    url = body.slice(1);
+  } else {
+    // A plain substring can sit anywhere, on any host.
+    body = body.startsWith('/') ? body : `/${body}`;
+    url = `https://unrelated.invalid${body}`;
+  }
+  return url.replaceAll('*', wildcard).replaceAll('^', separator);
+}
+
 function buildSampleUrls(pattern) {
   if (isRegexPattern(pattern) || isMatchAllPattern(pattern)) return null;
-  const fill = (wildcard) => {
-    let body = pattern.toLowerCase().replace(/\|$/, '');
-    let url;
-    if (body.startsWith('||')) {
-      url = `https://${body.slice(2)}`;
-    } else if (body.startsWith('|')) {
-      url = body.slice(1);
-    } else {
-      // A plain substring can sit anywhere, on any host.
-      body = body.startsWith('/') ? body : `/${body}`;
-      url = `https://unrelated.invalid${body}`;
-    }
-    return url.replaceAll('*', wildcard).replaceAll('^', '/');
-  };
+  const fill = (wildcard) => fillPattern(pattern, wildcard, '/');
   return pattern.includes('*') ? [fill('aa'), fill('zz9')] : [fill('')];
+}
+
+/**
+ * The strict question: does `re` match EVERY URL `pattern` matches? Still
+ * answered from samples, but from the ones that tell patterns apart at their
+ * edges: each separator as a slash and as a `?`, a trailing separator as the
+ * end of the URL too, and — unless the pattern is anchored at its end — each
+ * of those again with more URL after it, since a pattern that does not end
+ * the URL matches every continuation of what it matched.
+ */
+function matchesAllOf(re, pattern) {
+  if (isRegexPattern(pattern) || isMatchAllPattern(pattern)) return false;
+  const text = pattern.replace(/\*+$/, '');
+  const open = !text.endsWith('|');
+  const wildcards = text.includes('*') ? ['aa', 'zz9'] : [''];
+  for (const wildcard of wildcards) {
+    for (const separator of ['/', '?']) {
+      const url = fillPattern(text, wildcard, separator);
+      if (!re.test(url)) return false;
+      if (open && !re.test(`${url}q7`)) return false;
+    }
+    if (text.endsWith('^') && !re.test(fillPattern(text.slice(0, -1), wildcard, '/'))) return false;
+  }
+  return true;
 }
 
 /**
@@ -109,15 +138,23 @@ function buildSampleUrls(pattern) {
  *  - `a` matches everything;
  *  - the two are the same text (trailing `^`/`*` aside);
  *  - `a`, as a regular expression, matches the URLs `b` is built around.
+ *
+ * That treats `…/ads^` and `…/ads` as one filter, which suits an exception:
+ * taking it a little wide leaves a request blocked. `strict` is for a caller
+ * that must not be wide — one about to rewrite whatever `b` matches on the
+ * strength of `a` blocking it. There a trailing `^` counts, and `a` has to
+ * match what `b` matches at its edges as well (see `matchesAllOf`).
  */
-export function patternCovers(a, b) {
+export function patternCovers(a, b, { strict = false } = {}) {
   if (isMatchAllPattern(a)) return true;
   if (isMatchAllPattern(b)) return false;
-  const trim = (p) => p.toLowerCase().replace(/[\^*]+$/, '');
+  const trim = (p) => p.toLowerCase().replace(strict ? /\*+$/ : /[\^*]+$/, '');
   if (trim(a) === trim(b)) return true;
-  const re = patternToRegExp(a);
+  const re = patternToRegExp(a, strict);
+  if (!re) return false;
+  if (strict) return matchesAllOf(re, b.toLowerCase());
   const samples = sampleUrls(b);
-  if (!re || !samples) return false;
+  if (!samples) return false;
   return samples.every((url) => re.test(url));
 }
 

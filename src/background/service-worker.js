@@ -3791,10 +3791,6 @@ async function _applyUserFiltersNow(filtersText, { appendedLine } = {}) {
 
   await setStorage(StorageKeys.USER_COSMETIC_RULES, cosmeticRules);
   await setStorage(StorageKeys.USER_SCRIPTLET_RULES, userScriptlets);
-  // `docStartScriptlets` — the user's table is put on record as behind their
-  // rules before the applied marker is written (an apply cut short here is
-  // applied again); compiling it is started and not waited for.
-  await rebuildScriptletTables({ userOnly: true });
 
   // CRITICAL: Clear memory caches so the next page load picks up the new rules immediately
   domainRulesCache.clear();
@@ -3816,6 +3812,14 @@ async function _applyUserFiltersNow(filtersText, { appendedLine } = {}) {
   if (splitIsStale && (await db.hasFilterSources().catch(() => false))) {
     await queueActiveIndexRebuild();
   }
+
+  // `docStartScriptlets` — the user's table is put on record as behind their
+  // rules; compiling it is started and not waited for. This can reject (the
+  // record could not be written), so it stands after everything that must
+  // happen once the new rules are stored, the cache clears above among them,
+  // and only the applied marker stands behind it: an apply cut short here is
+  // applied again.
+  await rebuildScriptletTables({ userOnly: true });
 
   // §4.15 — the marker is written LAST, after every piece of state it
   // certifies. It is the sole guard that lets startup skip the re-apply, so a

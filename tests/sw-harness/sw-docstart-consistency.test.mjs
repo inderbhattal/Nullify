@@ -545,3 +545,31 @@ test('a rules change that cannot be put on record fails the index rebuild inside
   assert.equal(hooks.getDocStartRecord().src, stampOf(chrome).src, 'and the tables were compiled against it');
   done(loaded);
 });
+
+test('a user-filter apply whose table note fails still drops the caches that hold the old rules', async () => {
+  const loaded = await life(null, FLAG_ON);
+  const { chrome, hooks } = loaded;
+  assert.equal(hooks.getDocStartRecord().tables, true);
+  await getInitData(chrome); // a page on example.com has been served: its rules are cached
+  assert.equal(hooks.hasCachedDomainRules('example.com'), true);
+
+  hooks.setCompileUserFiltersOverrideForTest(() => ({
+    dnrRules: [],
+    cosmeticRules: { generic: [], domainSpecific: { 'example.com': ['.new-ad'] } },
+    scriptletRules: RULES,
+  }));
+  const text = 'example.com##.new-ad';
+  const fired = chrome.storage.local._failNextWrite((keys) => keys.includes('docStartRegistered'));
+  const outcome = await hooks.setAndApplyUserFilters(text).then((value) => value, (err) => ({ error: err }));
+  assert.equal(fired(), true);
+  assert.ok(outcome.error, 'the apply says it did not finish');
+
+  const stored = await chrome.storage.local.get(['userCosmeticRules', 'userFiltersApplied']);
+  assert.deepEqual(stored.userCosmeticRules.domainSpecific, { 'example.com': ['.new-ad'] }, 'the new rules are stored');
+  assert.equal(hooks.hasCachedDomainRules('example.com'), false, 'so nothing may go on serving the old ones');
+  assert.notEqual(stored.userFiltersApplied, text, 'only the marker stays behind: the next start applies again');
+
+  hooks.setCompileUserFiltersOverrideForTest(null);
+  await hooks.whenScriptletRegistrationSettled();
+  done(loaded);
+});

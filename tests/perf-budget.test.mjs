@@ -361,6 +361,64 @@ for (const [mode, flags] of Object.entries(REQUEST_MODES)) {
 }
 
 // ---------------------------------------------------------------------------
+// Applying the user's filters
+// ---------------------------------------------------------------------------
+
+// Two hundred lines, a hundred of them network rules, saved over a hundred
+// rules that were live: what the options page's Save and every picker save
+// cost in writes of dynamic rules.
+const USER_FILTER_MODES = {
+  // A removal, then an add for every fifty rules.
+  'flag-unset': null,
+  // One call, which Chrome applies whole or not at all.
+  userFiltersOneUpdate: { userFiltersOneUpdate: true },
+};
+const USER_FILTER_BUDGETS = {
+  'flag-unset': {
+    'user-filters-200.dnr.updateDynamicRules': { recorded: 3 },
+    'user-filters-200.chrome-calls': { recorded: 10 },
+    'user-filters-cosmetic-only.dnr.updateDynamicRules': { recorded: 1 },
+  },
+  userFiltersOneUpdate: {
+    'user-filters-200.dnr.updateDynamicRules': { recorded: 1 },
+    'user-filters-200.chrome-calls': { recorded: 8 },
+    'user-filters-cosmetic-only.dnr.updateDynamicRules': { recorded: 0 },
+  },
+};
+
+for (const [mode, flags] of Object.entries(USER_FILTER_MODES)) {
+  test(`budget, ${mode}: Chrome calls to apply two hundred lines of user filters`, async (t) => {
+    const w = await bootWorker(ROOT, { flags, sources: samplePackagedSources() });
+    await settle(20);
+    const lines = [];
+    for (let i = 0; i < 100; i++) lines.push(`||ads-${i}.example.net^`);
+    for (let i = 0; i < 80; i++) lines.push(`site-${i}.example##.promo-${i}`);
+    for (let i = 0; i < 20; i++) lines.push(`site-${i}.example##+js(aopr, adsBlocked${i})`);
+    const text = lines.join('\n');
+    await w.hooks.setAndApplyUserFilters(`${text}\n! before`);
+    await w.hooks.whenScriptletRegistrationSettled?.();
+    w.chrome.calls.clear();
+    await w.hooks.setAndApplyUserFilters(`${text}\n! after`);
+    await w.hooks.whenScriptletRegistrationSettled?.();
+    const by = tally(w.chrome.calls);
+    const measured = {
+      'user-filters-200.dnr.updateDynamicRules': { value: by['dnr.updateDynamicRules'] || 0 },
+      'user-filters-200.chrome-calls': { value: Object.values(by).reduce((a, b) => a + b, 0), detail: by },
+    };
+
+    // A user with no network line at all: every picker save is one of these.
+    const bare = await bootWorker(ROOT, { flags, sources: samplePackagedSources() });
+    await settle(20);
+    bare.chrome.calls.clear();
+    await bare.hooks.setAndApplyUserFilters('site.example##.promo');
+    measured['user-filters-cosmetic-only.dnr.updateDynamicRules'] = { value: tally(bare.chrome.calls)['dnr.updateDynamicRules'] || 0 };
+
+    check(t, measured, USER_FILTER_BUDGETS[mode]);
+    for (const worker of [w, bare]) { worker.hooks.cancelPendingStatsPersistForTest(); worker.teardown(); }
+  });
+}
+
+// ---------------------------------------------------------------------------
 // The bundle store on a first visit
 // ---------------------------------------------------------------------------
 
@@ -641,7 +699,7 @@ const NEEDS_DIST = HAVE_DIST ? false : 'dist/ has not been built (npm run build:
 // the worker-flags series (`quietStats` and the four after it), so that the
 // margin stays room for what comes next and is not spent on what is known.
 const BUNDLE_BUDGETS = {
-  'service-worker.js': { recorded: 216781, margin: 8192 },
+  'service-worker.js': { recorded: 216990, margin: 8192 },
   'content.js': { recorded: 55216, margin: 4096 },
   'popup.js': { recorded: 5896, margin: 1024 },
   'options.js': { recorded: 23835, margin: 2048 },

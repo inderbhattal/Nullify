@@ -5,7 +5,7 @@
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { repoRoot, metricStore, hasFlag, summarize, allocatedBytes, timeIt, utf8, fromRoot, emitJson } from './lib.mjs';
-import { bootWorker, countDb, frameSender, tally, total, settle, wake } from './worker-env.mjs';
+import { bootWorker, countDb, frameSender, matchedRequests, tally, total, settle, wake } from './worker-env.mjs';
 
 /** Every matched DNR rule, on an unpacked install, runs this listener once. */
 async function measureRequests(w, store, { quick }) {
@@ -39,6 +39,45 @@ async function measureRequests(w, store, { quick }) {
   });
   await settle(20);
   store.exact('request.allowed.chrome-calls-per-request', +(total(tally(w.chrome.calls)) / 200).toFixed(2), 'calls', `Chrome API calls per allow-rule match: ${JSON.stringify(tally(w.chrome.calls))} over 200`);
+}
+
+/**
+ * The same listener with `quietStats` on. The worker paces its calls then, so
+ * a burst is followed by its pause before the calls are counted
+ * (`matchedRequests` in worker-env.mjs), and no logger is open.
+ */
+async function measureRequestsPaced(w, store, { quick }) {
+  const n = quick ? 200 : 1000;
+  for (const tabs of [1, 20, 100]) {
+    for (let t = 0; t < tabs; t++) w.hooks.resetTabStats(100 + t, `https://site-${t}.example/`);
+    await settle();
+    const burst = await matchedRequests(w, { count: n });
+    const per = Object.fromEntries(Object.entries(burst.calls).map(([k, v]) => [k, +(v / n).toFixed(3)]));
+    store.exact(`request.blocked.quietStats.tabs-${tabs}.chrome-calls-per-burst`, burst.callCount, 'calls', `quietStats on: Chrome API calls for a burst of ${n} blocked requests with ${tabs} tab(s) tracked: ${JSON.stringify(burst.calls)} (per request ${JSON.stringify(per)})`);
+    store.exact(`request.blocked.quietStats.tabs-${tabs}.session-snapshot.bytes`, burst.sessionBytes, 'bytes', 'quietStats on: size of the statistics snapshot written to storage.session once for the burst');
+    store.timed(`request.blocked.quietStats.tabs-${tabs}.time`, summarize([burst.syncUs / n]), `quietStats on: listener time per blocked request (${n} in a burst), stubs included, Chrome excluded`);
+  }
+  const allowed = await matchedRequests(w, { count: 200, allowed: true });
+  store.exact('request.allowed.quietStats.chrome-calls-per-burst', allowed.callCount, 'calls', `quietStats on: Chrome API calls for 200 allow-rule matches: ${JSON.stringify(allowed.calls)}`);
+}
+
+/** The user-filter apply of `measureHeavy`, alone, for a worker with `userFiltersOneUpdate` on. */
+async function measureUserFiltersOneUpdate(w, store, { quick }) {
+  const lines = [];
+  for (let i = 0; i < 100; i++) lines.push(`||ads-${i}.example.net^`);
+  for (let i = 0; i < 80; i++) lines.push(`site-${i}.example##.promo-${i}`);
+  for (let i = 0; i < 20; i++) lines.push(`site-${i}.example##+js(aopr, adsBlocked${i})`);
+  const text = lines.join('\n');
+  const applies = [];
+  for (let i = 0; i < (quick ? 2 : 5); i++) {
+    w.chrome.calls.clear();
+    const t0 = process.hrtime.bigint();
+    await w.hooks.setAndApplyUserFilters(`${text}\n! run ${i}`);
+    await w.hooks.whenScriptletRegistrationSettled?.();
+    applies.push({ us: Number(process.hrtime.bigint() - t0) / 1000, calls: tally(w.chrome.calls) });
+  }
+  store.timed('heavy.user-filters-200.userFiltersOneUpdate.time', summarize(applies.map((a) => a.us)), 'userFiltersOneUpdate on: setAndApplyUserFilters() with 200 lines (100 network, 80 cosmetic, 20 scriptlet)');
+  store.exact('heavy.user-filters-200.userFiltersOneUpdate.chrome-calls', total(applies[applies.length - 1].calls), 'calls', `userFiltersOneUpdate on: Chrome API calls: ${JSON.stringify(applies[applies.length - 1].calls)}`);
 }
 
 /** A worker waking on a profile whose index is already built: what every wake pays. */
@@ -190,6 +229,17 @@ export async function measureWorkerMore(root, store, { quick = false } = {}) {
   sequences.on = await measureStart(root, w, store, { quick, flags: { docStartScriptlets: true }, label: 'flag-on-tables' });
   await measureTables(root, store);
   await measureSlowStore(root, store, { quick });
+
+  // The flags of plan item 19 on, on a profile of their own: the statistics
+  // path, the user-filter apply and a start, under ids of their own. The ids
+  // above are the flag-off numbers and are measured as they always were.
+  const PACED = { quietStats: true, privacyApplyOnChange: true, userFiltersOneUpdate: true };
+  const paced = await bootWorker(root, { flags: PACED });
+  await measureRequestsPaced(paced, store, { quick });
+  await measureUserFiltersOneUpdate(paced, store, { quick });
+  paced.hooks.cancelPendingStatsPersistForTest();
+  paced.teardown();
+  sequences.paced = await measureStart(root, paced, store, { quick, flags: PACED, label: 'quiet-privacy-flags' });
   return { sequences };
 }
 

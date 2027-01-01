@@ -657,6 +657,11 @@ const FEATURE_DEFAULTS = Object.freeze({
   // accept, not on every worker start (`applyBrowserControlsOnChange`). OFF
   // for the release that introduces it.
   privacyApplyOnChange: false,
+  // The user's network rules are replaced by one `updateDynamicRules` call,
+  // which Chrome applies whole or not at all, in place of a removal followed
+  // by an add for every fifty rules (`_applyUserFiltersNow`). OFF for the
+  // release that introduces it.
+  userFiltersOneUpdate: false,
 });
 let cachedFeatureFlags = { ...FEATURE_DEFAULTS };
 // The stored object as read, before defaults are applied: the only place that
@@ -4806,20 +4811,67 @@ async function _applyUserFiltersNow(filtersText, { appendedLine } = {}) {
     });
   }
 
+  let appliedNetworkRules = 0;
+  const appliedIds = new Set();
+
+  // `userFiltersOneUpdate` — the removal and every add in one call.
+  //
+  // The steps below are a removal of every user rule, then an add for each
+  // fifty rules: three calls for a hundred rules. A worker that is stopped
+  // between them leaves the user with none of their network rules, or with
+  // the first fifty, hundred, ... of them. Where the text was changed the
+  // next worker start sees that the applied marker is not the text and
+  // applies again. Where the same text was applied again (saved unchanged
+  // from the options page) the marker already is the text, nothing applies
+  // again, and the rules stay missing until the user next edits their
+  // filters. Blocking rules and the user's own `@@` exceptions alike.
+  //
+  // One call cannot leave that: Chrome applies an `updateDynamicRules` whole
+  // or not at all, removals before additions. A worker stopped before Chrome
+  // has taken the call leaves the old rules live; stopped after, the new
+  // ones. Nothing in between exists.
+  //
+  // A batch Chrome refuses (a rule the preflight above could not vet, or no
+  // room left) changes nothing, so the old rules are still live, and which
+  // rule was at fault is found the way it always was: by the steps below,
+  // with the window they have. That is the one case left with a window, and
+  // it needs a rule Chrome refuses.
+  //
+  // And nothing to remove with nothing to add is no call at all: a filter
+  // text with no network line, which is every picker save of a user who has
+  // none, used to send an empty removal.
+  let replacedAtOnce = false;
+  if (isFeatureEnabled('userFiltersOneUpdate')) {
+    if (userRuleIds.length === 0 && vetted.length === 0) {
+      replacedAtOnce = true;
+    } else {
+      try {
+        await updateDynamicRules({ removeRuleIds: userRuleIds, addRules: vetted });
+        replacedAtOnce = true;
+        appliedNetworkRules = vetted.length;
+        for (const rule of vetted) appliedIds.add(rule.id);
+      } catch {
+        // Refused whole. The steps below say which rule, and report it.
+      }
+    }
+  }
+  // What the steps still have to add: everything, unless the one call did it.
+  const pending = replacedAtOnce ? [] : vetted;
+
   // Clear the existing user-range IDs first. If even the removal fails, old
   // rules stay active; report failure to the caller instead of recording
   // success — storage and DNR must not diverge silently.
-  try {
-    await updateDynamicRules({ removeRuleIds: userRuleIds });
-  } catch (err) {
-    reportError('userFilters:updateDynamicRules', err);
-    return { error: `Failed to apply user filters: ${err?.message || String(err)}` };
+  if (!replacedAtOnce) {
+    try {
+      await updateDynamicRules({ removeRuleIds: userRuleIds });
+    } catch (err) {
+      reportError('userFilters:updateDynamicRules', err);
+      return { error: `Failed to apply user filters: ${err?.message || String(err)}` };
+    }
   }
 
-  let appliedNetworkRules = 0;
-  const appliedIds = new Set();
-  for (let i = 0; i < vetted.length; i += USER_RULE_ADD_CHUNK) {
-    const chunk = vetted.slice(i, i + USER_RULE_ADD_CHUNK);
+  for (let i = 0; i < pending.length; i += USER_RULE_ADD_CHUNK) {
+    const chunk = pending.slice(i, i + USER_RULE_ADD_CHUNK);
     try {
       await updateDynamicRules({ addRules: chunk });
       appliedNetworkRules += chunk.length;
@@ -4830,7 +4882,7 @@ async function _applyUserFiltersNow(filtersText, { appendedLine } = {}) {
       // subsequent call fails identically, so the per-rule retry degenerates
       // into 50 guaranteed failures per chunk and never converges. Stop.
       if (isDnrCapacityError(chunkErr)) {
-        const remaining = vetted.length - i;
+        const remaining = pending.length - i;
         skipped.push({
           id: chunk[0]?.id ?? null,
           reason: `dynamic rule capacity reached — ${remaining} rule(s) not applied: ${chunkErr?.message || String(chunkErr)}`,
@@ -4845,12 +4897,12 @@ async function _applyUserFiltersNow(filtersText, { appendedLine } = {}) {
           appliedIds.add(rule.id);
         } catch (ruleErr) {
           if (isDnrCapacityError(ruleErr)) {
-            const remaining = vetted.length - i - chunk.indexOf(rule);
+            const remaining = pending.length - i - chunk.indexOf(rule);
             skipped.push({
               id: rule.id,
               reason: `dynamic rule capacity reached — ${remaining} rule(s) not applied: ${ruleErr?.message || String(ruleErr)}`,
             });
-            i = vetted.length; // stop the outer loop too
+            i = pending.length; // stop the outer loop too
             break;
           }
           skipped.push({ id: rule.id, reason: ruleErr?.message || String(ruleErr) });

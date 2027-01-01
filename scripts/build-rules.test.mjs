@@ -824,6 +824,54 @@ test('a redirect exception the build cannot write down exactly is refused, not w
     ['redirect-exception-wildcard', 'redirect-exception-entity']);
 });
 
+test('$badfilter on a redirect exception cancels that exception, wherever it is written', () => {
+  // `X$badfilter` cancels the filter X. X here withholds a stand-in, so
+  // cancelling it gives the stand-in back — the directive must never be
+  // applied as one more exception.
+  const exceptionLine = '@@||ads.example/lib.js$script,redirect-rule,domain=broken.example';
+  const acrossLists = compileWithRedirectExceptions({
+    filters: '||ads.example/lib.js$script,redirect=noopjs',
+    unbreak: exceptionLine,
+    quickfixes: `${exceptionLine},badfilter`,
+  });
+  assert.deepEqual(acrossLists.rules.filters.map((r) => r.action.type), ['redirect'], 'nothing is withheld');
+  assert.equal(acrossLists.redirectExceptions.length, 0, 'neither the directive nor its target is an exception');
+  assert.equal(acrossLists.unmatched, 0);
+  assert.deepEqual(acrossLists.parsed.unbreak.skippedRecords.map((r) => [r.reason.split(':')[0], r.line]),
+    [['badfilter-suppressed-cross-list', exceptionLine]]);
+  assert.deepEqual(acrossLists.parsed.quickfixes.skippedRecords, [], 'the directive did its job; it is not a skip');
+
+  const sameList = compileWithRedirectExceptions({
+    filters: '||ads.example/lib.js$script,redirect=noopjs',
+    unbreak: `${exceptionLine}\n@@||ads.example/lib.js$badfilter,domain=broken.example,redirect-rule,script`,
+  });
+  assert.deepEqual(sameList.rules.filters.map((r) => r.action.type), ['redirect'], 'option order does not matter');
+  assert.deepEqual(sameList.parsed.unbreak.skippedRecords.map((r) => r.reason.split(':')[0]), ['badfilter-suppressed']);
+
+  // uBO reads `@@…$redirect=x` and `@@…$redirect-rule=x` as the same exception.
+  const eitherSpelling = compileWithRedirectExceptions({
+    filters: '||ads.example/lib.js$script,redirect=noopjs',
+    unbreak: '@@||ads.example/lib.js$script,redirect=noopjs\n@@||ads.example/lib.js$script,redirect-rule=noopjs,badfilter',
+  });
+  assert.deepEqual(eitherSpelling.rules.filters.map((r) => r.action.type), ['redirect']);
+});
+
+test('$badfilter on a redirect exception (didn\'t re-break): only the exception it names is cancelled', () => {
+  const { rules, redirectExceptions, parsed } = compileWithRedirectExceptions({
+    filters: '||ads.example/lib.js$script,redirect=noopjs',
+    unbreak: [
+      '@@||ads.example/lib.js$script,redirect-rule,domain=broken.example',
+      // A different scope, a different resource, and a directive with nothing to cancel.
+      '@@||ads.example/lib.js$script,redirect-rule,domain=other.example,badfilter',
+      '@@||ads.example/lib.js$script,redirect-rule=noopjs,domain=broken.example,badfilter',
+    ].join('\n'),
+  });
+  assert.equal(redirectExceptions.length, 1, 'the exception stands; the two directives are not exceptions');
+  assert.deepEqual(rules.filters.map((r) => r.action.type), ['redirect', 'block']);
+  assert.deepEqual(rules.filters[1].condition.initiatorDomains, ['broken.example']);
+  assert.deepEqual(parsed.unbreak.skippedRecords, []);
+});
+
 test('prepareRedirectException reads the exception\'s own scope', () => {
   const prepared = prepareRedirectException(parseLine(
     '@@||securepubads.g.doubleclick.net/tag/js/gpt.js$script,3p,redirect-rule=googletagservices_gpt.js:5,from=WebMD.com|~m.webmd.com'));

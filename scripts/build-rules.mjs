@@ -727,6 +727,8 @@ function parseLine(line) {
   // may sit in another list, so it is resolved against the whole corpus by
   // the build (see `prepareRedirectException`) and never converts by itself.
   // Compiled as an ordinary exception it would be a network allow.
+  // (With `$badfilter` the line cancels such an exception instead; the build
+  // resolves that in the same pass, `resolveRedirectExceptions`.)
   if (isException && (options.redirect !== null || options.redirectRule !== null)) {
     return { type: 'redirect-exception', pattern, options };
   }
@@ -2277,6 +2279,8 @@ function reportUnshippedRedirectRules(candidates) {
 /**
  * Sort a corpus's `@@…$redirect-rule` lines into the ones the compiler can
  * apply and the ones it cannot, which go to their list's skip log now.
+ * A line that also carries `$badfilter` is a directive, not an exception:
+ * it cancels the exception it spells out, in whichever list that is.
  *
  * @param {Array<{ skippedRecords: object[], redirectExceptions: object[] }>} parsedLists
  * @returns {Array<object>} prepared exceptions for `conversionOptions.redirectExceptions`,
@@ -2284,9 +2288,40 @@ function reportUnshippedRedirectRules(candidates) {
  *   up matching no redirect can be reported too (`reportUnmatchedRedirectExceptions`).
  */
 function resolveRedirectExceptions(parsedLists) {
+  // uBO reads `@@…$redirect=x` as `@@…$redirect-rule=x`, so the two spellings
+  // are one exception and a `$badfilter` written with either cancels both.
+  const keyOf = ({ pattern, options }) => {
+    const key = canonicalNetworkKey({ pattern, options: { ...options, redirect: null } });
+    return `${key}\n${options.redirectRule ?? options.redirect}`;
+  };
+
+  // `X$badfilter` cancels the exception X wherever it is written, as it does
+  // for every other filter. The directive is never an exception itself: read
+  // as one, it would withhold the stand-in it was written to give back.
+  const cancelledBy = new Map(); // key → the lists holding a directive for it
+  for (const parsed of parsedLists) {
+    for (const { parsed: exception } of parsed.redirectExceptions ?? []) {
+      if (!exception.options.badfilter) continue;
+      const key = keyOf(exception);
+      if (!cancelledBy.has(key)) cancelledBy.set(key, new Set());
+      cancelledBy.get(key).add(parsed);
+    }
+  }
+
   const usable = [];
   for (const parsed of parsedLists) {
     for (const { parsed: exception, line } of parsed.redirectExceptions ?? []) {
+      if (exception.options.badfilter) continue;
+      const cancelling = cancelledBy.get(keyOf(exception));
+      if (cancelling) {
+        parsed.skippedRecords.push({
+          reason: cancelling.has(parsed)
+            ? 'badfilter-suppressed: cancelled by a matching $badfilter rule in this list'
+            : 'badfilter-suppressed-cross-list: cancelled by a matching $badfilter rule in another shipped list',
+          line,
+        });
+        continue;
+      }
       const prepared = prepareRedirectException(exception);
       if (prepared.unusable) {
         parsed.skippedRecords.push({ reason: prepared.unusable, line });

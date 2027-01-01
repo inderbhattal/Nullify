@@ -118,6 +118,99 @@ test('flag on: the index and the user\'s rules are registered as tables, off the
   stop(loaded);
 });
 
+/** Sample sources with an entity-scoped scriptlet, and a cosmetic rule that names one host of that entity. */
+function entitySources() {
+  const sources = samplePackagedSources();
+  sources.easylist.scriptlets.push({ name: 'aopr', domains: ['fmovies.*'], args: ['entity'] });
+  sources.easylist.cosmetic.domainSpecific['www.fmovies.to'] = ['.cosmetic-only'];
+  return sources;
+}
+
+/** Count the reads of the cosmetic store's keys from here on. */
+function countHostnameReads(hooks) {
+  const counter = { reads: 0 };
+  const read = hooks.db.getAllCosmeticHostnames.bind(hooks.db);
+  hooks.db.getAllCosmeticHostnames = async () => {
+    counter.reads += 1;
+    return read();
+  };
+  return counter;
+}
+
+test('flag on: an entity-scoped rule is handed over on a host that only a cosmetic rule names', async () => {
+  const loaded = await start({ packagedSources: entitySources(), seed: FLAG_ON });
+  const { chrome } = loaded;
+  const ENTITY = '["aopr",["entity"]]';
+  const replyFor = async (host) => {
+    const reply = await chrome.runtime.sendMessage(
+      { type: 'GET_INIT_DATA', payload: { hostname: host } }, contentSender(`https://${host}/`));
+    return reply.scriptlets ? JSON.parse(reply.scriptlets).map((pair) => JSON.stringify(pair)) : [];
+  };
+
+  // No scriptlet rule names fmovies.to; the cosmetic rule for www.fmovies.to does.
+  assert.deepEqual(handedTo(chrome, 'fmovies.to'), [ENTITY]);
+  assert.deepEqual(handedTo(chrome, 'www.fmovies.to'), [ENTITY]);
+  assert.deepEqual(await replyFor('www.fmovies.to'), [ENTITY], 'what the worker\'s own reply lists there');
+  // Nothing names fmovies.ps: the reply brings the rule, as before.
+  assert.deepEqual(handedTo(chrome, 'fmovies.ps'), []);
+  assert.deepEqual(await replyFor('fmovies.ps'), [ENTITY]);
+  assert.ok(tables(chrome).some((script) => script.matches.includes('*://*.fmovies.to/*')));
+  stop(loaded);
+});
+
+test('flag on: the cosmetic store\'s keys are read once for a compile of the lists\' tables, and not for the user\'s alone', async () => {
+  const loaded = await start({ packagedSources: entitySources(), seed: { ...FLAG_ON, userScriptletRules: [USER_RULE] } });
+  const { chrome, hooks } = loaded;
+  const counter = countHostnameReads(hooks);
+
+  await hooks.queueActiveIndexRebuild();
+  await hooks.whenScriptletRegistrationSettled();
+  assert.equal(counter.reads, 1, 'the index was rebuilt: one compile, one read');
+  assert.deepEqual(handedTo(chrome, 'fmovies.to'), ['["aopr",["entity"]]'], 'and the tables are as they were');
+
+  hooks.setCompileUserFiltersOverrideForTest(() => ({
+    dnrRules: [], cosmeticRules: { generic: [], domainSpecific: {} }, scriptletRules: [rule('set-constant', ['ads', 'false'])],
+  }));
+  await chrome.runtime.sendMessage({ type: 'SET_USER_FILTERS', payload: { filters: 'example.com##+js(set-constant, ads, false)' } });
+  await hooks.whenScriptletRegistrationSettled();
+  assert.equal(counter.reads, 1, 'only the user\'s rules moved: the lists\' hosts are not asked for');
+  hooks.setCompileUserFiltersOverrideForTest(null);
+  stop(loaded);
+});
+
+test('flag on: a cosmetic store that cannot be read costs the entity hosts it would have named, and nothing else', async () => {
+  const sources = entitySources();
+  sources.easylist.scriptlets.push({ name: 'aopw', domains: ['fmovies.*'], args: ['second'] }, { name: 'nostif', domains: ['cdn.fmovies.ps'], args: [] });
+  const loaded = await start({ packagedSources: sources, seed: FLAG_ON });
+  const { chrome, hooks } = loaded;
+  assert.equal(handedTo(chrome, 'fmovies.to').length, 2, 'precondition: named by the cosmetic rule');
+  const elsewhere = handedTo(chrome, 'example.com');
+  assert.ok(elsewhere.includes('["noeval",[]]'));
+
+  hooks.db.getAllCosmeticHostnames = async () => { throw new Error('the store is gone'); };
+  await hooks.queueActiveIndexRebuild();
+  await hooks.whenScriptletRegistrationSettled();
+
+  assert.deepEqual(handedTo(chrome, 'fmovies.to'), [], 'nothing names it any more: the late path');
+  assert.deepEqual(handedTo(chrome, 'fmovies.ps'), ['["aopr",["entity"]]', '["aopw",["second"]]'],
+    'a host the scriptlet rules name themselves is entered all the same');
+  assert.deepEqual(handedTo(chrome, 'example.com'), elsewhere, 'and every other host is handed what it was');
+  stop(loaded);
+});
+
+test('flag never set: the cosmetic store\'s keys are never read', async () => {
+  const loaded = await start({ packagedSources: entitySources(), seed: { userScriptletRules: [USER_RULE] } });
+  const { chrome, hooks } = loaded;
+  const counter = countHostnameReads(hooks);
+  await hooks.queueActiveIndexRebuild();
+  await chrome.runtime.sendMessage({ type: 'GET_INIT_DATA', payload: { hostname: 'fmovies.to' } }, contentSender('https://fmovies.to/'));
+  await hooks.allowSite('news.example');
+  await hooks.whenScriptletRegistrationSettled();
+  assert.equal(counter.reads, 0);
+  assert.deepEqual(userScriptCalls(chrome), []);
+  stop(loaded);
+});
+
 test('flag on: a second worker life reads one small record and writes nothing', async () => {
   const first = await start({ packagedSources: samplePackagedSources(), seed: { ...FLAG_ON, userScriptletRules: [USER_RULE] } });
   const registeredBefore = tableIds(first.chrome, 'list').concat(tableIds(first.chrome, 'user'));

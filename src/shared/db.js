@@ -198,6 +198,22 @@ export class RulesDB {
   }
 
   /**
+   * Every hostname the cosmetic store has a row for: the scopes of the lists'
+   * domain-specific cosmetic rules, entity keys (`name.*`) among them, in key
+   * order. Keys only; no row is read. The scriptlet-table compile takes them
+   * as hosts the lists name (`docStartScriptlets`), and is the only caller.
+   */
+  async getAllCosmeticHostnames() {
+    const db = await this.open();
+    return new Promise((resolve, reject) => {
+      const transaction = db.transaction([STORE_COSMETIC], 'readonly');
+      rejectOnAbortOrError(transaction, reject);
+      const request = transaction.objectStore(STORE_COSMETIC).getAllKeys();
+      request.onsuccess = (event) => resolve(event.target.result || []);
+    });
+  }
+
+  /**
    * Whether the active index holds a scriptlet with no domain (`##+js(…)`):
    * a row `putBulkScriptletRules` filed under the empty key, which
    * `getScriptletRules` returns for every hostname. Counts index entries and

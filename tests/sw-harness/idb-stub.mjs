@@ -1,8 +1,9 @@
 /**
  * Minimal in-memory IndexedDB fake covering exactly the surface RulesDB
  * (src/shared/db.js) touches: open (upgradeneeded/success/error), transaction
- * with oncomplete/onerror/onabort, object stores with put/get/getAll/delete/
- * clear/count, and a multiEntry index with getAll(key) and count(key).
+ * with oncomplete/onerror/onabort, object stores with put/get/getAll/
+ * getAllKeys/delete/clear/count, and a multiEntry index with getAll(key) and
+ * count(key).
  *
  * Request callbacks fire on a microtask; transaction oncomplete fires on a
  * macrotask, so requests issued from other requests' onsuccess handlers (as
@@ -19,9 +20,37 @@
  *
  * `_rowsRead(store)` is how many rows reads of that store have handed back
  * since `_resetRowsRead()`: one per `get` that found a row, every row of a
- * `getAll`. A `count()` reads none. It is what tells a lookup that fetched one
- * row from one that read the whole store back (tests/perf-budget.test.mjs).
+ * `getAll`. A `count()` or a `getAllKeys()` reads none. It is what tells a
+ * lookup that fetched one row from one that read the whole store back
+ * (tests/perf-budget.test.mjs).
  */
+
+/**
+ * IndexedDB's own order of keys: numbers, then dates, then strings, then
+ * arrays; numbers and dates by value, strings by code unit, arrays element by
+ * element and the shorter first. (The default sort of an array compares
+ * everything as text, and puts 10 before 9.)
+ */
+function compareKeys(a, b) {
+  const rank = (key) => {
+    if (typeof key === 'number') return 0;
+    if (key instanceof Date) return 1;
+    if (typeof key === 'string') return 2;
+    return 3; // an array: the only other kind of key these stores are given
+  };
+  const byRank = rank(a) - rank(b);
+  if (byRank !== 0) return byRank;
+  if (Array.isArray(a)) {
+    for (let i = 0; i < Math.min(a.length, b.length); i++) {
+      const byItem = compareKeys(a[i], b[i]);
+      if (byItem !== 0) return byItem;
+    }
+    return a.length - b.length;
+  }
+  const [x, y] = a instanceof Date ? [a.getTime(), b.getTime()] : [a, b];
+  if (x < y) return -1;
+  return x > y ? 1 : 0;
+}
 
 class StoreData {
   constructor(opts) {
@@ -79,6 +108,13 @@ export function makeIndexedDBStub() {
         storeData.rowsRead += storeData.records.size;
         const request = makeRequest();
         fireSuccess(request, [...storeData.records.values()].map((r) => structuredClone(r)));
+        return request;
+      },
+      getAllKeys() {
+        if (failure) throw failure;
+        // In key order, as IndexedDB hands them back; no row is read.
+        const request = makeRequest();
+        fireSuccess(request, [...storeData.records.keys()].sort(compareKeys));
         return request;
       },
       delete(key) {

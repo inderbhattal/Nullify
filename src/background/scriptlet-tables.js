@@ -33,13 +33,14 @@
  *     the rules name hosts themselves, and a rule scoped to `name.*` is
  *     entered under each host they name that stands for it: `fmovies.to`,
  *     once any rule mentions `fmovies.to` or a host below it, in a scope or
- *     an exclusion. Under such a host the entry is the one the rule would
- *     have had if it had named the host itself, which is what makes it exact:
- *     `name.*` is the entity key of that host, and the pages whose
- *     `entityKeys` hold it through that host are the pages a list rule keyed
- *     on the host reaches. The lists' rules are entered under hosts the lists
- *     name, the user's under hosts the user's rules name, so neither table
- *     depends on the other's rules.
+ *     an exclusion. The lists' cosmetic rules name hosts too, and the worker
+ *     passes those in (`knownHosts`). Under such a host the entry is the one
+ *     the rule would have had if it had named the host itself, which is what
+ *     makes it exact: `name.*` is the entity key of that host, and the pages
+ *     whose `entityKeys` hold it through that host are the pages a list rule
+ *     keyed on the host reaches. The lists' rules are entered under hosts the
+ *     lists name, the user's under hosts the user's rules name, so neither
+ *     table depends on the other's rules.
  *
  * Left on the late path, which still delivers them (the dispatcher dedupes):
  * an entity scope on every host the rules do not name (all of them, for an
@@ -93,9 +94,11 @@ export const DEFAULT_SHARD_COUNT = 64;
  *
  * 1 stands for every build before the number was kept. tests/sw-harness/
  * scriptlet-tables.test.mjs records what a fixed corpus compiles to under
- * each number, and fails when that changes and this does not.
+ * each number, and fails when that changes and this does not. What the worker
+ * feeds the compile counts as the compiler here: 3 is the build that hands it
+ * the hosts the cosmetic rules name.
  */
-export const TABLE_COMPILER = 2;
+export const TABLE_COMPILER = 3;
 
 /**
  * How much one compile does of what multiplies, for the lists' tables
@@ -490,6 +493,12 @@ function finishTable(table, label) {
  * @param {Array<{name: string, args?: unknown[], domains?: string[], excludedDomains?: string[]}>} [input.listRules]
  *   the active index's scriptlet rules, in index order
  * @param {Array<object>} [input.userRules] the user's own scriptlet rules, in stored order
+ * @param {Iterable<string>} [input.knownHosts] hosts the lists name outside their scriptlet
+ *   rules (the worker passes the scopes of their cosmetic rules): more places
+ *   a list rule's entity scope can be entered under, and nothing else. Read as
+ *   the hosts in the rules are, so anything that is not a hostname a frame
+ *   could have is passed over, and a host brings no rule that `entityKeys`
+ *   would not bring there.
  * @param {number} [input.shardCount]
  * @param {(rule: object, origin: 'list'|'user') => boolean} [input.mayRun] the worker's trust gate
  * @returns {{ shards: Array<{id: string, kind: 'list'|'user', matches: string[], code: string,
@@ -504,6 +513,7 @@ function finishTable(table, label) {
 export function compileScriptletTables({
   listRules = [],
   userRules = [],
+  knownHosts = [],
   shardCount = DEFAULT_SHARD_COUNT,
   mayRun = () => true,
 } = {}) {
@@ -560,8 +570,10 @@ export function compileScriptletTables({
    * worker's lookup applies `name.*` to, with every host below it short of a
    * public suffix. A host that cannot be a key names nothing, and neither
    * does an address, a public suffix or a single label: they have no entity.
+   *
+   * `alsoNamed` is more hosts of the same standing, named outside these rules.
    */
-  const namedFor = (rules, work) => {
+  const namedFor = (rules, work, alsoNamed = NONE) => {
     const named = new Map();
     for (let r = 0; r < rules.length; r++) {
       const scopes = rules[r]?.domains;
@@ -627,6 +639,10 @@ export function compileScriptletTables({
       noteAll(rule.domains);
       noteAll(rule.excludedDomains);
     }
+    for (const host of alsoNamed) {
+      work.steps += 1;
+      note(host);
+    }
     // Sorted, so that what a table holds, and which hosts are reached before
     // the bound, do not depend on which rule named a host first. `rule` marks
     // the last rule that took the entity: a scope written twice is taken once.
@@ -673,7 +689,7 @@ export function compileScriptletTables({
 
   // ---- list rules -----------------------------------------------------------
   const listTables = Array.from({ length: Math.max(1, shardCount) }, newTable);
-  const listNamed = namedFor(listRules, listWork);
+  const listNamed = namedFor(listRules, listWork, knownHosts ?? NONE);
   let serial = 0;
   /** Enter a list rule under `host`. False when it cannot be, or does not apply there. */
   const enterListRule = (host, fragment, exclusions) => {

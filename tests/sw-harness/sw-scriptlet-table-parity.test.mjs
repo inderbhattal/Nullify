@@ -18,7 +18,9 @@
  * nowhere else. On every other host it arrives with the worker's reply
  * instead. Which hosts are named is worked out here from the rules, with the
  * worker's own `entityKeys` (`namedHosts` below), never from a list kept by
- * hand.
+ * hand. The lists' cosmetic rules name hosts as well, and the worker hands
+ * the compiler those (`knownHosts`); the tests that pass them work the named
+ * hosts out from both.
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -81,11 +83,13 @@ const PLAIN_HOSTNAME = /^[a-z0-9-]+(?:\.[a-z0-9-]+)*$/;
  * `www.fmovies.to` (`www.fmovies.*`) and `fmovies.to` (`fmovies.*`).
  *
  * @param {Array<object>} rules
+ * @param {Iterable<string>} [knownHosts] hosts the lists name outside these
+ *   rules (the scopes of their cosmetic rules), read the same way
  * @returns {Set<string>}
  */
-function namedHosts(rules) {
+function namedHosts(rules, knownHosts = []) {
   const named = new Set();
-  const literals = [];
+  const literals = [...knownHosts];
   for (const r of rules) literals.push(...(r.domains || []), ...(r.excludedDomains || []));
   for (const host of literals) {
     if (typeof host !== 'string' || host.endsWith('.*')) continue;
@@ -277,6 +281,47 @@ test('every shape of rule: the tables answer what the worker answers', async () 
   hooks.cancelPendingStatsPersistForTest();
 });
 
+test('every shape of rule, with hosts the lists name elsewhere: the tables still answer what the worker answers', async () => {
+  const { hooks } = await loadServiceWorker({
+    awaitReady: true,
+    packagedSources: { easylist: { cosmetic: emptyCosmetic(), scriptlets: SHAPES } },
+  });
+  const listRules = await hooks.db.getAllScriptletRules();
+  // As the scopes of cosmetic rules would name them: hosts for entities the
+  // scriptlet rules name none for, a second suffix for one they do, hosts
+  // nothing is scoped to, and keys that are no hostname.
+  const knownHosts = ['www.google.de', 'maps.google.co.uk', 'shapes.net', 'never-named.com', 'cdn.never-named.co.uk',
+    'onlyex.net', 'x.foo.kawasaki.jp', 'amazonaws.co.uk', 'private.localhost', 'unscoped.example', 'google.*', 'Shapes.ORG',
+    'github.com', 'kawasaki.com', 'co.uk'];
+  const named = namedHosts(listRules, knownHosts);
+  const without = namedHosts(listRules);
+  assert.ok(named.size >= without.size + 10, `${named.size - without.size} more hosts are named`);
+
+  for (const shardCount of [1, 64]) {
+    const { shards } = compileScriptletTables({ listRules, knownHosts, shardCount, mayRun: hooks.mayRunScriptlet });
+    const result = await compare(hooks, makeFrame(shards), [...SHAPE_HOSTS, 'www.never-named.com', 'x.private.localhost'], { named });
+    assert.deepEqual(result.differences, [], `at ${shardCount} shards`);
+    assert.ok(result.throughEntity >= 30, `${result.throughEntity} hosts get a rule that only an entity scope brings there`);
+    assert.ok(result.lateOnly >= 3, `and ${result.lateOnly} still have one the tables rightly lack`);
+  }
+
+  const { shards } = compileScriptletTables({ listRules, knownHosts, mayRun: hooks.mayRunScriptlet });
+  const frame = makeFrame(shards);
+  const has = (host, text) => frame(host).specs.some((spec) => spec.includes(text));
+  assert.equal(has('www.google.de', 'entity only'), true, 'google.de is named now');
+  assert.equal(has('maps.google.co.uk', 'entity and literal'), true);
+  assert.equal(has('shapes.net', 'entity with exclusions'), true);
+  assert.equal(has('www.never-named.co.uk', 'nothing names a host'), true);
+  assert.equal(has('amazonaws.co.uk', 'entity above an interior suffix'), true);
+  assert.equal(has('x.private.localhost', 'entity under a label'), true, '`private.*`, under a label that is its own suffix');
+  assert.equal(has('github.com', 'a suffix is no entity'), true, 'github.com is an ordinary host: `github.*` covers it');
+  assert.equal(has('github.io', 'a suffix is no entity'), false, 'and github.io is still a suffix');
+  assert.equal(has('kawasaki.com', 'entity at a wildcard suffix'), true);
+  assert.equal(has('x.foo.kawasaki.jp', 'entity at a wildcard suffix'), false, '`x.*` there, which no rule is scoped to');
+  assert.deepEqual(frame('unscoped.example').specs, [], 'a known host no rule is scoped to gets nothing');
+  hooks.cancelPendingStatsPersistForTest();
+});
+
 test('names do not cross between the lists and the user: each table is entered under its own rules\' hosts only', async () => {
   const listRules = [rule('aopr', ['crossing.*', 'listed.*'], ['the lists\' entity rule']), rule('noeval', ['listed.to'])];
   const userScriptletRules = [rule('aopw', ['crossing.*', 'listed.*'], ['the user\'s entity rule']), rule('nostif', ['crossing.to'], ['u'])];
@@ -419,12 +464,13 @@ function generatedRuleSets(seed) {
   return {
     listRules: Array.from({ length: 14 }, (_, i) => make(`list ${i}`)),
     userRules: Array.from({ length: 7 }, (_, i) => make(`user ${i}`)),
+    knownHosts: Array.from({ length: 8 }, () => (next() < 0.1 ? entity() : host())),
     suffixes,
   };
 }
 
 /** Hostnames that put a set of rules to the test: each host in them, what lies below it, and each entity under every suffix. */
-function probesFor(rules, suffixes) {
+function probesFor(rules, moreHosts, suffixes) {
   const probes = new Set();
   const below = (host) => {
     probes.add(host);
@@ -437,6 +483,7 @@ function probesFor(rules, suffixes) {
       else for (const suffix of suffixes) below(`${scope.slice(0, -1)}${suffix}`);
     }
   }
+  for (const host of moreHosts) if (!host.endsWith('.*')) below(host);
   return [...probes].filter((host) => PLAIN_HOSTNAME.test(host) && isMatchPatternHost(host));
 }
 
@@ -445,7 +492,7 @@ test('generated rule sets: the tables answer what the worker answers, for the li
   let throughEntity = 0;
   let lateOnly = 0;
   for (let round = 0; round < 24; round++) {
-    const { listRules: generated, userRules, suffixes } = generatedRuleSets(20270101 + round);
+    const { listRules: generated, userRules, knownHosts, suffixes } = generatedRuleSets(20270101 + round);
 
     // The lists' rules, in a worker that has only those.
     const lists = await loadServiceWorker({
@@ -454,17 +501,18 @@ test('generated rule sets: the tables answer what the worker answers, for the li
     });
     const listRules = await lists.hooks.db.getAllScriptletRules();
     const listTables = compileScriptletTables({
-      listRules, shardCount: [1, 5, 64][round % 3], mayRun: lists.hooks.mayRunScriptlet,
+      listRules, knownHosts, shardCount: [1, 5, 64][round % 3], mayRun: lists.hooks.mayRunScriptlet,
     });
-    const ofLists = await compare(lists.hooks, makeFrame(listTables.shards), probesFor(generated, suffixes),
-      { named: namedHosts(listRules) });
+    const ofLists = await compare(lists.hooks, makeFrame(listTables.shards), probesFor(generated, knownHosts, suffixes),
+      { named: namedHosts(listRules, knownHosts) });
     assert.deepEqual(ofLists.differences.slice(0, 3), [], `the lists' rules, seed ${20270101 + round}`);
     lists.hooks.cancelPendingStatsPersistForTest();
 
-    // The user's rules, in a worker that has only those.
+    // The user's rules, in a worker that has only those. The hosts the lists
+    // know are offered to the compiler all the same: they must not count.
     const user = await loadServiceWorker({ awaitReady: true, seed: { userScriptletRules: userRules } });
-    const userTables = compileScriptletTables({ userRules, mayRun: user.hooks.mayRunScriptlet });
-    const ofUser = await compare(user.hooks, makeFrame(userTables.shards), probesFor(userRules, suffixes),
+    const userTables = compileScriptletTables({ userRules, knownHosts, mayRun: user.hooks.mayRunScriptlet });
+    const ofUser = await compare(user.hooks, makeFrame(userTables.shards), probesFor(userRules, knownHosts, suffixes),
       { userRules: true, named: namedHosts(userRules) });
     assert.deepEqual(ofUser.differences.slice(0, 3), [], `the user's rules, seed ${20270101 + round}`);
     user.hooks.cancelPendingStatsPersistForTest();
@@ -646,5 +694,63 @@ test('the shipped index: the tables answer what the worker answers, host by host
   assert.ok(scopesNamed > 300 && scopesUnnamed > 1_000, `${scopesNamed} scopes have a host, ${scopesUnnamed} have none`);
   assert.equal(stats.entityPairs, pairsExpected, 'rules entered under a host through an entity scope');
   assert.ok(stats.pairs > 30_000, JSON.stringify(stats));
+  hooks.cancelPendingStatsPersistForTest();
+});
+
+test('the shipped index, with the hosts its cosmetic rules name: entity scopes reach those too, and only those', {
+  skip: haveCorpus ? false : 'rules/filter-sources.json is a build output: run `npm run build:rules` first',
+}, async (t) => {
+  const sources = JSON.parse(fs.readFileSync(SOURCES_FILE, 'utf8'));
+  const packagedSources = Object.fromEntries(Object.entries(sources)
+    .map(([id, source]) => [id, { cosmetic: emptyCosmetic(), scriptlets: source.scriptlets || [] }]));
+  const { hooks } = await loadServiceWorker({ awaitReady: true, packagedSources });
+  const listRules = await hooks.db.getAllScriptletRules();
+  // What the worker hands the compiler is the keys of its cosmetic store;
+  // these are the keys the shipped lists would put there.
+  const knownHosts = new Set(Object.values(sources).flatMap((source) => Object.keys(source.cosmetic?.domainSpecific || {})));
+  assert.ok(knownHosts.size > 5_000, `cosmetic scopes in the shipped lists: ${knownHosts.size}`);
+
+  const { shards, stats } = compileScriptletTables({ listRules, knownHosts, mayRun: hooks.mayRunScriptlet });
+  const frame = makeFrame(shards);
+  const named = namedHosts(listRules, knownHosts);
+  const runs = (r) => KNOWN_SCRIPTLET_NAMES.has(r.name) && hooks.mayRunScriptlet(r, 'list');
+  const cases = entityCases(listRules.filter(runs), named);
+  const alone = entityCases(listRules.filter(runs), namedHosts(listRules));
+
+  const asked = new Set();
+  for (const host of cases.entityHosts) {
+    asked.add(host);
+    asked.add(`www.${host}`);
+    asked.add(`zz-made-up.${host}`);
+  }
+  for (const host of cases.below) {
+    asked.add(host);
+    asked.add(`zz-made-up.${host}`);
+  }
+  for (const host of cases.unnamedHosts) {
+    asked.add(host);
+    asked.add(`www.${host}`);
+  }
+  // Hosts the cosmetic rules name and no scriptlet is scoped to, through an
+  // entity or otherwise: the tables must have nothing for them. Every
+  // fortieth, and whatever the worker says of each is the measure.
+  let plain = 0;
+  for (const host of knownHosts) if (!host.endsWith('.*') && plain++ % 40 === 0) asked.add(host);
+
+  const result = await compare(hooks, frame, asked, { named });
+
+  assert.deepEqual(result.differences.slice(0, 5), [],
+    `${result.differences.length} of ${asked.size} hostnames differ`);
+  t.diagnostic(`${asked.size} hostnames compared; ${result.throughEntity} are handed a rule that only an entity scope brings there;`
+    + ` ${result.lateOnly} have a rule left to the reply`);
+  t.diagnostic(`entity scopes on rules that run: ${cases.scopesNamed} have a host named for them (${cases.entityHosts.size} hosts,`
+    + ` ${cases.pairsExpected} rule-host pairs entered), ${cases.scopesUnnamed} have none;`
+    + ` from the scriptlet rules alone ${alone.scopesNamed} had one (${alone.entityHosts.size} hosts)`);
+  assert.ok(cases.entityHosts.size > alone.entityHosts.size + 50,
+    `the cosmetic scopes name ${cases.entityHosts.size - alone.entityHosts.size} more hosts`);
+  assert.ok(result.throughEntity > 600, `hostnames with an entity rule in a table: ${result.throughEntity}`);
+  assert.ok(result.lateOnly > 300, `hostnames with one left to the reply: ${result.lateOnly}`);
+  assert.equal(stats.entityScopes, cases.scopesUnnamed, 'entity scopes no host is named for');
+  assert.equal(stats.entityPairs, cases.pairsExpected, 'rules entered under a host through an entity scope');
   hooks.cancelPendingStatsPersistForTest();
 });

@@ -555,9 +555,33 @@ async function syncScriptletRegistration() {
  */
 async function loadScriptletTables({ userOnly }) {
   const userRules = await getStorageOrDefault(StorageKeys.USER_SCRIPTLET_RULES, []);
-  const listRules = userOnly ? [] : await db.getAllScriptletRules();
-  const { shards, stats } = compileScriptletTables({ listRules, userRules, mayRun: mayRunScriptlet });
-  noteScriptletTableBound(stats, userOnly);
+  if (userOnly) {
+    const { shards, stats } = compileScriptletTables({ userRules, mayRun: mayRunScriptlet });
+    noteScriptletTableBound(stats, true);
+    return shards;
+  }
+  const listRules = await db.getAllScriptletRules();
+  // The scopes of the lists' cosmetic rules: hosts the lists name, under which
+  // an entity-scoped scriptlet (`name.*`) can be entered as well. Keys only,
+  // from the store the same rebuild wrote.
+  //
+  // A read that fails is not fatal: the tables are compiled without those
+  // hosts, and stamped current like any others. Fewer hosts get an entity
+  // rule early until the rules next change, the reply still brings it, and
+  // the failure is in the error report.
+  //
+  // A read that never answers is another matter, and this one is no different
+  // from the rules read above it: neither has a timeout, so the table chain
+  // waits for the rest of this worker's life. Nothing else waits on that
+  // chain but GET_SCRIPTLET_PATH_STATUS, which then does not answer either;
+  // the options page shows its line only once it has one. It ought to say
+  // that it does not know yet. It does not: the line has no such state today.
+  const knownHosts = await db.getAllCosmeticHostnames().catch((err) => {
+    reportError('scriptlet:tableHosts', err);
+    return [];
+  });
+  const { shards, stats } = compileScriptletTables({ listRules, userRules, knownHosts, mayRun: mayRunScriptlet });
+  noteScriptletTableBound(stats, false);
   return shards;
 }
 

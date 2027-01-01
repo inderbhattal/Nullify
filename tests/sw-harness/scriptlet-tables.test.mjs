@@ -57,6 +57,18 @@ const FIXED_CORPUS_IDS = {
     'nullify-scriptlet-table-7-0444294d6acbf158',
     'nullify-scriptlet-table-user-3958aed08b2e66e1',
   ],
+  // And under the hosts known from the lists' cosmetic rules.
+  3: [
+    'nullify-scriptlet-table-0-d170ceb27ffb03f9',
+    'nullify-scriptlet-table-1-4c6ec50e229d42bb',
+    'nullify-scriptlet-table-2-82a9981837557569',
+    'nullify-scriptlet-table-3-f85e1da060e31429',
+    'nullify-scriptlet-table-4-fb8df3fbd05873a6',
+    'nullify-scriptlet-table-5-9c6f7ca3d7c816c4',
+    'nullify-scriptlet-table-6-1d579627f6b1cf48',
+    'nullify-scriptlet-table-7-0444294d6acbf158',
+    'nullify-scriptlet-table-user-3958aed08b2e66e1',
+  ],
 };
 
 /** The table a shard's data source parks, as the runtime would receive it. */
@@ -754,6 +766,73 @@ test('a user rule with an entity exclusion stays late, whatever it is scoped to'
   assert.equal(stats.entityPairs, 0);
 });
 
+test('a host the lists name elsewhere is one more place an entity scope is entered under, and nothing else', () => {
+  const listRules = [rule('aopr', ['fmovies.*', 'dood.*'], ['entity']), rule('noeval', ['other.test'])];
+  const without = compileScriptletTables({ listRules, shardCount: 1 });
+  assert.equal(without.stats.entityPairs, 0);
+  assert.deepEqual(without.shards[0].matches, ['*://*.other.test/*']);
+
+  const { shards, stats } = compileScriptletTables({
+    listRules,
+    shardCount: 1,
+    // The scopes of the lists' cosmetic rules, as the worker's store has them:
+    // hostnames, entity keys, and whatever else a list wrote.
+    knownHosts: ['www.fmovies.to', 'dood.la', 'cdn.dood.la', 'unrelated.example', 'fmovies.*', 'dood.*'],
+  });
+  const [shard] = shards;
+  assert.deepEqual(tableOf(shard).h, { 'dood.la': [0], 'fmovies.to': [0], 'other.test': [1] });
+  assert.deepEqual(shard.matches, ['*://*.dood.la/*', '*://*.fmovies.to/*', '*://*.other.test/*']);
+  assert.deepEqual(names(shard, 'www.fmovies.to'), ['aopr']);
+  assert.deepEqual(names(shard, 'cdn.dood.la'), ['aopr']);
+  assert.deepEqual(names(shard, 'unrelated.example'), [], 'a known host brings no rule of its own, and no pattern');
+  assert.equal(stats.entityPairs, 2);
+  assert.equal(stats.entityScopes, 0);
+});
+
+test('a known host is never taken on trust: it gets the rules whose entity covers it, as the worker reads them', () => {
+  const entity = rule('aopr', ['fmovies.*'], ['entity']);
+  const compile = (knownHosts) => compileScriptletTables({ listRules: [entity], shardCount: 1, knownHosts });
+  for (const host of [
+    // Not `fmovies.<public suffix>`, whatever they look like.
+    'notfmovies.to', 'fmovies.to.evil.example', 'fmovies-to.example', 'xfmovies.to', 'fmovies', 'to',
+    // No entity covers these at all.
+    'fmovies.blogspot.com.', 'blogspot.com', '192.168.1.10', 'localhost', 'fmovies.*',
+    // Not hostnames a frame can have.
+    'FMOVIES.TO', 'fmovies.to.', '.fmovies.to', 'fmovies_x.to', 'https://fmovies.to/', 'fmovies.to/path', 'fmovies.123', '',
+  ]) {
+    const { shards, stats } = compile([host]);
+    assert.deepEqual(shards, [], `${JSON.stringify(host)} names no host for fmovies.*`);
+    assert.equal(stats.entityScopes, 1);
+  }
+  for (const junk of [[7, null, undefined, {}, ['fmovies.to']], new Set([true])]) {
+    assert.deepEqual(compile(junk).shards, [], 'what is not a string is passed over');
+  }
+  // And the ones that do, each under the host `entityKeys` pairs with the key.
+  const { shards } = compile(['a.b.fmovies.co.uk', 'fmovies.blogspot.com', 'x.fmovies.s3.amazonaws.com']);
+  assert.deepEqual(Object.keys(tableOf(shards[0]).h).sort(),
+    ['fmovies.blogspot.com', 'fmovies.co.uk', 'fmovies.s3.amazonaws.com']);
+  for (const host of Object.keys(tableOf(shards[0]).h)) assert.equal(entityKeys(host)[0], 'fmovies.*', host);
+});
+
+test('known hosts: any iterable, any order, any number of times, and the same tables', () => {
+  const listRules = [rule('aopr', ['fmovies.*', 'dood.*'], ['entity'], ['shop.fmovies.*']), rule('noeval', ['dood.ws'])];
+  const hosts = ['fmovies.to', 'www.dood.la', 'fmovies.co.uk', 'dood.pm', 'b.example.org'];
+  const ids = (knownHosts) => compileScriptletTables({ listRules, shardCount: 4, knownHosts }).shards.map((shard) => shard.id);
+  const first = ids(hosts);
+  assert.deepEqual(ids([...hosts].reverse()), first);
+  assert.deepEqual(ids(new Set([...hosts, ...hosts])), first);
+  assert.deepEqual(ids((function* again() { yield* hosts; yield* hosts; })()), first);
+  assert.notDeepEqual(ids([]), first);
+  assert.deepEqual(ids(undefined), ids([]));
+});
+
+test('hosts known from the lists never enter the user\'s table', () => {
+  const userRules = [rule('aopw', ['fmovies.*'], ['user'])];
+  const { shards, stats } = compileScriptletTables({ userRules, knownHosts: ['fmovies.to'] });
+  assert.deepEqual(shards, [], 'the user\'s table is compiled alone when only the user\'s rules change');
+  assert.equal(stats.entityScopes, 1);
+});
+
 // ---------------------------------------------------------------------------
 // The compiler's own cost: nothing it saves may change what it writes
 // ---------------------------------------------------------------------------
@@ -892,7 +971,10 @@ test('a fixed corpus compiles to the ids on record', () => {
   // same must leave these alone. The ids under 1 were recorded with the
   // compiler as it stood before the suffix barriers were looked up in a map
   // and a rule's exclusions were indexed (8905b17).
-  const { shards } = compileScriptletTables({ ...fixedCorpus(), shardCount: 8 });
+  // With hosts known from elsewhere, as the worker hands them over from its
+  // cosmetic store: a compiler that takes none ignores them.
+  const knownHosts = ['never-named.net', 'www.site6.org', 'cdn.site18.com', 'site6.*', 'not a host'];
+  const { shards } = compileScriptletTables({ ...fixedCorpus(), knownHosts, shardCount: 8 });
   assert.deepEqual(shards.map((shard) => shard.id), FIXED_CORPUS_IDS[TABLE_COMPILER],
     'what the fixed corpus compiles to has changed. If that is meant, give the compiler a new number'
     + ' (TABLE_COMPILER in src/background/scriptlet-tables.js) and record these ids under it: registered'

@@ -335,7 +335,8 @@ function getScriptletRegistration() {
         let stored;
         try {
           stored = await getStorage(StorageKeys.DOC_START_REGISTERED);
-        } catch {
+        } catch (err) {
+          reportError('scriptlet:record', err);
           return undefined;
         }
         if (!docStartRecordKnown) {
@@ -370,17 +371,41 @@ async function loadScriptletTables({ userOnly }) {
   const listRules = userOnly ? [] : await db.getAllScriptletRules();
   return compileScriptletTables({ listRules, userRules, mayRun: mayRunScriptlet }).shards;
 }
-/** Is anything registered, and are its exclusions current? One small read when nothing changed. */
+/**
+ * Is anything registered, built from the rules as they are, and are its
+ * exclusions current? One small read when nothing changed; a compile of every
+ * rule and sixty registrations on a first flag-on start. So no caller waits
+ * for it: every call site starts it with `void`.
+ */
 function syncScriptletTables() {
   return getScriptletRegistration().syncTables();
 }
 /**
- * The rules changed. Never rejects, and with the flag never stored makes no
- * call at all, so it can sit inside the index rebuild and the user-filter
- * apply, before the markers that certify them are written.
+ * The rules changed. What the caller waits for is one small write, and only
+ * when tables are registered: the record's token moves, which says that they
+ * were built from other rules than these. So this sits inside the index
+ * rebuild's dirty window and the user-filter apply, before the markers that
+ * certify them are written: if that write fails this rejects, and the marker
+ * stays unwritten. With the flag never stored it makes no call at all.
+ *
+ * The compile is started here and waited for by nobody: the tables are an
+ * accelerator, and until they are rebuilt every frame is still served through
+ * the pair or the fallback. A worker stopped before it finishes finds at its
+ * next start that the stamp's token is not the record's, and compiles then.
+ * It is not started before the memory cache has been read: the tables'
+ * exclusions come from the allowlist in it, and that read starts a sync of its
+ * own when it is done.
  */
-function rebuildScriptletTables(options) {
-  return getScriptletRegistration().rebuildTables(options);
+async function rebuildScriptletTables(options) {
+  const registration = getScriptletRegistration();
+  try {
+    await registration.noteRulesChanged(options);
+  } finally {
+    // Also after a note that failed: the sync tries the same write again, so
+    // this worker life can still make the change good. `void`: the dropped
+    // promise is meant, and failures are reported by the module.
+    if (allowlistCacheTrusted) void registration.syncTables();
+  }
 }
 
 function setCachedDomainRules(hostname, bundle) {
@@ -1603,9 +1628,11 @@ async function rebuildActiveRuleIndexFromStoredSources() {
   await db.clearPageBundles();
 
   // `docStartScriptlets` — the tables are a second copy of the scriptlet
-  // index, so they are rebuilt inside the same dirty window: a worker stopped
-  // before they are registered leaves the marker set, and the next start
-  // repairs index and tables together.
+  // index. Inside the same dirty window they are put on record as behind it
+  // (one small write, and only when any are registered); compiling them is
+  // started and not waited for. A worker stopped before this line leaves the
+  // marker set, and the next start repairs the index and says so again; one
+  // stopped after it finds the tables behind at its next start.
   await rebuildScriptletTables();
 
   // §3.2 — last statement: the index is now fully repopulated, so clear the
@@ -2137,8 +2164,14 @@ async function _rebuildAllowlistStateNow(allowlist) {
   // Dependent caches must be cleared AFTER DNR rules are updated
   domainRulesCache.clear();
   await syncYouTubeShieldRegistration();
+  // `docStartScriptlets` — what an allowlist change waits for is the pair's
+  // exclusions: with no boot on the paused host, a table there delivers to
+  // nobody. The tables' own exclusions are an update of every table, so they
+  // follow without being waited for; if Chrome will not take them the tables
+  // are removed, as before. `void` marks the dropped promise as meant, and
+  // failures are reported by the registration module itself.
   await syncScriptletRegistration();
-  await syncScriptletTables();
+  void syncScriptletTables();
 }
 
 /** Serialized entry point for full allowlist state rebuilds. */
@@ -3758,8 +3791,9 @@ async function _applyUserFiltersNow(filtersText, { appendedLine } = {}) {
 
   await setStorage(StorageKeys.USER_COSMETIC_RULES, cosmeticRules);
   await setStorage(StorageKeys.USER_SCRIPTLET_RULES, userScriptlets);
-  // `docStartScriptlets` — the user's table follows their rules, before the
-  // applied marker is written: an apply cut short here is applied again.
+  // `docStartScriptlets` — the user's table is put on record as behind their
+  // rules before the applied marker is written (an apply cut short here is
+  // applied again); compiling it is started and not waited for.
   await rebuildScriptletTables({ userOnly: true });
 
   // CRITICAL: Clear memory caches so the next page load picks up the new rules immediately

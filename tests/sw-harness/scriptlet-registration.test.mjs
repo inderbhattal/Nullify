@@ -49,6 +49,17 @@ function setup({ state = 'on', allowlist = [], chrome = makeChromeStub() } = {})
   return { chrome, registration, ctx };
 }
 
+/**
+ * What the worker does when the rules change: it waits for the change to be
+ * on record, and starts the sync. Here the sync is waited for as well, so that
+ * a test can look at what came of it. A note that cannot be written is
+ * reported like any other failure.
+ */
+async function rulesChanged(registration, options) {
+  await registration.noteRulesChanged(options);
+  await registration.syncTables();
+}
+
 const scriptingCalls = (chrome) => chrome.calls
   .filter((call) => call.api.startsWith('scripting.'))
   .map((call) => call.api.replace('scripting.', ''));
@@ -382,6 +393,7 @@ function setupTables({ state = 'on', allowlist = [], chrome = makeChromeStub(), 
     shieldMatches: SHIELD,
     loadTables: async ({ userOnly }) => {
       ctx.loads.push(userOnly ? 'user' : 'all');
+      if (ctx.loadGate) await ctx.loadGate;
       if (ctx.failLoad) throw ctx.failLoad;
       return ctx.tables.filter((table) => !userOnly || table.kind === 'user');
     },
@@ -403,8 +415,8 @@ const stampOf = (chrome) => {
 test('tables, flag never set: no userScripts call, whatever is asked', async () => {
   const { chrome, registration, ctx } = setupTables({ state: 'unset' });
   await registration.syncTables();
-  await registration.rebuildTables();
-  await registration.rebuildTables({ userOnly: true });
+  await rulesChanged(registration);
+  await rulesChanged(registration, { userOnly: true });
   assert.equal(chrome.calls.length, 0);
   assert.deepEqual(ctx.loads, [], 'and the rules are not even read');
 });
@@ -481,7 +493,7 @@ test('tables, rules changed: only the table whose content changed is replaced', 
 
   const LIST_1_NEW = shard('1', 'd'.repeat(16), 'one.example');
   ctx.tables = [LIST_0, LIST_1_NEW, USER];
-  await registration.rebuildTables();
+  await rulesChanged(registration);
 
   const calls = chrome.calls.filter((call) => call.api.startsWith('userScripts.'));
   assert.deepEqual(calls.map((call) => call.api.replace('userScripts.', '')), ['getScripts', 'unregister', 'register', 'update']);
@@ -492,8 +504,43 @@ test('tables, rules changed: only the table whose content changed is replaced', 
   assert.deepEqual(stampOf(chrome).ids, [LIST_0.id, LIST_1_NEW.id, USER.id]);
 
   chrome.calls.clear();
-  await registration.rebuildTables();
-  assert.deepEqual(userScriptCalls(chrome), ['getScripts'], 'a rebuild that changes nothing writes nothing');
+  const builtFrom = { src: stampOf(chrome).src, usr: stampOf(chrome).usr };
+  await rulesChanged(registration);
+  assert.deepEqual(userScriptCalls(chrome), ['getScripts'], 'a rebuild that changes no table writes to no user script');
+  assert.deepEqual({ src: recordOn(chrome).value.src, usr: recordOn(chrome).value.usr }, builtFrom,
+    'the record takes the stamp\'s tokens back: what is registered is what was just compiled');
+
+  chrome.calls.clear();
+  await registration.syncTables();
+  assert.deepEqual(userScriptCalls(chrome), ['getScripts'], 'and the next sync is the steady state');
+  assert.deepEqual(ctx.loads.length, 3, 'with nothing compiled again');
+});
+
+test('tables, rules that change again while a rebuild that changed nothing is compiling are not forgotten', async () => {
+  const { chrome, registration, ctx } = setupTables();
+  await registration.syncTables();
+  const builtFrom = stampOf(chrome).src;
+
+  // The first change compiles to the same tables. While it is compiling, the
+  // rules change a second time, and that one does change a table.
+  let release;
+  ctx.loadGate = new Promise((resolve) => { release = resolve; });
+  await registration.noteRulesChanged();
+  const first = registration.syncTables();
+  await new Promise((resolve) => { setImmediate(resolve); });
+  assert.deepEqual(ctx.loads, ['all', 'all'], 'the first rebuild is in its compile');
+
+  await registration.noteRulesChanged();
+  const LIST_1_NEW = shard('1', 'd'.repeat(16), 'one.example');
+  const second = registration.syncTables();
+  release();
+  await first;
+  assert.notEqual(recordOn(chrome).value.src, builtFrom, 'the first rebuild did not take the token back over the second change');
+  ctx.loadGate = null;
+  ctx.tables = [LIST_0, LIST_1_NEW, USER];
+  await second;
+  assert.deepEqual(tableIds(chrome), [LIST_0.id, LIST_1_NEW.id, USER.id].sort(), 'the second change is compiled and registered');
+  assert.equal(stampOf(chrome).src, recordOn(chrome).value.src);
 });
 
 test('tables, user filters changed: the user table alone is compiled and replaced', async () => {
@@ -504,7 +551,7 @@ test('tables, user filters changed: the user table alone is compiled and replace
 
   const USER_NEW = shard('user', 'e'.repeat(16), 'mine.example');
   ctx.tables = [LIST_0, LIST_1, USER_NEW];
-  await registration.rebuildTables({ userOnly: true });
+  await rulesChanged(registration, { userOnly: true });
 
   assert.deepEqual(ctx.loads, ['user'], 'the index is not read for a user-filter edit');
   const calls = chrome.calls.filter((call) => call.api.startsWith('userScripts.'));
@@ -513,7 +560,7 @@ test('tables, user filters changed: the user table alone is compiled and replace
 
   // The user deletes their last scriptlet filter.
   ctx.tables = [LIST_0, LIST_1];
-  await registration.rebuildTables({ userOnly: true });
+  await rulesChanged(registration, { userOnly: true });
   assert.deepEqual(tableIds(chrome), [LIST_0.id, LIST_1.id].sort());
 });
 
@@ -522,7 +569,7 @@ test('tables, API absent: no call, the pair is registered all the same, and the 
   const { registration, ctx } = setupTables({ chrome });
   await registration.sync();
   await registration.syncTables();
-  await registration.rebuildTables();
+  await rulesChanged(registration);
 
   assert.deepEqual(userScriptCalls(chrome), []);
   assert.equal(registered(chrome).length, 2, 'the late path does not depend on user scripts');
@@ -535,7 +582,7 @@ test('tables, API refusing: asked once per worker life, then again at the next s
   const chrome = makeChromeStub({ userScripts: 'refusing' });
   const first = setupTables({ chrome });
   await first.registration.syncTables();
-  await first.registration.rebuildTables();
+  await rulesChanged(first.registration);
   await first.registration.syncTables();
 
   assert.deepEqual(userScriptCalls(chrome), ['getScripts'], 'one refusal is enough for this life');
@@ -557,7 +604,7 @@ test('tables, flag switched off: every table and the record are removed, once', 
 
   ctx.state = 'off';
   await registration.syncTables();
-  await registration.rebuildTables();
+  await rulesChanged(registration);
   await registration.syncTables();
 
   assert.deepEqual(userScriptCalls(chrome), ['unregister']);
@@ -593,7 +640,7 @@ test('tables, a register Chrome rejects: reported, left clean, and not retried a
 
   // The next change to the rules tries again, and this time Chrome accepts.
   chrome.userScripts.register = register;
-  await second.registration.rebuildTables();
+  await rulesChanged(second.registration);
   assert.deepEqual(tableIds(chrome), [LIST_0.id, LIST_1.id, USER.id].sort());
   assert.deepEqual(second.ctx.errors, []);
 });
@@ -607,7 +654,7 @@ test('tables, a record that does not match the registry is repaired by replacing
   chrome.calls.clear();
 
   ctx.tables = [LIST_0, shard('1', 'd'.repeat(16), 'one.example'), USER];
-  await registration.rebuildTables();
+  await rulesChanged(registration);
 
   assert.deepEqual(tableIds(chrome), ctx.tables.map((table) => table.id).sort(), 'exactly the compiled tables');
   assert.deepEqual(stampOf(chrome).ids, ctx.tables.map((table) => table.id));
@@ -623,7 +670,7 @@ test('tables, a rebuild skipped while user scripts were not allowed is made good
   // The user switches user scripts off, then deletes a rule of their own.
   chrome._userScripts._refusing = true;
   const second = setupTables({ chrome, tables: [LIST_0, LIST_1, USER_2] });
-  await second.registration.rebuildTables({ userOnly: true });
+  await rulesChanged(second.registration, { userOnly: true });
   assert.deepEqual(second.ctx.loads, [], 'nothing could be compiled or registered');
   assert.ok(tableIds(chrome).includes(USER.id), 'the old table is still registered, dormant');
 
@@ -633,7 +680,7 @@ test('tables, a rebuild skipped while user scripts were not allowed is made good
   const third = setupTables({ chrome, tables: [LIST_0, LIST_1, USER_2] });
   await third.registration.syncTables();
   assert.deepEqual(tableIds(chrome), [LIST_0.id, LIST_1.id, USER_2.id].sort());
-  assert.deepEqual(third.ctx.loads, ['all'], 'what else was missed is not known, so everything is compiled');
+  assert.deepEqual(third.ctx.loads, ['user'], 'it was the user\'s token that moved, so it is the user\'s table that is compiled');
   assert.deepEqual(third.ctx.errors, []);
 
   // And the start after that is the steady state again.
@@ -653,7 +700,7 @@ test('tables, a rebuild skipped after the flag went away does not leave them loo
   chrome._userScripts._refusing = true;
   const off = setupTables({ chrome, state: 'off' });
   await off.registration.syncTables();
-  await off.registration.rebuildTables();
+  await rulesChanged(off.registration);
   assert.equal(tableIds(chrome).length, 3, 'still registered');
 
   // Flag on again, user scripts allowed again.
@@ -671,7 +718,7 @@ test('tables, rules that will not compile: the old tables are removed, not left 
 
   const second = setupTables({ chrome });
   second.ctx.failLoad = new Error('IndexedDB is gone');
-  await assert.doesNotReject(second.registration.rebuildTables());
+  await assert.doesNotReject(rulesChanged(second.registration));
   assert.deepEqual(tableIds(chrome), [], 'a table that may hold a deleted rule is worse than no table');
   assert.equal(stampOf(chrome).dropped, true);
   assert.match(second.ctx.errors[0].message, /IndexedDB is gone/);
@@ -679,7 +726,7 @@ test('tables, rules that will not compile: the old tables are removed, not left 
 
   // The next change to the rules tries again.
   second.ctx.failLoad = null;
-  await second.registration.rebuildTables();
+  await rulesChanged(second.registration);
   assert.deepEqual(tableIds(chrome), [LIST_0.id, LIST_1.id, USER.id].sort());
   assert.equal(stampOf(chrome).dropped, undefined);
 });
@@ -716,7 +763,7 @@ test('tables, the flag\'s key gone with tables on record: removed like a switch-
   const first = setupTables({ chrome });
   await first.registration.sync();
   await first.registration.syncTables();
-  assert.deepEqual(Object.keys(recordOn(chrome).value).sort(), ['pair', 'src', 'tables']);
+  assert.deepEqual(Object.keys(recordOn(chrome).value).sort(), ['pair', 'src', 'tables', 'usr']);
 
   const second = setupTables({ chrome, state: 'unset' });
   await second.registration.sync();
@@ -729,7 +776,7 @@ test('tables, the flag\'s key gone with tables on record: removed like a switch-
   const third = setupTables({ chrome, state: 'unset' });
   await third.registration.sync();
   await third.registration.syncTables();
-  await third.registration.rebuildTables();
+  await rulesChanged(third.registration);
   assert.equal(chrome.calls.length, 0);
 });
 
@@ -743,32 +790,86 @@ test('tables are on record before one is registered', async () => {
   chrome.userScripts.register = async (scripts) => { order.push('register'); return register(scripts); };
 
   await registration.syncTables();
-  assert.deepEqual(order, ['record {"tables":true,"src":"t1"}', 'register', 'register']);
+  assert.deepEqual(order, ['record {"tables":true,"src":"t1","usr":"t2"}', 'register', 'register']);
   assert.equal(stampOf(chrome).src, 't1', 'and the record script says which rules they were built from');
+  assert.equal(stampOf(chrome).usr, 't2', 'the lists\' and the user\'s own');
 });
 
-test('tables and pair share one queue: a sync requested after a rebuild runs after it', async () => {
+// ---------------------------------------------------------------------------
+// Nothing waits for a table compile
+// ---------------------------------------------------------------------------
+
+const soon = (ms = 250) => new Promise((resolve) => { setTimeout(() => resolve('timeout'), ms); });
+
+test('the pair does not wait behind a table compile: its exclusions land while the tables are still being built', async () => {
+  // It used to share one queue with the tables, so pausing a site waited for
+  // whatever the tables were doing: compiling 14,000 rules, on a first start.
+  const { chrome, registration, ctx } = setupTables();
+  let release;
+  ctx.loadGate = new Promise((resolve) => { release = resolve; });
+  const tablesDone = registration.syncTables(); // a first build, held in its compile
+
+  ctx.allowlist = ['news.example'];
+  const first = await Promise.race([registration.sync().then(() => 'pair'), soon()]);
+  assert.equal(first, 'pair', 'the pair\'s sync finished on its own');
+  assert.deepEqual(registered(chrome).map((script) => script.excludeMatches),
+    [['*://*.news.example/*'], ['*://*.news.example/*']]);
+  assert.deepEqual(tableIds(chrome), [], 'while no table was registered yet');
+
+  release();
+  await tablesDone;
+  assert.equal(tableIds(chrome).length, 3);
+  assert.deepEqual(ctx.errors, []);
+});
+
+test('a change to the rules is noted at once; the compile follows, and a worker stopped before it is caught up later', async () => {
+  const chrome = makeChromeStub();
+  await setupTables({ chrome }).registration.syncTables();
+  const builtFrom = recordOn(chrome).value.src;
+  const LIST_1B = shard('1', 'e'.repeat(16), 'one.example');
+
+  const second = setupTables({ chrome, tables: [LIST_0, LIST_1B, USER] });
+  chrome.calls.clear();
+  await second.registration.noteRulesChanged();
+  assert.notEqual(recordOn(chrome).value.src, builtFrom, 'the token has moved: the tables are on record as behind');
+  assert.deepEqual(second.ctx.loads, [], 'and nothing was compiled to say so');
+  assert.deepEqual(userScriptCalls(chrome), [], 'nor was Chrome asked anything');
+  assert.ok(tableIds(chrome).includes(LIST_1.id), 'the old table is still there');
+
+  // The worker is stopped before it compiles. The next start sees the mismatch.
+  const third = setupTables({ chrome, tables: [LIST_0, LIST_1B, USER] });
+  await third.registration.syncTables();
+  assert.deepEqual(third.ctx.loads, ['all']);
+  assert.deepEqual(tableIds(chrome), [LIST_0.id, LIST_1B.id, USER.id].sort());
+  assert.equal(stampOf(chrome).src, recordOn(chrome).value.src, 'and the stamp says which rules it was built from');
+
+  chrome.calls.clear();
+  await setupTables({ chrome, tables: [LIST_0, LIST_1B, USER] }).registration.syncTables();
+  assert.deepEqual(userScriptCalls(chrome), ['getScripts'], 'the steady state again');
+});
+
+test('a user-filter change moves the user\'s token only, and only the user\'s table is compiled', async () => {
+  const chrome = makeChromeStub();
+  await setupTables({ chrome }).registration.syncTables();
+  const before = { ...recordOn(chrome).value };
+  const USER_2 = shard('user', 'd'.repeat(16), 'mine.example');
+
+  const second = setupTables({ chrome, tables: [LIST_0, LIST_1, USER_2] });
+  await second.registration.noteRulesChanged({ userOnly: true });
+  assert.equal(recordOn(chrome).value.src, before.src, 'the lists\' token is where it was');
+  assert.notEqual(recordOn(chrome).value.usr, before.usr);
+
+  await second.registration.syncTables();
+  assert.deepEqual(second.ctx.loads, ['user']);
+  assert.deepEqual(tableIds(chrome), [LIST_0.id, LIST_1.id, USER_2.id].sort());
+});
+
+test('a rules change with no table on record writes nothing: there is nothing to be behind', async () => {
   const { chrome, registration } = setupTables();
-  const order = [];
-  const getScripts = chrome.userScripts.getScripts;
-  chrome.userScripts.getScripts = async (query) => {
-    await new Promise((resolve) => setTimeout(resolve, 5));
-    order.push('tables');
-    return getScripts(query);
-  };
-  const query = chrome.scripting.getRegisteredContentScripts;
-  chrome.scripting.getRegisteredContentScripts = async (q) => {
-    order.push('pair');
-    return query(q);
-  };
-
-  // Requested back to back and neither awaited: the order the two run in is
-  // what this test is about.
-  void registration.rebuildTables();
-  void registration.sync();
-  await registration.settled();
-
-  assert.deepEqual(order, ['tables', 'pair']);
+  await registration.noteRulesChanged();
+  await registration.noteRulesChanged({ userOnly: true });
+  assert.equal(recordOn(chrome).value, null);
+  assert.equal(chrome.calls.length, 0);
 });
 
 // ---------------------------------------------------------------------------
@@ -780,7 +881,7 @@ test('tables, a namespace that throws when read (before Chrome 138, no Developer
   const { registration, ctx } = setupTables({ chrome });
   await registration.sync();
   await registration.syncTables();
-  await registration.rebuildTables();
+  await rulesChanged(registration);
 
   assert.deepEqual(ctx.errors, [], 'a user who has not allowed user scripts is not an error');
   assert.deepEqual(userScriptCalls(chrome), []);
@@ -796,7 +897,7 @@ test('tables, a rebuild skipped because the namespace throws is made good once i
 
   chrome._userScripts._throwing = true;
   const second = setupTables({ chrome, tables: [LIST_0, LIST_1, USER_2] });
-  await second.registration.rebuildTables({ userOnly: true });
+  await rulesChanged(second.registration, { userOnly: true });
   assert.deepEqual(second.ctx.errors, []);
   assert.ok(tableIds(chrome).includes(USER.id), 'still registered, dormant');
 
@@ -837,14 +938,14 @@ test('a rebuild asked for before the record has been read does not write over it
   await first.registration.sync();
   await first.registration.syncTables();
   const stored = structuredClone(recordOn(chrome).value);
-  assert.deepEqual(Object.keys(stored).sort(), ['pair', 'src', 'tables']);
+  assert.deepEqual(Object.keys(stored).sort(), ['pair', 'src', 'tables', 'usr']);
 
   // The next worker life: the index is rebuilt in the first stage of start-up,
   // before the memory cache, and with it the record, has been read.
   const store = unreadRecord(chrome, stored);
   const USER_2 = shard('user', 'd'.repeat(16), 'mine.example');
   const second = setupTables({ chrome, tables: [LIST_0, LIST_1, USER_2] });
-  await second.registration.rebuildTables();
+  await rulesChanged(second.registration);
 
   assert.equal(store.value.pair, true, 'the pair is still on record: a later clean-up depends on it');
   assert.equal(store.value.tables, true);
@@ -871,7 +972,7 @@ test('flag never stored, record not read yet: nothing is read, written or called
   const store = unreadRecord(chrome, { tables: true, src: 'as-built' });
   const { registration } = setupTables({ chrome, state: 'unset' });
 
-  await registration.rebuildTables();
+  await rulesChanged(registration);
   assert.equal(chrome.calls.length, 0, 'a user who never enabled the flag pays no call');
   assert.equal(store.loads, 0, 'and no read');
   assert.deepEqual(store.writes, []);
@@ -891,7 +992,7 @@ test('a record that cannot be read at all: nothing is registered and nothing is 
   const { registration } = setupTables({ chrome });
   await registration.sync();
   await registration.syncTables();
-  await registration.rebuildTables();
+  await rulesChanged(registration);
   assert.equal(registered(chrome).length, 0);
   assert.equal(chrome._userScripts._registered.size, 0);
   assert.deepEqual(store.writes, []);
@@ -911,7 +1012,7 @@ test('tables that could not be removed do not look current at the next start', a
   second.ctx.failLoad = new Error('IndexedDB is gone');
   const unregister = chrome.userScripts.unregister;
   chrome.userScripts.unregister = async () => { throw new Error('boom'); };
-  await second.registration.rebuildTables();
+  await rulesChanged(second.registration);
   assert.equal(tableIds(chrome).length, 3, 'still registered');
   assert.deepEqual(stampOf(chrome), before, 'with the stamp they had');
   assert.equal(second.ctx.errors.length, 1);
@@ -923,4 +1024,87 @@ test('tables that could not be removed do not look current at the next start', a
   assert.deepEqual(third.ctx.loads, ['all'], 'compiled again: nothing vouches for what is registered');
   assert.equal(stampOf(chrome).src, recordOn(chrome).value.src);
   assert.notEqual(stampOf(chrome).src, before.src);
+});
+
+test('tables that could not be removed are replaced whole by the next sync that can, whatever their stamp says', async () => {
+  const chrome = makeChromeStub();
+  await setupTables({ chrome }).registration.syncTables();
+  const before = stampOf(chrome);
+
+  // A site is paused. Chrome takes neither the new exclusions nor, after
+  // that, the removal: the tables stay as they were, and so does their stamp.
+  const { update, unregister } = chrome.userScripts;
+  chrome.userScripts.update = async () => { throw new Error('no update'); };
+  chrome.userScripts.unregister = async () => { throw new Error('no unregister'); };
+  const second = setupTables({ chrome, allowlist: ['news.example'] });
+  await second.registration.syncTables();
+  assert.equal(second.ctx.errors.length, 1);
+  assert.equal(tableIds(chrome).length, 3, 'still registered');
+  assert.deepEqual(stampOf(chrome), before, 'with the stamp they had');
+
+  // Chrome answers again, and the site is no longer paused: the rules and the
+  // exclusions are all as the stamp says. It is still not taken for current,
+  // and a compile that comes out the same does not make it so.
+  chrome.userScripts.update = update;
+  chrome.userScripts.unregister = unregister;
+  chrome.calls.clear();
+  const third = setupTables({ chrome });
+  await third.registration.syncTables();
+  assert.deepEqual(third.ctx.loads, ['all'], 'after a removal that failed, nothing vouches for what is registered');
+  assert.deepEqual(userScriptCalls(chrome), ['getScripts', 'unregister', 'register', 'register'], 'so it is replaced whole');
+  assert.deepEqual(third.ctx.errors, []);
+  assert.deepEqual(tableIds(chrome), [LIST_0.id, LIST_1.id, USER.id].sort());
+
+  chrome.calls.clear();
+  const fourth = setupTables({ chrome });
+  await fourth.registration.syncTables();
+  assert.deepEqual(userScriptCalls(chrome), ['getScripts'], 'and then it is the steady state again');
+  assert.deepEqual(fourth.ctx.loads, []);
+});
+
+test('a switch-off after a removal that failed leaves nothing on record', async () => {
+  const chrome = makeChromeStub();
+  await setupTables({ chrome }).registration.syncTables();
+  const { update, unregister } = chrome.userScripts;
+  chrome.userScripts.update = async () => { throw new Error('no update'); };
+  chrome.userScripts.unregister = async () => { throw new Error('no unregister'); };
+  await setupTables({ chrome, allowlist: ['news.example'] }).registration.syncTables();
+  chrome.userScripts.update = update;
+  chrome.userScripts.unregister = unregister;
+
+  const off = setupTables({ chrome, state: 'off' });
+  await off.registration.syncTables();
+  assert.equal(chrome._userScripts._registered.size, 0);
+  assert.equal(recordOn(chrome).value, null);
+});
+
+test('a change to the rules that cannot be put on record is not swallowed, and is not forgotten', async () => {
+  const chrome = makeChromeStub();
+  await setupTables({ chrome }).registration.syncTables();
+  const store = recordOn(chrome);
+  const builtFrom = store.value.src;
+  const LIST_1B = shard('1', 'e'.repeat(16), 'one.example');
+
+  // Storage takes no write. The caller is told: it must not certify a change
+  // the tables would never hear of.
+  const set = store.set;
+  store.set = async () => { throw new Error('QUOTA_BYTES quota exceeded'); };
+  const second = setupTables({ chrome, tables: [LIST_0, LIST_1B, USER] });
+  await assert.rejects(second.registration.noteRulesChanged(), /QUOTA_BYTES/);
+  assert.equal(store.value.src, builtFrom);
+
+  // The sync that follows tries the same write, and is not taken in by a stamp
+  // that still matches: it fails loudly and leaves the tables alone.
+  await second.registration.syncTables();
+  assert.equal(second.ctx.errors.length, 1);
+  assert.match(second.ctx.errors[0].message, /QUOTA_BYTES/);
+  assert.deepEqual(second.ctx.loads, []);
+
+  // Storage answers again: the same worker life makes the change good.
+  store.set = set;
+  await second.registration.syncTables();
+  assert.notEqual(store.value.src, builtFrom);
+  assert.deepEqual(second.ctx.loads, ['all']);
+  assert.deepEqual(tableIds(chrome), [LIST_0.id, LIST_1B.id, USER.id].sort());
+  assert.equal(stampOf(chrome).src, store.value.src);
 });

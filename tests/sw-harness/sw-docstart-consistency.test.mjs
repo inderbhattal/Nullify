@@ -26,6 +26,7 @@ import test from 'node:test';
 import {
   SCRIPTLET_BOOT_SCRIPT_ID,
   SCRIPTLET_RELAY_SCRIPT_ID,
+  SCRIPTLET_TABLE_STAMP_ID,
 } from '../../src/background/scriptlet-registration.js';
 import { loadServiceWorker, samplePackagedSources } from './sw-loader.mjs';
 
@@ -384,5 +385,163 @@ test('a second read of the memory cache does not put an older record back over a
   assert.deepEqual(later.filter((call) => call.api === 'storage.set' && 'docStartRegistered' in call.entries), [],
     'and nothing was written from the older copy');
   assert.deepEqual(later.filter((call) => call.api === 'userScripts.register').length, 0, 'nor was any table built again');
+  done(loaded);
+});
+
+// ---------------------------------------------------------------------------
+// Nothing on a start-up path, and no allowlist change, waits for the tables
+// ---------------------------------------------------------------------------
+
+const within = (promise, ms = 1500) => Promise.race([
+  promise,
+  new Promise((resolve) => { setTimeout(() => resolve('timeout'), ms); }),
+]);
+
+/** Keep every call of `api[method]` pending until `release()`; `restore()` puts the method back. */
+function holdOpen(api, method) {
+  const real = api[method];
+  const held = { calls: 0, released: false, release: null, restore: () => { api[method] = real; } };
+  const gate = new Promise((resolve) => { held.release = () => { held.released = true; resolve(); }; });
+  api[method] = async (...args) => {
+    held.calls += 1;
+    await gate;
+    return real(...args);
+  };
+  return held;
+}
+
+test('a first flag-on start answers pages while the tables are still being registered', async () => {
+  // Compiling 14,000 rules and registering 66 user scripts is an accelerator's
+  // work. No GET_INIT_DATA reply may stand behind it.
+  const { makeChromeStub } = await import('./chrome-stub.mjs');
+  const stub = makeChromeStub();
+  const held = holdOpen(stub.userScripts, 'register');
+  const starting = loadServiceWorker({
+    awaitReady: true,
+    stub,
+    packagedSources: samplePackagedSources(),
+    seed: { userScriptletRules: RULES, ...FLAG_ON },
+  });
+  try {
+    const loaded = await within(starting);
+    assert.notEqual(loaded, 'timeout', 'start-up finished without chrome.userScripts.register having resolved');
+    const reply = await within(getInitData(stub));
+    assert.notEqual(reply, 'timeout', 'and a page is answered');
+    assert.equal(typeof reply.scriptlets, 'string');
+    assert.equal(held.released, false);
+    assert.equal(stub._userScripts._registered.size, 0, 'no table is registered yet');
+  } finally {
+    held.release();
+    const loaded = await starting;
+    await loaded.hooks.whenScriptletRegistrationSettled();
+    assert.ok(held.calls >= 1, 'the registration did start, and finishes on its own');
+    assert.ok(stub._userScripts._registered.size > 1);
+    done(loaded);
+  }
+});
+
+test('pausing a site answers once the pair is excluded there, without waiting for the tables', async () => {
+  const loaded = await life(null, FLAG_ON);
+  const { chrome, hooks } = loaded;
+  assert.ok(chrome._userScripts._registered.size > 1, 'tables are registered');
+  const held = holdOpen(chrome.userScripts, 'update');
+  try {
+    const answer = await within(chrome.runtime.sendMessage({ type: 'ALLOW_SITE', payload: { domain: 'news.example' } }));
+    assert.notEqual(answer, 'timeout', 'the popup is answered without chrome.userScripts.update having resolved');
+    for (const id of PAIR) {
+      assert.deepEqual(chrome.scripting._registered.get(id).excludeMatches, ['*://*.news.example/*'],
+        'the pair is already excluded: with no boot on that host a table there delivers to nobody');
+    }
+    assert.equal(held.released, false);
+  } finally {
+    held.release();
+    await hooks.whenScriptletRegistrationSettled();
+  }
+  assert.ok(held.calls >= 1, 'the tables\' exclusions follow');
+  for (const script of chrome._userScripts._registered.values()) {
+    if (script.matches[0] !== '*://stamp.invalid/*') {
+      assert.ok(script.excludeMatches.includes('*://*.news.example/*'), script.id);
+    }
+  }
+  done(loaded);
+});
+
+const tableScripts = (chrome) => [...chrome._userScripts._registered.values()]
+  .filter((script) => script.id !== SCRIPTLET_TABLE_STAMP_ID);
+const stampOf = (chrome) => JSON.parse(chrome._userScripts._registered.get(SCRIPTLET_TABLE_STAMP_ID).js[0].code.slice(2, -2));
+
+test('a first flag-on start builds the tables once, with the paused sites already in them', async () => {
+  // The index is rebuilt in the first stage of start-up, before the allowlist
+  // has been read. A compile started there would register every table with no
+  // paused site excluded, and every one of them would be updated a moment later.
+  const loaded = await loadServiceWorker({
+    awaitReady: true,
+    packagedSources: samplePackagedSources(),
+    seed: { userScriptletRules: RULES, ...FLAG_ON, allowlist: ['news.example'] },
+  });
+  await loaded.hooks.whenScriptletRegistrationSettled();
+
+  assert.deepEqual(apis(loaded.chrome, 'userScripts.'),
+    ['userScripts.getScripts', 'userScripts.unregister', 'userScripts.register', 'userScripts.register'],
+    'one read, one clean slate, the tables, their stamp');
+  assert.ok(tableScripts(loaded.chrome).length >= 2);
+  for (const script of tableScripts(loaded.chrome)) {
+    assert.ok(script.excludeMatches.includes('*://*.news.example/*'), script.id);
+  }
+  done(loaded);
+});
+
+test('a worker stopped while the tables were being rebuilt catches up at its next start', async () => {
+  const first = await life(null, FLAG_ON);
+  assert.equal(first.hooks.getDocStartRecord().usr, stampOf(first.chrome).usr, 'built from the rules as they are');
+
+  // The user's rules change. That is put on record before anything else, and
+  // the compile it starts gets no further than its first registration: the
+  // worker is stopped.
+  const changed = [...RULES, rule('aopr', ['_later_'])];
+  await first.chrome.storage.local.set({ userScriptletRules: changed });
+  const held = holdOpen(first.chrome.userScripts, 'register');
+  const noted = await within(first.hooks.rebuildScriptletTables({ userOnly: true }));
+  assert.notEqual(noted, 'timeout', 'the change is noted without waiting for the compile it starts');
+  assert.notEqual(first.hooks.getDocStartRecord().usr, stampOf(first.chrome).usr, 'on record as behind, already');
+  for (let turn = 0; turn < 50 && held.calls === 0; turn++) await new Promise((resolve) => { setImmediate(resolve); });
+  assert.equal(held.calls, 1, 'the new table was on its way to Chrome');
+  assert.ok(!tableScripts(first.chrome).some((script) => script.js[0].code.includes('_later_')));
+
+  held.restore();
+  const second = await life(first, { ...FLAG_ON, userScriptletRules: changed });
+  assert.ok(tableScripts(second.chrome).some((script) => script.js[0].code.includes('_later_')),
+    'the next worker life saw that the tables were behind, and compiled them');
+  assert.equal(second.hooks.getDocStartRecord().usr, stampOf(second.chrome).usr);
+  done(second);
+});
+
+test('a rules change that cannot be put on record fails the index rebuild inside its dirty window', async () => {
+  const loaded = await loadServiceWorker({
+    awaitReady: true,
+    packagedSources: samplePackagedSources(),
+    seed: { userScriptletRules: RULES, ...FLAG_ON },
+  });
+  const { chrome, hooks } = loaded;
+  await hooks.whenScriptletRegistrationSettled();
+  assert.equal(hooks.getDocStartRecord().src, stampOf(chrome).src);
+  assert.equal(await hooks.isRuleIndexInterrupted(), false);
+
+  // The index is rebuilt, as a list refresh would, and the one write that says
+  // the tables are now behind it fails.
+  const fired = chrome.storage.local._failNextWrite((keys) => keys.includes('docStartRegistered'));
+  const mark = chrome.calls.length;
+  await assert.rejects(hooks.queueActiveIndexRebuild());
+  assert.equal(fired(), true);
+  assert.equal(await hooks.isRuleIndexInterrupted(), true,
+    'the rebuild is not certified: the next start repairs the index, and notes the change again');
+
+  // The sync is started all the same, and tries that write again.
+  await hooks.whenScriptletRegistrationSettled();
+  const written = chrome.calls.entries.slice(mark)
+    .filter((call) => call.api === 'storage.set' && 'docStartRegistered' in call.entries && !call.failed);
+  assert.ok(written.length >= 1, 'this worker life made the change good');
+  assert.ok(apis(chrome, 'userScripts.').length > 0);
+  assert.equal(hooks.getDocStartRecord().src, stampOf(chrome).src, 'and the tables were compiled against it');
   done(loaded);
 });

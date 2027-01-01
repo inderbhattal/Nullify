@@ -28,8 +28,12 @@
  * So whenever a table cannot be kept right — its rules cannot be compiled, its
  * exclusions cannot be applied — it is removed, never left as it was.
  *
- * Shaped like youtube-shield-sync.js: a factory over an injected `chrome`, one
- * in-flight chain, and syncs that are safe to run on every worker start.
+ * Shaped like youtube-shield-sync.js: a factory over an injected `chrome`, and
+ * syncs that are safe to run on every worker start. The pair and the tables
+ * each have an in-flight chain of their own. The pair is two cheap calls, and
+ * an allowlist change is answered when they have run. The tables can be a
+ * compile of every rule and sixty registrations: that is started, and nobody
+ * waits for it.
  *
  * WHAT MAY BE REGISTERED is written down (`store`) before anything is
  * registered, and struck out only after it has been unregistered. That record
@@ -47,9 +51,9 @@
  *   'on'         the pair: one query; then nothing (unchanged), one update
  *                (only the allowlist moved), or a full replace of both.
  *                the tables: one small read; then nothing, one update of the
- *                exclusions, or — when told the rules changed, or when nothing
- *                is registered yet — a compile and a replace of exactly the
- *                tables whose content changed.
+ *                exclusions, or — when the rules have changed since they were
+ *                built, or when nothing is registered yet — a compile and a
+ *                replace of exactly the tables whose content changed.
  *
  * Knowing what is registered without reading it back. `getScripts()` returns
  * each script with its code, and the tables are megabytes. So one more user
@@ -59,11 +63,14 @@
  * describes, so Chrome clearing user scripts on an update clears it too, and
  * a worker start reads that one script and nothing else.
  *
- * "Which rules" is a token kept in `store`. A rebuild that could not be done
- * when the rules changed (user scripts were not allowed at that moment) moves
- * the token, so the next sync that can reach the tables sees that they were
- * built from other rules and compiles them again. A rule the user deleted
- * does not keep running from an old table.
+ * "Which rules" is two tokens kept in `store`, one for the lists' rules and
+ * one for the user's own. A change to the rules moves its token at once
+ * (`noteRulesChanged`: one small write, which the caller waits for), and the
+ * stamp carries the tokens its tables were built from. So a sync needs no
+ * telling: tables whose tokens are not the record's are behind, and are
+ * compiled again — by this worker life, or, if it is stopped first or user
+ * scripts were not allowed at that moment, by the next one that can reach
+ * them. A rule the user deleted does not keep running from an old table.
  *
  * Unlike the shield, nothing is injected into tabs that are already open: a
  * document that loaded before the registrations existed already got its
@@ -174,7 +181,7 @@ const freshToken = () => `${Date.now().toString(36)}-${Math.random().toString(36
  *   the YouTube shield's hosts, which keep the late path in this release
  * @param {(options: {userOnly: boolean}) => Promise<Array<{id: string, matches: string[], code: string}>>} [deps.loadTables]
  *   compile the tables from the rules as they are now; without it there are no tables
- * @param {{get: () => ({pair?: true, tables?: true, src?: string}|null|undefined), set: (next: object|null) => Promise<void>, load?: () => Promise<object|null|undefined>}} [deps.store]
+ * @param {{get: () => ({pair?: true, tables?: true, src?: string, usr?: string, redo?: true}|null|undefined), set: (next: object|null) => Promise<void>, load?: () => Promise<object|null|undefined>}} [deps.store]
  *   the persisted record of what may be registered. `get()` is synchronous and
  *   answers `undefined` while the record is not known — not read yet, or
  *   unreadable — and `null` when nothing is on record. `load()` reads it on
@@ -194,7 +201,13 @@ export function createScriptletRegistration({
   store = memoryStore(),
   newToken = freshToken,
 }) {
-  let chain = Promise.resolve();
+  // Three queues, so that nothing short waits behind something long. The pair
+  // is two cheap calls and an allowlist change waits for it; the tables can be
+  // a compile of every rule and sixty registrations, and nobody waits for
+  // those; the record is one small write that both of them make.
+  let pairChain = Promise.resolve();
+  let tableChain = Promise.resolve();
+  let recordChain = Promise.resolve();
   // What this worker life knows about the tables, for the options page.
   // `available`: null until asked, then whether `chrome.userScripts` answered.
   const tableStatus = { available: null, tables: 0 };
@@ -205,10 +218,11 @@ export function createScriptletRegistration({
 
   // ---- the record -----------------------------------------------------------
 
-  // A rebuild was asked for while the record was not known and could not be
-  // read without a Chrome call a never-enabled user must not pay. Taken up by
-  // the next table sync that knows the record.
-  let owedWhileUnknown = false;
+  // Rules that changed without their token having been moved on the record:
+  // it was not known then (and a never-enabled user is not charged a read to
+  // find out), or the write failed. Held here for this worker life, and put on
+  // the record by the next table sync that can.
+  const owed = { src: false, usr: false };
 
   /**
    * The record, read on demand when the cache does not hold it yet.
@@ -224,17 +238,29 @@ export function createScriptletRegistration({
     }
   }
 
-  /** Change the record. `false` strikes a field out; an empty record is `null`. */
-  async function record(changes) {
-    const current = store.get();
-    // Merging into "not known" would write a partial record over the stored
-    // one, and lose whatever it said was registered.
-    if (current === undefined) throw new Error('The record of what is registered is not known; it is not written over');
-    const next = { ...(current || {}), ...changes };
-    for (const key of Object.keys(next)) {
-      if (next[key] === false || next[key] === undefined) delete next[key];
-    }
-    await store.set(Object.keys(next).length === 0 ? null : next);
+  /**
+   * Change the record. `false` or `undefined` strikes a field out; an empty
+   * record is `null`. One change at a time: each reads the record as the one
+   * before left it.
+   * @param {object} changes
+   * @param {((current: object) => boolean)|null} [onlyIf] asked when the
+   *   change's turn comes; false leaves the record as it is
+   */
+  function record(changes, onlyIf = null) {
+    const write = recordChain.then(async () => {
+      const current = store.get();
+      // Merging into "not known" would write a partial record over the stored
+      // one, and lose whatever it said was registered.
+      if (current === undefined) throw new Error('The record of what is registered is not known; it is not written over');
+      if (onlyIf !== null && !onlyIf(current || {})) return;
+      const next = { ...(current || {}), ...changes };
+      for (const key of Object.keys(next)) {
+        if (next[key] === false || next[key] === undefined) delete next[key];
+      }
+      await store.set(Object.keys(next).length === 0 ? null : next);
+    });
+    recordChain = write.catch(() => {});
+    return write;
   }
 
   // ---- the pair -------------------------------------------------------------
@@ -375,7 +401,7 @@ export function createScriptletRegistration({
     };
   }
 
-  /** The record of what is registered: `{ ids, x, src?, dropped? }`, or null when there is none. */
+  /** The record of what is registered: `{ ids, x, src?, usr?, dropped? }`, or null when there is none. */
   async function readStamp(api) {
     const found = await api.getScripts({ ids: [SCRIPTLET_TABLE_STAMP_ID] });
     const code = found?.[0]?.js?.[0]?.code;
@@ -398,38 +424,75 @@ export function createScriptletRegistration({
   }
 
   /**
-   * The rules changed and the registered tables could not be brought along.
-   * Move the token they were built from, so the next sync that can reach them
-   * sees they are behind.
+   * The rules changed. Say so on the record, at once, and do no more: move the
+   * token of the rules that changed (`usr` for the user's own, `src` for the
+   * lists'), so that registered tables are known to be behind until a sync has
+   * compiled them again. One small write, and none when no table is on record:
+   * with the flag never stored and nothing registered, not one Chrome call.
+   *
+   * This is what a caller waits for inside the window that certifies a rule
+   * change (the index rebuild's dirty marker, the user-filter apply). The
+   * compile itself is started by `syncTables()` and waited for by nobody; a
+   * worker stopped before it finishes finds the mismatch at its next start.
+   *
+   * Rejects only when that write fails, so that the caller does not certify a
+   * change the tables would never hear of. A record that cannot even be read
+   * is not a rejection: nothing is written over it, and the change is held in
+   * memory for the next sync of this worker life that does know the record.
+   *
+   * @param {{userOnly?: boolean}} [options]
    */
-  async function noteSkippedRebuild(rebuild) {
-    if (rebuild && store.get()?.tables) await record({ src: newToken() });
+  async function noteRulesChanged({ userOnly = false } = {}) {
+    const which = userOnly ? 'usr' : 'src';
+    const onRecord = getFlagState() === 'unset' ? store.get() : await knownRecord();
+    if (onRecord === undefined) {
+      owed[which] = true;
+      return;
+    }
+    if (!onRecord?.tables) return; // nothing is registered, so nothing can be behind
+    try {
+      await record({ [which]: newToken() });
+    } catch (err) {
+      owed[which] = true; // this worker life keeps trying
+      throw err;
+    }
   }
 
   /**
-   * @param {{rebuild: boolean, userOnly: boolean}} options `rebuild`: the rules
-   *   changed, compile them again. `userOnly`: only the user's own did.
+   * Bring the tables in line: registered at all, built from the rules as they
+   * are (the tokens say), carrying the exclusions of the day.
    */
-  async function runTableSync({ rebuild: asked, userOnly }) {
+  async function runTableSync() {
     const state = getFlagState();
     const onRecord = state === 'unset' ? store.get() : await knownRecord();
-    if (onRecord === undefined) {
-      // Not known is not "nothing on record": nothing is decided and nothing
-      // is written. That the rules changed is remembered for the sync that
-      // does know.
-      if (asked) owedWhileUnknown = true;
-      return;
+    // Not known is not "nothing on record": nothing is decided and nothing is
+    // written.
+    if (onRecord === undefined) return;
+    if (owed.src || owed.usr) {
+      // Taken before the write, so that a change noted meanwhile is not lost
+      // with it; given back if the write fails.
+      const due = { src: owed.src, usr: owed.usr };
+      owed.src = false;
+      owed.usr = false;
+      if (onRecord?.tables) {
+        const moved = {};
+        if (due.src) moved.src = newToken();
+        if (due.usr) moved.usr = newToken();
+        try {
+          await record(moved);
+        } catch (err) {
+          owed.src = owed.src || due.src;
+          owed.usr = owed.usr || due.usr;
+          throw err;
+        }
+      }
     }
-    const rebuild = asked || owedWhileUnknown;
-    owedWhileUnknown = false;
+
     const wanted = state === 'on';
     const leftovers = state === 'off' || Boolean(onRecord?.tables);
     if (!wanted && !leftovers) return;
 
-    if (tablesUnavailable) { // asked once per worker life
-      await noteSkippedRebuild(rebuild);
-      return;
-    }
+    if (tablesUnavailable) return; // asked once per worker life
 
     // Read with care: before Chrome 138 the namespace itself throws when it is
     // touched without Developer mode. That is the same as its absence.
@@ -444,7 +507,6 @@ export function createScriptletRegistration({
       // scripts: the pair carries on alone. Asked again at the next start.
       tablesUnavailable = true;
       tableStatus.available = false;
-      await noteSkippedRebuild(rebuild);
       return;
     }
 
@@ -459,10 +521,12 @@ export function createScriptletRegistration({
       } catch {
         tablesUnavailable = true;
         tableStatus.available = false;
-        await noteSkippedRebuild(rebuild);
         return;
       }
-      if (onRecord?.tables || onRecord?.src) await record({ tables: false, src: false });
+      const left = store.get();
+      if (left?.tables || left?.src || left?.usr || left?.redo) {
+        await record({ tables: false, src: false, usr: false, redo: false });
+      }
       return;
     }
 
@@ -474,22 +538,26 @@ export function createScriptletRegistration({
       // Chrome 138, Developer mode) is off.
       tablesUnavailable = true;
       tableStatus.available = false;
-      await noteSkippedRebuild(rebuild);
       return;
     }
     tableStatus.available = true;
     if (stamp !== null) tableStatus.tables = stamp.ids.length;
     // Tables registered by a build that kept no record: put them on it.
-    if (stamp !== null && stamp.ids.length > 0 && !onRecord?.tables) await record({ tables: true });
+    if (stamp !== null && stamp.ids.length > 0 && !store.get()?.tables) await record({ tables: true });
 
     const excludeMatches = tableExcludeMatches();
     const x = contentHash(excludeMatches.join('\n'));
-    let src = onRecord?.src;
-    // Built from the rules as they are? Not if a rebuild was skipped since.
-    const current = stamp !== null && stamp.src === src;
+    let { src, usr } = store.get() || {};
+    // Built from the rules as they are? Each token moves when its rules do.
+    const listCurrent = stamp !== null && stamp.src === src;
+    const userCurrent = stamp !== null && stamp.usr === usr;
     // Removed because its exclusions could not be applied, and they have
     // changed since: worth one more try.
     const retry = stamp !== null && stamp.dropped === true && stamp.x !== x;
+    // A removal failed (`dropTables`, below): nothing vouches for what is
+    // registered, not even its stamp, so it is replaced whole whatever the
+    // tokens say.
+    const unvouched = store.get()?.redo === true;
 
     /**
      * Fail closed. A table that cannot be kept right — rules that will not
@@ -500,23 +568,24 @@ export function createScriptletRegistration({
     const dropTables = async (err) => {
       try {
         await api.unregister();
-        await writeStamp(api, { ids: [], x, src, dropped: true }, { exists: false });
+        await writeStamp(api, { ids: [], x, src, usr, dropped: true }, { exists: false });
+        if (unvouched) await record({ redo: false }); // a clean slate, and a stamp that says so
       } catch {
-        // The tables may still be registered, with a stamp that says they are
-        // current. Move the token they were built from, so that the next sync
-        // that reaches the API does not take them for current and rebuilds or
-        // removes them. (If it was only the stamp that could not be written,
-        // the next start finds no stamp and starts over, which is the same.)
+        // The tables may still be registered, some of them or all, under a
+        // stamp that says they are current. Moving a token would only have
+        // them compiled again and compared with that stamp, and a compile
+        // that comes out the same would bless them. So the record says that
+        // nothing vouches for them: the next sync that reaches the API
+        // replaces them whole, or removes them.
         try {
-          src = newToken();
-          await record({ tables: true, src });
+          await record({ tables: true, redo: true });
         } catch { /* nothing more can be done from here; the error below is reported */ }
       }
       tableStatus.tables = 0;
       throw err;
     };
 
-    if (!rebuild && current && !retry) {
+    if (stamp !== null && listCurrent && userCurrent && !retry && !unvouched) {
       if (stamp.x === x) return; // the steady state: one small read, no write
       try {
         if (stamp.ids.length > 0) {
@@ -531,15 +600,17 @@ export function createScriptletRegistration({
       return;
     }
 
-    // On record before a table is registered.
-    if (!store.get()?.tables || src === undefined) {
+    // On record, with the tokens the build will be stamped with, before a
+    // table is registered.
+    if (!store.get()?.tables || src === undefined || usr === undefined) {
       src = src ?? newToken();
-      await record({ tables: true, src });
+      usr = usr ?? newToken();
+      await record({ tables: true, src, usr });
     }
 
-    // Only the user's table, if that is all that changed and the rest is
-    // known to be current.
-    const onlyUser = rebuild && userOnly && current && stamp.dropped !== true;
+    // Only the user's table, if only the user's rules have moved and the rest
+    // is known to be current.
+    const onlyUser = stamp !== null && listCurrent && !userCurrent && stamp.dropped !== true && !unvouched;
     let shards;
     try {
       shards = await loadTables({ userOnly: onlyUser });
@@ -553,7 +624,8 @@ export function createScriptletRegistration({
         const all = onlyUser ? await loadTables({ userOnly: false }) : shards;
         await api.unregister();
         if (all.length > 0) await api.register(all.map((shard) => tableRegistration(shard, excludeMatches)));
-        await writeStamp(api, { ids: all.map((shard) => shard.id), x, src }, { exists: false });
+        await writeStamp(api, { ids: all.map((shard) => shard.id), x, src, usr }, { exists: false });
+        if (unvouched) await record({ redo: false });
       } catch (err) {
         // A clean slate and a record of it, so the next worker start does not
         // compile everything again only to fail the same way.
@@ -561,7 +633,7 @@ export function createScriptletRegistration({
       }
     };
 
-    if (stamp === null) {
+    if (stamp === null || unvouched) {
       await replaceAll();
       return;
     }
@@ -573,8 +645,17 @@ export function createScriptletRegistration({
     const remove = stamp.ids.filter((id) => !wantedSet.has(id));
     const add = shards.filter((shard) => !registered.has(shard.id));
     const excludesMoved = stamp.x !== x;
-    const recordMoved = stamp.src !== src || stamp.dropped === true;
-    if (remove.length === 0 && add.length === 0 && !excludesMoved && !recordMoved) return;
+
+    if (remove.length === 0 && add.length === 0 && !excludesMoved && stamp.dropped !== true) {
+      // The rules changed and no table did: what is registered is what was
+      // just compiled, and the stamp describes it already. So the record takes
+      // the stamp's tokens back: one small storage write, and no write to the
+      // megabytes of user scripts at all. Only if the rules have not changed
+      // once more since this sync read the record: then the tokens stay
+      // apart, and the sync that change started compiles again.
+      await record({ src: stamp.src, usr: stamp.usr }, (now) => now.src === src && now.usr === usr);
+      return;
+    }
 
     try {
       if (remove.length > 0) await api.unregister({ ids: remove });
@@ -583,7 +664,8 @@ export function createScriptletRegistration({
         const stay = wantedIds.filter((id) => registered.has(id));
         if (stay.length > 0) await api.update(stay.map((id) => ({ id, excludeMatches })));
       }
-      await writeStamp(api, { ids: wantedIds, x, src }, { exists: true });
+      // The stamp says which rules this is built from now.
+      await writeStamp(api, { ids: wantedIds, x, src, usr }, { exists: true });
     } catch {
       // An id the record named was not registered, or one it did not name
       // was: a worker was stopped between the two writes. Replace everything.
@@ -593,9 +675,13 @@ export function createScriptletRegistration({
 
   // ---- entry points ---------------------------------------------------------
 
-  const enqueue = (work) => {
-    chain = chain.then(work).catch((err) => { reportError(err); });
-    return chain;
+  const syncPair = () => {
+    pairChain = pairChain.then(runSync).catch((err) => { reportError(err); });
+    return pairChain;
+  };
+  const syncTables = () => {
+    tableChain = tableChain.then(runTableSync).catch((err) => { reportError(err); });
+    return tableChain;
   };
 
   return {
@@ -603,15 +689,30 @@ export function createScriptletRegistration({
      * Bring the pair in line with the flag and the allowlist. Calls are run
      * one after another, each reading the state as it is when its turn comes,
      * so the last one requested decides. Never rejects: a failure is reported
-     * and the next sync starts from a fresh query.
+     * and the next sync starts from a fresh query. It does not wait for the
+     * tables: an allowlist change is answered when this has run.
      */
-    sync: () => enqueue(runSync),
-    /** The same for the tables: is anything registered, is it current, are its exclusions? */
-    syncTables: () => enqueue(() => runTableSync({ rebuild: false, userOnly: false })),
-    /** The rules changed: compile the tables again and replace the ones that differ. */
-    rebuildTables: ({ userOnly = false } = {}) => enqueue(() => runTableSync({ rebuild: true, userOnly })),
-    /** Resolves when everything requested so far has run. */
-    settled: () => chain,
+    sync: syncPair,
+    /**
+     * The same for the tables, on a queue of their own: registered, built from
+     * the current rules, carrying the current exclusions. This is where a
+     * compile happens, so a start-up path or a message handler starts it and
+     * does not wait for it.
+     */
+    syncTables,
+    /**
+     * The rules changed: put that on record. A caller waits for this and
+     * starts `syncTables()` after it, without waiting for that.
+     */
+    noteRulesChanged,
+    /** Resolves when everything requested so far, and anything that requested in turn, has run. */
+    settled: async () => {
+      for (;;) {
+        const seen = [pairChain, tableChain, recordChain];
+        await Promise.all(seen);
+        if (seen[0] === pairChain && seen[1] === tableChain && seen[2] === recordChain) return;
+      }
+    },
     pairRegistered,
     /** @returns {{available: boolean|null, tables: number}} */
     tableStatus: () => ({ ...tableStatus }),

@@ -143,6 +143,9 @@ test('flag on: allowing a site updates every table\'s exclusions and registers n
   chrome.calls.clear();
 
   await hooks.allowSite('news.example');
+  // The answer does not wait for the tables (sw-docstart-consistency pins
+  // that); this test is about what they end up as.
+  await hooks.whenScriptletRegistrationSettled();
 
   assert.deepEqual(callNames(chrome), ['getScripts', 'update', 'update']);
   for (const script of tables(chrome)) {
@@ -203,7 +206,8 @@ test('flag on: a change to the index replaces only the table it lands in', async
   // One more rule for one site, as a list refresh would bring.
   await hooks.db.putBulkScriptletRules([{ name: 'noeval', domains: ['site7.example'], args: [] }]);
   chrome.calls.clear();
-  await hooks.rebuildScriptletTables();
+  await hooks.rebuildScriptletTables(); // the change is on record; the compile has only been started
+  await hooks.whenScriptletRegistrationSettled();
 
   const after = tableIds(chrome, 'list');
   const replaced = before.filter((id) => !after.includes(id));

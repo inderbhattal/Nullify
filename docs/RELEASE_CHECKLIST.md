@@ -409,8 +409,22 @@ node scripts/serve-detectors.mjs   # loopback only; prints each page load's resu
   - [ ] An update. Reload the extension from chrome://extensions (Chrome
         clears user scripts on an update): About shows the tables
         registered again, and the fixture still passes `head-script-race`.
+        Nothing waits for them any more: open the fixture in the same
+        second as the reload, with every list on. It is served at once
+        (every trap named; `head-script-race` may read `detected` on that
+        one load); the tables follow, and the next reload passes it.
   - [ ] Pause Nullify on `detectors.localhost`: no trap is named and the
         record's tables all carry the host in `excludeMatches`. Resume.
+        The popup answers when the pair is excluded there; the tables
+        follow a moment later, so read their `excludeMatches` after the
+        popup has closed, not in the same breath.
+  - [ ] A worker stopped in the middle. Edit My Filters (add one scriptlet
+        line for `detectors.localhost`) and, as soon as it is saved, stop
+        the worker: chrome://serviceworker-internals → Stop. Open the
+        fixture, which starts it again: the new trap is named, and once
+        About shows the tables the record's `…-table-user-…` id is not the
+        one from before the edit. `(await chrome.storage.local.get('docStartRegistered')).docStartRegistered`
+        and the stamp carry the same `src` and `usr`.
   - [ ] A rule deleted while user scripts were off. Switch "Allow User
         Scripts" off, delete one of the fixture's scriptlet lines from My
         Filters, switch it on again and `chrome.runtime.reload()`. The

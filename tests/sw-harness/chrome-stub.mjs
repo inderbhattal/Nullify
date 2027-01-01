@@ -224,6 +224,8 @@ export function makeChromeStub({ extensionId = 'nullify-test-id', userScripts: u
     let pendingReadFault = null;
     // One read held on its own, armed by `_holdNextRead`.
     let pendingHeldRead = null;
+    // One-shot write fault, armed by `_failNextWrite`.
+    let pendingWriteFault = null;
     const normalizeKeys = (keys) => {
       if (keys == null) return [];
       if (typeof keys === 'string') return [keys];
@@ -313,7 +315,24 @@ export function makeChromeStub({ extensionId = 'nullify-test-id', userScripts: u
         }
         return withReadCallback(out, cb);
       },
+      /**
+       * Make the next `set` whose keys satisfy the predicate fail the way a
+       * read does, with `runtime.lastError` set, and store nothing. One-shot.
+       * Returns `() => fired`.
+       */
+      _failNextWrite(predicate = () => true) {
+        const fault = { predicate, fired: false };
+        pendingWriteFault = fault;
+        return () => fault.fired;
+      },
       set: (entries, cb) => {
+        if (pendingWriteFault && pendingWriteFault.predicate(Object.keys(entries))) {
+          const fault = pendingWriteFault;
+          pendingWriteFault = null;
+          fault.fired = true;
+          calls.push({ api: 'storage.set', entries, failed: true });
+          return failRead(cb, null);
+        }
         calls.push({ api: 'storage.set', entries });
         // Clone like real chrome.storage does — storing live references lets
         // later in-memory mutations silently rewrite "persisted" state.

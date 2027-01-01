@@ -84,6 +84,103 @@ async function life(previous, seed) {
 const done = ({ hooks, teardown }) => { hooks.cancelPendingStatsPersistForTest(); teardown(); };
 
 // ---------------------------------------------------------------------------
+// Which path a worker takes follows what is registered
+// ---------------------------------------------------------------------------
+
+test('the flag\'s key is removed after a flag-on life: the worker cleans up and never injects beside a live boot', async () => {
+  const first = await life(null, FLAG_ON);
+  assert.equal(pairCount(first.chrome), 2);
+  assert.equal(first.hooks.getDocStartRecord().pair, true, 'on record, as it was before it was registered');
+
+  // The key goes (a tester tidying up in the console). The pair does not.
+  await first.chrome.storage.local.remove('featureFlags');
+  const second = await life(first, {});
+  assert.equal(second.hooks.isFeatureEnabled('docStartScriptlets'), false);
+  assert.equal(pairCount(second.chrome), 0, 'cleaned up, though no flag says so any more');
+
+  // A page that loaded before that clean-up still holds the boot, and a table
+  // may have run there. This worker life must not inject it as well.
+  const injections = scriptPageAnswers(second.chrome);
+  const reply = await getInitData(second.chrome);
+  assert.equal(reply.scriptlets, '[["noeval",[]],["set-constant",["adsEnabled","false"]],["aopr",["_sp_"]]]');
+  assert.equal(injections.length, 0, 'handed over, not injected');
+  // A page with no boot says so, and is injected then.
+  assert.deepEqual(await undelivered(second.chrome), { ok: true });
+  assert.equal(injected(injections).length, 1);
+
+  // The life after that is a user who never enabled the flag.
+  const third = await life(second, {});
+  third.chrome.calls.clear();
+  const again = scriptPageAnswers(third.chrome);
+  const plain = await getInitData(third.chrome);
+  assert.equal('scriptlets' in plain, false);
+  assert.equal(injected(again).length, 1, 'the old way');
+  assert.deepEqual(await undelivered(third.chrome), { ok: false });
+  assert.deepEqual(apis(third.chrome, 'scripting.').filter((api) => api !== 'scripting.executeScript'), [],
+    'and not one call about the pair');
+  done(third);
+});
+
+test('a page that loads between the switch-off and the unregister is not injected beside its boot', async () => {
+  const first = await life(null, FLAG_ON);
+  const second = await life(first, FLAG_OFF);
+  assert.equal(pairCount(second.chrome), 0);
+
+  const injections = scriptPageAnswers(second.chrome);
+  const reply = await getInitData(second.chrome);
+  assert.equal(typeof reply.scriptlets, 'string', 'this worker life keeps handing over');
+  assert.equal(injections.length, 0);
+  done(second);
+});
+
+test('flags and record unreadable for one worker life: the worker asks Chrome what is registered', async () => {
+  const first = await life(null, FLAG_ON);
+  first.hooks.cancelPendingStatsPersistForTest();
+  first.teardown();
+
+  // Every read that carries the flags fails in this life, the retry included.
+  const { chrome } = first;
+  const realGet = chrome.storage.local.get;
+  chrome.storage.local.get = (keys, cb) => {
+    const list = Array.isArray(keys) ? keys : (typeof keys === 'string' ? [keys] : Object.keys(keys || {}));
+    if (list.includes('featureFlags')) chrome.storage.local._failNextRead((wanted) => wanted.includes('featureFlags'));
+    return realGet(keys, cb);
+  };
+  const second = await loadServiceWorker({ awaitReady: true, stub: chrome, idb: first.idb, seed: { userScriptletRules: RULES, ...FLAG_ON } });
+  assert.equal(second.hooks.isFeatureEnabled('docStartScriptlets'), false, 'the flag reads as its default');
+  assert.equal(second.hooks.getDocStartRecord(), undefined, 'and the record is not known');
+  assert.equal(pairCount(chrome), 2, 'nothing is cleaned up on a guess');
+
+  chrome.calls.clear();
+  const injections = scriptPageAnswers(chrome);
+  const reply = await getInitData(chrome);
+  assert.equal(typeof reply.scriptlets, 'string', 'the pair is registered, so the frame may hold a boot');
+  assert.equal(injections.length, 0);
+  assert.deepEqual(apis(chrome, 'scripting.'), ['scripting.getRegisteredContentScripts'], 'learned from Chrome, once');
+  await getInitData(chrome);
+  assert.deepEqual(apis(chrome, 'scripting.'), ['scripting.getRegisteredContentScripts']);
+  chrome.storage.local.get = realGet;
+  done(second);
+});
+
+test('the same unreadable life with nothing registered injects the old way', async () => {
+  const stub = (await import('./chrome-stub.mjs')).makeChromeStub();
+  const realGet = stub.storage.local.get;
+  stub.storage.local.get = (keys, cb) => {
+    const list = Array.isArray(keys) ? keys : (typeof keys === 'string' ? [keys] : Object.keys(keys || {}));
+    if (list.includes('featureFlags')) stub.storage.local._failNextRead((wanted) => wanted.includes('featureFlags'));
+    return realGet(keys, cb);
+  };
+  const loaded = await loadServiceWorker({ awaitReady: true, stub, seed: { userScriptletRules: RULES } });
+  const injections = scriptPageAnswers(stub);
+  const reply = await getInitData(stub);
+  assert.equal('scriptlets' in reply, false);
+  assert.equal(injected(injections).length, 1);
+  stub.storage.local.get = realGet;
+  done(loaded);
+});
+
+// ---------------------------------------------------------------------------
 // The fallback after a table has run
 // ---------------------------------------------------------------------------
 

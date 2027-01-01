@@ -270,6 +270,44 @@ async function syncYouTubeShieldRegistration() {
 // 'unset' syncs are no-ops, and only a stored `false` goes looking for a
 // registration an earlier flag-on life may have left.
 let _scriptletRegistration = null;
+// What may be registered, as stored under DOC_START_REGISTERED and read with
+// the rest of the memory cache. `docStartRecordKnown` is false until that read
+// has succeeded once in this worker life: a failed read is "not known", which
+// is not the same as "nothing registered".
+let cachedDocStartRecord = null;
+let docStartRecordKnown = false;
+// Set as soon as a frame may hold a live boot, and never cleared in a worker
+// life: documents that loaded before a clean-up keep their boot.
+let docStartHandsOverThisLife = false;
+
+/**
+ * `docStartScriptlets` — which way does a frame get its scriptlets?
+ *
+ * true: in the GET_INIT_DATA reply, for the registered boot to run, with
+ * SCRIPTLETS_UNDELIVERED as the fallback. false: the worker injects them
+ * before it replies, as it always has.
+ *
+ * The invariant this guards: the worker injects into a frame only when no boot
+ * can have run a table there, because the injection has a double-execution
+ * guard of its own and would run those specs a second time. So the answer
+ * follows what is (or was, in this worker life) registered, not the flag
+ * alone: a flag switched off, or whose key was removed, leaves the pair in
+ * place until the clean-up has run, and pages loaded before that keep it.
+ * When neither the flags nor the record could be read, Chrome is asked.
+ */
+async function docStartHandsOver() {
+  if (docStartHandsOverThisLife) return true;
+  if (isFeatureEnabled('docStartScriptlets') || cachedDocStartRecord?.pair) {
+    docStartHandsOverThisLife = true;
+    return true;
+  }
+  if (docStartRecordKnown) return false; // read, and nothing of ours is registered
+  const registered = await getScriptletRegistration().pairRegistered();
+  if (registered === false) return false;
+  docStartHandsOverThisLife = true; // registered, or Chrome would not say
+  return true;
+}
+
 function docStartFlagState() {
   if (isFeatureEnabled('docStartScriptlets')) return 'on';
   return hasStoredFeatureFlag('docStartScriptlets') ? 'off' : 'unset';
@@ -287,6 +325,15 @@ function getScriptletRegistration() {
     // document_start, in an order Chrome does not promise.
     shieldMatches: YOUTUBE_SHIELD_TARGETS.map((target) => target.pattern),
     loadTables: loadScriptletTables,
+    store: {
+      get: () => (docStartRecordKnown ? cachedDocStartRecord : undefined),
+      set: async (next) => {
+        await setStorage(StorageKeys.DOC_START_REGISTERED, next);
+        cachedDocStartRecord = next;
+        docStartRecordKnown = true;
+        if (next?.pair) docStartHandsOverThisLife = true;
+      },
+    },
   });
   return _scriptletRegistration;
 }
@@ -2096,6 +2143,10 @@ async function refreshMemoryCache() {
       StorageKeys.GENERIC_EXCEPTION_PRONE,
       StorageKeys.GENERIC_COSMETIC_EXCLUDED_DOMAINS,
       StorageKeys.FEATURE_FLAGS,
+      // One more key in a read every start already makes, so that a user who
+      // never enabled `docStartScriptlets` learns "nothing is registered"
+      // without a Chrome call of its own.
+      StorageKeys.DOC_START_REGISTERED,
     ]);
   } catch (err) {
     if (!(err instanceof StorageReadError)) throw err;
@@ -2116,6 +2167,11 @@ async function refreshMemoryCache() {
   // and the failed-read branch above leaves the previous cache in place.
   cachedFeatureFlags = normalizeFeatureFlags(data[StorageKeys.FEATURE_FLAGS]);
   cachedStoredFeatureFlags = data[StorageKeys.FEATURE_FLAGS];
+  cachedDocStartRecord = data[StorageKeys.DOC_START_REGISTERED] ?? null;
+  docStartRecordKnown = true;
+  // Before the sync below can clean anything up: pages that are already open
+  // may hold the boot this record speaks of.
+  if (cachedDocStartRecord?.pair) docStartHandsOverThisLife = true;
   const rawAllowlist = data[StorageKeys.ALLOWLIST] || [];
   // §4.8: validation applies to stored state too — a legacy allowlist entry
   // like `co.uk` (persisted before write-side validation existed) must be
@@ -5467,8 +5523,10 @@ async function handleMessage(message, sender) {
 
       // `docStartScriptlets` — with the flag on the specs travel in this reply
       // and the content script hands them to the registered boot: no
-      // executeScript, and the reply no longer waits behind five of them.
-      const docStart = isFeatureEnabled('docStartScriptlets');
+      // executeScript, and the reply no longer waits behind five of them. The
+      // same holds while a boot may still be registered although the flag is
+      // not on (`docStartHandsOver`).
+      const docStart = await docStartHandsOver();
       let handedOver = '';
 
       if (!isAllowed && sender.tab?.id) {
@@ -5746,7 +5804,7 @@ async function handleMessage(message, sender) {
       // `payload.ran` is what the frame's boot says it had already run from
       // tables. Those specs are left out, by their encoded form; the list can
       // take specs away from the injection and can add nothing to it.
-      if (!isFeatureEnabled('docStartScriptlets') || !sender.tab?.id) return { ok: false };
+      if (!sender.tab?.id || !(await docStartHandsOver())) return { ok: false };
       const ranEarly = earlyRunFromReport(payload);
       // Not known what ran: inject nothing rather than run a spec twice.
       if (ranEarly === null) return { ok: true };
@@ -6330,6 +6388,8 @@ export const __testHooks = {
   mayRunScriptlet,
   whenScriptletRegistrationSettled: () => getScriptletRegistration().settled(),
   executeScriptlets,
+  docStartHandsOver,
+  getDocStartRecord: () => (docStartRecordKnown ? cachedDocStartRecord : undefined),
   rebuildScriptletTables,
   TRUSTED_ONLY_SCRIPTLETS,
   TRUSTED_FILTER_LIST_IDS,

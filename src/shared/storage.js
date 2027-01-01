@@ -40,6 +40,11 @@ export const StorageKeys = {
   // `{[name]: boolean}` — runtime feature flags (REMEDIATION-2026-09 §2).
   // Read through getFeatureFlag(); the defaults table lives with the consumer.
   FEATURE_FLAGS: 'featureFlags',
+  // `{pair?: true, tables?: true, src?: string}|null` — what `docStartScriptlets`
+  // may have registered with Chrome. Written before anything is registered and
+  // cleared only after it is unregistered, so a worker whose flag is gone still
+  // knows a page may hold a live scriptlet boot (scriptlet-registration.js).
+  DOC_START_REGISTERED: 'docStartRegistered',
 };
 
 /**

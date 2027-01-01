@@ -16,6 +16,7 @@ import {
   INTERIOR_PUBLIC_SUFFIXES,
   TABLE_ID_PREFIX,
   compileScriptletTables,
+  isMatchPatternHost,
 } from '../../src/background/scriptlet-tables.js';
 import { parseLine } from '../../src/shared/filter-parser.js';
 import { isPublicSuffix } from '../../src/shared/psl.js';
@@ -246,6 +247,40 @@ test('user rules get a table of their own, matched by plain suffix, and a generi
   assert.equal(generic.length, 1);
   assert.deepEqual(generic[0].matches, ['*://*/*']);
   assert.deepEqual(tableOf(generic[0]).h, { '*': [[0, 'bank.example']], 'example.com': [1] });
+});
+
+test('isMatchPatternHost answers what the URL parser answers, with or without asking it', () => {
+  const byParser = (host) => {
+    try {
+      return new URL(`http://${host}/`).hostname === host;
+    } catch {
+      return false;
+    }
+  };
+  const hosts = [
+    'example.com', 'www.example.co.uk', 'a.b-c.d', 'abc', 'localhost', 'detectors.localhost', '-a.com', 'a-.com', 'a--b.com',
+    '1.2.3.4', '10.0.0.7', '192.168.1.300', '1.2.3', 'foo.123', 'x.0123', 'x.08', 'a.0x', 'a.0x7f', '0x7f.1', 'a.0xg', 'a.1e3',
+    'a.0b1', 'a.b.999999999999', '4294967296', '4294967295', 'xn--mnchen-3ya.de', 'xn--a.com', 'a.xn--', 'my_host.example',
+    'UPPER.example', 'a..b', '.a', 'a.', '', 'exa mple.com', '[::1]', 'a/b', 'a:80',
+  ];
+  for (const host of hosts) {
+    assert.equal(isMatchPatternHost(host), byParser(host), JSON.stringify(host));
+  }
+  assert.equal(isMatchPatternHost(undefined), false);
+  assert.equal(isMatchPatternHost(7), false);
+});
+
+test('a rule host that no URL could have never becomes a match pattern', () => {
+  // One pattern Chrome cannot parse makes it reject the whole registration,
+  // and with it every other table.
+  const { shards, stats } = compileScriptletTables({
+    shardCount: 2,
+    listRules: [rule('aopr', ['192.168.1.300', 'foo.123', 'fine.example', '10.0.0.7'], ['a'])],
+    userRules: [rule('noeval', ['0x7f.1', 'mine.example'])],
+  });
+  assert.deepEqual(shards.flatMap((shard) => shard.matches).sort(),
+    ['*://*.fine.example/*', '*://*.mine.example/*', '*://10.0.0.7/*']);
+  assert.equal(stats.unexpressible, 3, 'left to the late path, and counted');
 });
 
 test('a user-filter change leaves every list table\'s id alone, and the reverse', () => {

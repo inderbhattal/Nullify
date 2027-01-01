@@ -111,7 +111,11 @@ const CALLS_AT_STARTUP = [
   'storage.get ["filterListsMeta"]',
   'storage.set ruleDataVersion',
   'storage.get ["bloomFilter"]',
-  'storage.get ["settings","allowlist","genericCss","genericProceduralRules","genericExceptionProne","genericCosmeticExcludedDomains","featureFlags"]',
+  // The one line that moved since the record was made: the start-up read
+  // carries one more key, `docStartRegistered`, so that a worker learns
+  // "nothing of ours is registered" without a call of its own. Same call,
+  // same position; no call was added.
+  'storage.get ["settings","allowlist","genericCss","genericProceduralRules","genericExceptionProne","genericCosmeticExcludedDomains","featureFlags","docStartRegistered"]',
   'dnr.getDynamicRules',
   'scripting.getRegisteredContentScripts ["nullify-youtube-shield"]',
   'scripting.registerContentScripts ["nullify-youtube-shield"]',
@@ -371,20 +375,29 @@ test('flag on: a registration Chrome dropped is restored by the next worker life
   second.hooks.cancelPendingStatsPersistForTest();
 });
 
-test('flag switched off: the pair is removed and pages are injected the old way again', async () => {
+test('flag switched off: the pair is removed, and pages are injected the old way from the next worker life', async () => {
   const first = await loadServiceWorker({ awaitReady: true, seed: { ...FLAG_ON, userScriptletRules: [NOEVAL] } });
   assert.equal(pair(first.chrome).filter(Boolean).length, 2);
   first.hooks.cancelPendingStatsPersistForTest();
   first.teardown();
 
+  // The life that cleans up. Pages that loaded before the unregister landed
+  // still hold a boot, so this life keeps handing over (see
+  // sw-docstart-consistency.test.mjs for why).
   const second = await loadServiceWorker({
     stub: first.chrome, idb: first.idb, awaitReady: true, seed: { ...FLAG_OFF, userScriptletRules: [NOEVAL] },
   });
-  const { chrome, hooks } = second;
+  assert.deepEqual(pair(second.chrome), [undefined, undefined], 'no page gets a boot it will never hear from');
+  assert.equal(second.chrome.scripting._registered.has('nullify-youtube-shield'), true);
+  assert.equal(second.hooks.getDocStartRecord(), null, 'and nothing is on record any more');
+  second.hooks.cancelPendingStatsPersistForTest();
+  second.teardown();
 
-  assert.deepEqual(pair(chrome), [undefined, undefined], 'no page gets a boot it will never hear from');
-  assert.equal(chrome.scripting._registered.has('nullify-youtube-shield'), true);
-
+  // The life after it: the old way, exactly.
+  const third = await loadServiceWorker({
+    stub: first.chrome, idb: first.idb, awaitReady: true, seed: { ...FLAG_OFF, userScriptletRules: [NOEVAL] },
+  });
+  const { chrome, hooks } = third;
   const injections = scriptPageAnswers(chrome);
   const reply = await getInitData(chrome);
   assert.deepEqual(injections.map(step), FIVE_CALLS);

@@ -30,7 +30,8 @@
  *
  * Left on the late path, which still delivers them (the dispatcher dedupes):
  * entity scopes (`name.*##+js(…)`), domain-less list rules, hosts that are not
- * plain lower-case hostnames, and user rules with an entity exclusion.
+ * plain lower-case hostnames or that no URL could have (`isMatchPatternHost`),
+ * and user rules with an entity exclusion.
  *
  * Shards. List hosts are spread over `shardCount` tables by a hash of their
  * registrable domain, so a frame is matched by one list table, never two, and
@@ -78,6 +79,36 @@ export const INTERIOR_PUBLIC_SUFFIXES = Object.freeze([
   'xn--hery-ira.xn--mre-og-romsdal-qqb.no', 'xn--vler-qoa.hedmark.no',
   'xn--vler-qoa.xn--stfold-9xa.no',
 ]);
+
+/**
+ * Can `host` stand in a match pattern? The shape a hostname has is not
+ * enough: `192.168.1.300` and `foo.123` have it, fail to parse as hosts, and
+ * one pattern Chrome cannot parse makes it reject the whole registration it
+ * is in. A host is usable when the URL parser hands it back unchanged, which
+ * is also the only form a frame's own hostname ever takes.
+ *
+ * @param {string} host
+ * @returns {boolean}
+ */
+export function isMatchPatternHost(host) {
+  if (typeof host !== 'string') return false;
+  // The common case needs no parser. Lower-case letters, digits and hyphens in
+  // dot-separated labels, no punycode label, and a last label that cannot be
+  // read as a number: the URL parser hands such a host back unchanged, always.
+  // (Asking it for each of 27,000 rule hosts cost the table compile 15 ms.)
+  if (PLAIN_HOST.test(host) && !host.includes('xn--')) {
+    const last = host.slice(host.lastIndexOf('.') + 1);
+    if (!NUMBER_LIKE_LABEL.test(last)) return true;
+  }
+  try {
+    return new URL(`http://${host}/`).hostname === host;
+  } catch {
+    return false;
+  }
+}
+const PLAIN_HOST = /^[a-z0-9-]+(?:\.[a-z0-9-]+)*$/;
+// What a URL parser tries as an IPv4 part: all digits, or `0x` and hex digits.
+const NUMBER_LIKE_LABEL = /^(?:[0-9]+|0x[0-9a-f]*)$/;
 
 /** FNV-1a, 32 bits, over UTF-16 code units. */
 function fnv1a(text, seed = 0x811c9dc5) {
@@ -245,6 +276,16 @@ export function compileScriptletTables({
   };
   const literalDomains = (rule) => (Array.isArray(rule.domains) ? rule.domains : [])
     .filter((domain) => typeof domain === 'string' && domain !== '');
+  // A key becomes a match pattern, so it has to be a host Chrome can parse.
+  const keyable = new Map();
+  const canBeKey = (host) => {
+    let answer = keyable.get(host);
+    if (answer === undefined) {
+      answer = HOSTNAME.test(host) && isMatchPatternHost(host);
+      keyable.set(host, answer);
+    }
+    return answer;
+  };
 
   // ---- list rules -----------------------------------------------------------
   const listTables = Array.from({ length: Math.max(1, shardCount) }, newTable);
@@ -262,7 +303,7 @@ export function compileScriptletTables({
         stats.entityScopes += 1;
         continue;
       }
-      if (!HOSTNAME.test(host)) {
+      if (!canBeKey(host)) {
         stats.unexpressible += 1;
         continue;
       }
@@ -304,7 +345,7 @@ export function compileScriptletTables({
         stats.entityScopes += 1;
         continue;
       }
-      if (!HOSTNAME.test(host)) {
+      if (!canBeKey(host)) {
         stats.unexpressible += 1;
         continue;
       }

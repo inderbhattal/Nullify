@@ -81,6 +81,18 @@ import {
 } from '../src/shared/redirect-resources.js';
 import { cancellationCondition, isMatchAllPattern } from './redirect-exceptions.mjs';
 import { buildBlockIndex, joinRedirectRule } from './redirect-rule-join.mjs';
+import {
+  HEADER_OF_KIND,
+  HEADER_RULE_ID_START,
+  INLINE_POLICIES,
+  PERMISSIONS_REFUSED,
+  conditionsOf,
+  exceptionHalves,
+  frameHalves,
+  headerValueProblem,
+  narrowHalf,
+  takeHeaderOption,
+} from './header-rules.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const RULES_DIR = path.resolve(__dirname, '../rules');
@@ -413,9 +425,11 @@ const RESOURCE_TYPE_MAP = {
  * the domain, and `$denyallow=` lost the exclusion that kept a CDN reachable.
  */
 const IGNORABLE_OPTIONS = new Set([
-  // Cannot be expressed in MV3; other options on the rule still apply.
-  'inline-script',
-  'inline-font',
+  // NOT here: `inline-script` and `inline-font`. They used to be, as "cannot
+  // be expressed", and the rest of the line shipped: `||host^$inline-script`
+  // as a block of every request to the host. They are request types of their
+  // own, which parseOptions records and parseLine turns into header filters
+  // (scripts/header-rules.mjs).
   // NOT here: `empty` and `mp4`. They are redirect shorthands, and were
   // ignored only while there was no resource library; parseOptions maps them.
   // NOT here: `all`. It used to be, on the reasoning that ignoring it yields
@@ -425,6 +439,8 @@ const IGNORABLE_OPTIONS = new Set([
 
 let ruleIdCounter = 1;
 let exceptionIdCounter = 1000000;
+// Header rules neither block nor allow; see HEADER_RULE_ID_START.
+let headerIdCounter = HEADER_RULE_ID_START;
 
 function nextId(isException = false) { 
   return isException ? exceptionIdCounter++ : ruleIdCounter++; 
@@ -672,10 +688,68 @@ function hostLineIn(pattern, optionsStr) {
 }
 
 /**
+ * The header filters a line's `inline-script` / `inline-font` stand for: one
+ * each, over the line's own pattern and scope (scripts/header-rules.mjs).
+ */
+function inlineHeaderLines(pattern, options, exception) {
+  const lines = [];
+  for (const [flag, kind] of [['inlineScript', 'inline-script'], ['inlineFont', 'inline-font']]) {
+    if (!options[flag]) continue;
+    lines.push({
+      type: exception ? 'header-exception' : 'header-modifier',
+      pattern,
+      options,
+      exception,
+      // An exception names the type, not a policy.
+      header: { kind, value: exception ? null : INLINE_POLICIES[kind] },
+    });
+  }
+  return lines;
+}
+
+/**
+ * A line that carries `csp`: a filter that adds a response header, or an
+ * exception to such filters. Neither is ever a network rule. A line that
+ * carries `permissions=` is neither: see `PERMISSIONS_REFUSED`.
+ */
+function headerLine({ name, value }, pattern, options, exception) {
+  if (name === 'permissions') return skip(PERMISSIONS_REFUSED);
+  const clash = options.redirect !== null ? 'redirect='
+    : options.redirectRule !== null ? 'redirect-rule='
+      : options.removeparam !== null ? 'removeparam='
+        : options.popup ? 'popup'
+          : (options.inlineScript || options.inlineFont) ? 'inline-script or inline-font'
+            : options.cosmeticScopeException ? 'a cosmetic scope'
+              : null;
+  if (clash !== null) {
+    return skip(`header-modifier-unsupported: $${name} with ${clash} on one line is not a filter on documents`);
+  }
+  if (exception) {
+    // The value only says which filters' policy is excepted; none, all of them.
+    return { type: 'header-exception', pattern, options, exception: true, header: { kind: name, value: value === '' ? null : value } };
+  }
+  const problem = headerValueProblem(value);
+  if (problem !== null) return skip(`header-modifier-value: $${name}: ${problem}`);
+  return { type: 'header-modifier', pattern, options, exception: false, header: { kind: name, value } };
+}
+
+/**
  * Parse a single filter line into a structured rule object.
  * Returns a rule, SKIP_SILENT (comment/blank), or `{ skip, reason }`.
+ *
+ * A network filter that also names `inline-script` or `inline-font` is two
+ * filters from one line: the result carries the header filters as
+ * `companions`, and `parseFilterList` files each where it belongs.
  */
 function parseLine(line) {
+  const parsed = parseLineAlone(line);
+  if (parsed.type === 'network' && (parsed.options.inlineScript || parsed.options.inlineFont)) {
+    parsed.companions = inlineHeaderLines(parsed.pattern, parsed.options, parsed.exception);
+  }
+  return parsed;
+}
+
+function parseLineAlone(line) {
   line = line.trim();
 
   if (!line || line.startsWith('!') || line.startsWith('[')) return SKIP_SILENT;
@@ -745,19 +819,21 @@ function parseLine(line) {
   const isException = line.startsWith('@@');
   const rawRule = isException ? line.slice(2) : line;
 
-  const [writtenPattern, optionsStr] = splitPatternAndOptions(rawRule);
+  const [writtenPattern, writtenOptions] = splitPatternAndOptions(rawRule);
   // A line that is only a host names that host (see `hostLineOf`).
-  const lineHost = hostLineIn(writtenPattern, optionsStr);
+  const lineHost = hostLineIn(writtenPattern, writtenOptions);
   const pattern = lineHost === null ? writtenPattern : `||${lineHost}^`;
 
-  if (/(^|,)csp(=|,|$)/.test(optionsStr)) {
-    // Neither direction is translated. Skipping the block form is merely a
-    // parity gap; the exception form previously fell through to a network
-    // `allow`, which disabled all blocking on the domain instead of only
-    // relaxing CSP injection there.
-    return skip(isException
-      ? 'csp-exception: not translated; emitting a network allow would disable all blocking on the domain'
-      : 'csp-modifier: Chrome MV3 DNR cannot inject CSP response headers via a block rule; needs modifyHeaders which we do not translate yet');
+  // `csp=` and `permissions=` come off first: their value is a policy, with
+  // commas of its own, and the option parser splits at commas.
+  // (Most lines have neither word in them; nothing is allocated for those.)
+  let optionsStr = writtenOptions;
+  let headerOption = null;
+  if (writtenOptions.includes('csp') || writtenOptions.includes('permissions')) {
+    ({ rest: optionsStr, option: headerOption } = takeHeaderOption(writtenOptions));
+  }
+  if (headerOption?.repeated) {
+    return skip(`header-modifier-unsupported: $${headerOption.name} with a second header option on one line is not a filter on documents`);
   }
 
   const options = parseOptions(optionsStr);
@@ -766,6 +842,11 @@ function parseLine(line) {
     lastUnsupportedOption = null;
     return skip(`unsupported-option: ${offending} — dropping the rule rather than shipping it broadened`);
   }
+
+  // A header filter, or an exception to header filters. The exception must
+  // not go on from here: as a network exception it would be an `allow` of
+  // everything it matches, where the list asked for no injected policy.
+  if (headerOption !== null) return headerLine(headerOption, pattern, options, isException);
 
   if (isException && options.cosmeticScopeExceptions.length > 0) {
     const domains = dedupeDomains([
@@ -789,6 +870,16 @@ function parseLine(line) {
   // whole filter line, which matches nothing and burns static-rule budget.
   if (pattern.includes('##') || pattern.includes('#@#')) {
     return skip('cosmetic-line-in-network-path: unrecognised cosmetic syntax, not a URL pattern');
+  }
+
+  // `inline-script` or `inline-font` with no request type beside it: the
+  // line is a header filter and nothing else. It used to lose the option and
+  // ship the rest, which for `||host^$inline-script` is a block of every
+  // request to the host, and for the `@@` form an allow of every one.
+  if ((options.inlineScript || options.inlineFont)
+    && options.resourceTypes.length === 0 && !options.all && !options.popup) {
+    const [first, ...others] = inlineHeaderLines(pattern, options, isException);
+    return others.length > 0 ? { ...first, companions: others } : first;
   }
 
   // `@@…$redirect-rule` (and `@@…$redirect=`, which uBO reads the same way)
@@ -978,6 +1069,10 @@ function parseOptions(optionsStr) {
     matchCase: false,
     popup: false,
     all: false,
+    // `inline-script` / `inline-font`: request types no network rule has.
+    // parseLine makes a header filter of each (scripts/header-rules.mjs).
+    inlineScript: false,
+    inlineFont: false,
     // §5.6 — `document`/`doc` is the ONLY type the line names. Settled after
     // the loop; networkFilterToDNR reads it on `@@` lines.
     documentException: false,
@@ -1123,10 +1218,11 @@ function parseOptions(optionsStr) {
     } else if (optName === 'popup') {
       options.popup = true;
       options.resourceTypes.push('main_frame');
-    } else if (optName === 'inline-script') {
-      // Manifest V3 can't block inline scripts.
-      // We don't skip the rule, we just ignore this specific option
-      // so other options in the same rule (like $script) still apply.
+    } else if (optName === 'inline-script' || optName === 'inline-font') {
+      // A request type of its own: the scripts (or fonts) written into the
+      // document. Named, it is a header filter beside whatever else the line
+      // says; negated, it leaves out a type no network rule reaches anyway.
+      if (!negated) options[optName === 'inline-script' ? 'inlineScript' : 'inlineFont'] = true;
     } else if (COSMETIC_SCOPE_OPTIONS.has(optName)) {
       // Cosmetic-scope exception hints — we no longer flip `important`
       // here. Setting the priority-bumped important flag used to mask real
@@ -2148,6 +2244,9 @@ function canonicalNetworkKey(parsed) {
     // A bare address uBO reads as text is not the filter `||address^` to a
     // `$badfilter`, though it compiles to the same rule (see `hostLineIn`).
     ...(parsed.textToUbo === true && { text: true }),
+    // `X$script,badfilter` is not the filter `X$script,inline-script`.
+    ...(o.inlineScript === true && { is: true }),
+    ...(o.inlineFont === true && { if: true }),
   });
 }
 
@@ -2214,6 +2313,13 @@ function parseFilterList(text) {
   // redirect only if a block rule that ships — in any list — covers it, so
   // the build resolves them once every list's rules are final.
   const redirectRuleCandidates = [];
+  // `$csp=`, `$inline-script`, `$inline-font` lines and the
+  // `@@` lines against them, with their text. They block nothing and an
+  // exception to them allows nothing, so they are kept out of the network
+  // rules; the build compiles them once every list is parsed, because an
+  // exception narrows filters in any list (`resolveHeaderFilters`).
+  const headerFilters = [];
+  const headerExceptions = [];
   const skippedRecords = []; // [{ reason, line }]
   // Lines that were only a host or an address, read as `||host^`.
   let hostLines = 0;
@@ -2225,6 +2331,15 @@ function parseFilterList(text) {
         skippedRecords.push({ reason: parsed.reason, line: line.trim() });
       }
       continue;
+    }
+
+    // (Tested before anything is allocated: this runs for every line of
+    // every list, and a few dozen of them are header lines.)
+    if (parsed.companions !== undefined || parsed.type === 'header-modifier' || parsed.type === 'header-exception') {
+      for (const header of [parsed, ...(parsed.companions ?? [])]) {
+        if (header.type === 'header-modifier') headerFilters.push({ parsed: header, line: line.trim() });
+        else if (header.type === 'header-exception') headerExceptions.push({ parsed: header, line: line.trim() });
+      }
     }
 
     if (parsed.type === 'network') {
@@ -2275,6 +2390,8 @@ function parseFilterList(text) {
     scriptletExceptions,
     redirectExceptions,
     redirectRuleCandidates,
+    headerFilters,
+    headerExceptions,
     skippedRecords,
   };
 }
@@ -2450,6 +2567,315 @@ function reportUnmatchedRedirectExceptions(redirectExceptions) {
     });
   }
   return unmatched;
+}
+
+// ---------------------------------------------------------------------------
+// $csp=, $inline-script, $inline-font → modifyHeaders rules
+// ---------------------------------------------------------------------------
+//
+// What these filters mean, why they are `modifyHeaders` rules in the block
+// band, and how an exception is applied without ever being an `allow`, is in
+// scripts/header-rules.mjs. This is the part that needs the rest of the
+// compiler: the pattern and the scope of such a filter are an ordinary
+// filter's and are converted as one, the rules are numbered here, and every
+// line that does not become a rule is accounted for in its list's skip log.
+
+const FRAME_TYPES = ['main_frame', 'sub_frame'];
+
+/**
+ * The kinds of document a header line is about.
+ *
+ * On a `$csp=` line the types are the line's own: `$doc`
+ * or `$frame` choose one, none means both. `inline-script` and `inline-font`
+ * ARE the line's type for this purpose, and a type beside them belongs to the
+ * network filter the line also is.
+ */
+function headerFrameTypes({ header, options }) {
+  if (header.kind === 'inline-script' || header.kind === 'inline-font') return [...FRAME_TYPES];
+  const left = FRAME_TYPES.filter((type) => !options.excludedResourceTypes.includes(type));
+  if (options.all || options.resourceTypes.length === 0) return left;
+  return left.filter((type) => options.resourceTypes.includes(type));
+}
+
+/**
+ * The DNR condition of a header filter's pattern and scope, without request
+ * types — or the reason it has none.
+ *
+ * Asked of the converter, with a stand-in filter for frames: everything it
+ * checks for a block (a pattern Chrome would refuse, an anchor on a public
+ * suffix, an entity in a domain list, a regex too costly to ship) holds for a
+ * header rule on the same requests. The stand-in's rule is not kept and the
+ * id it took is given back.
+ */
+function headerBaseCondition({ pattern, options }) {
+  const standIn = {
+    type: 'network',
+    pattern,
+    exception: false,
+    // (`redirect=` belongs to the network filter a line with `inline-script`
+    // beside a request type also is; a header filter has no use for it.)
+    options: {
+      ...options,
+      resourceTypes: ['sub_frame'],
+      excludedResourceTypes: [],
+      all: false,
+      badfilter: false,
+      redirect: null,
+      redirectRule: null,
+      removeparam: null,
+    },
+  };
+  const drops = [];
+  const sink = _currentDropSink;
+  const ids = [ruleIdCounter, exceptionIdCounter];
+  _currentDropSink = drops;
+  let rules;
+  try {
+    rules = convertNetworkFilter(standIn);
+  } finally {
+    _currentDropSink = sink;
+    [ruleIdCounter, exceptionIdCounter] = ids;
+  }
+  if (!rules || rules.length !== 1 || rules[0].action.type !== 'block') {
+    return { reason: drops[0]?.reason ?? 'the pattern and scope do not convert to a DNR condition' };
+  }
+  const { resourceTypes: _frames, ...condition } = rules[0].condition;
+  return { condition };
+}
+
+/**
+ * A `@@…$csp` line as the hosts and sites it names, per frame type — or
+ * `{ unusable }`. A scope this cannot write down exactly in the direction
+ * that matters is refused: an exception applied to more than it names takes
+ * a policy off documents nobody excepted.
+ */
+function prepareHeaderException(parsed) {
+  const { pattern, options, header } = parsed;
+  const positive = (names, excluded, label) => {
+    // "Everywhere but there" would have to be turned inside out.
+    if (excluded.length > 0) return { unusable: `header-exception-scope: ~entries in ${label} cannot be written as an exclusion from a rule` };
+    const literal = names.filter((name) => !name.includes('*'));
+    if (names.length > 0 && literal.length === 0) return { unusable: `header-exception-scope: only entity.* entries in ${label}, and DNR has no entity scope` };
+    const { domains, unencodable } = normalizeDomainList(literal);
+    if (unencodable.length > 0) return { unusable: `header-exception-scope: an entry of ${label} is not encodable as an ASCII domain` };
+    return { domains: domains.length > 0 ? domains : null, entities: names.length - literal.length, named: names.length };
+  };
+  const sites = positive(options.initiatorDomains, options.excludedInitiatorDomains, '$domain=');
+  if (sites.unusable) return sites;
+  const to = positive(options.requestDomains, options.excludedRequestDomains, '$to=');
+  if (to.unusable) return to;
+  if (options.requestMethods.length > 0 || options.excludedRequestMethods.length > 0 || options.responseHeaders.length > 0) {
+    return { unusable: 'header-exception-scope: a $method= or $header= condition on an exception is not translated' };
+  }
+  const shape = exceptionHalves({
+    pattern,
+    kind: header.kind,
+    frameTypes: headerFrameTypes(parsed),
+    sites: sites.domains,
+    to: to.domains,
+    thirdParty: options.thirdParty,
+  });
+  if (shape.unusable) return { unusable: `header-exception-pattern: ${shape.unusable}` };
+  // Entity entries (`name.*`) cannot be written and are left out: the
+  // exception is applied for the sites that are spelled out, and says so.
+  return { halves: shape.halves, entities: sites.entities + to.entities, named: sites.named + to.named };
+}
+
+/**
+ * Compile every list's header filters, with every list's exceptions applied.
+ *
+ * Corpus-wide for the reason `$badfilter` and `@@…$redirect-rule` are: the
+ * lists that write the exceptions are not the lists that write the filters.
+ * Which lists the user has switched on is not known here; an exception from
+ * a list that is off still applies, which errs toward injecting less.
+ *
+ * Nothing is returned for a line that did not become a rule; its reason is
+ * pushed to its own list's `skippedRecords`.
+ *
+ * @param {Array<{ headerFilters?: object[], headerExceptions?: object[], skippedRecords: object[] }>} parsedLists
+ * @returns {{ rules: Map<object, object[]>, tied: Set<object>, lineOf: Map<object, string>,
+ *             filters: { total: number, emitted: number, partial: number },
+ *             exceptions: { total: number, applied: number, widened: number, unmatched: number, unusable: number, partial: number } }}
+ *   `partial` counts the lines that became rules for less than they name (an
+ *   entity among their sites, or one frame type that cannot be written);
+ *   each has a `header-…-partial` record in its list's skip log.
+ *   `rules` maps each parsed list to the DNR rules its header filters became,
+ *   in list order. `tied` holds every rule but the first of one filter: they
+ *   go in the same ruleset file (`sliceIntoShards`). `lineOf` is the line each
+ *   rule came from.
+ */
+function resolveHeaderFilters(parsedLists) {
+  const keyOf = (parsed) => `${canonicalNetworkKey(parsed)}\n${parsed.header.kind}\n${parsed.header.value ?? ''}`;
+  const linesOf = (parsed) => [...(parsed.headerFilters ?? []), ...(parsed.headerExceptions ?? [])];
+
+  // `X$badfilter` cancels the line X wherever it is written. The directive
+  // is neither a filter nor an exception.
+  const cancelledBy = new Map(); // key → the lists holding a directive for it
+  for (const list of parsedLists) {
+    for (const { parsed } of linesOf(list)) {
+      if (!parsed.options.badfilter) continue;
+      const key = keyOf(parsed);
+      if (!cancelledBy.has(key)) cancelledBy.set(key, new Set());
+      cancelledBy.get(key).add(list);
+    }
+  }
+  /** Whether a line is out of the build: a directive, or cancelled by one (logged here). */
+  const cancelled = (list, parsed, line) => {
+    if (parsed.options.badfilter) return true;
+    const cancelling = cancelledBy.get(keyOf(parsed));
+    if (!cancelling) return false;
+    list.skippedRecords.push({
+      reason: cancelling.has(list)
+        ? 'badfilter-suppressed: cancelled by a matching $badfilter rule in this list'
+        : 'badfilter-suppressed-cross-list: cancelled by a matching $badfilter rule in another shipped list',
+      line,
+    });
+    return true;
+  };
+
+  const counts = { total: 0, applied: 0, widened: 0, unmatched: 0, unusable: 0, partial: 0 };
+  const exceptions = [];
+  for (const list of parsedLists) {
+    for (const { parsed, line } of list.headerExceptions ?? []) {
+      if (cancelled(list, parsed, line)) continue;
+      counts.total += 1;
+      const prepared = prepareHeaderException(parsed);
+      if (prepared.unusable) {
+        counts.unusable += 1;
+        list.skippedRecords.push({ reason: prepared.unusable, line });
+        continue;
+      }
+      if (prepared.entities > 0) {
+        counts.partial += 1;
+        list.skippedRecords.push({
+          reason: `header-exception-partial: ${prepared.entities} of the ${prepared.named} sites it names are entities (name.*), which DNR cannot name; it is applied for the other ${prepared.named - prepared.entities} only`,
+          line,
+        });
+      }
+      exceptions.push({ kind: parsed.header.kind, value: parsed.header.value, halves: prepared.halves, list, line, narrowed: 0, widened: 0 });
+    }
+  }
+
+  const rules = new Map();
+  const tied = new Set();
+  const lineOf = new Map();
+  const filters = { total: 0, emitted: 0, partial: 0 };
+  for (const list of parsedLists) {
+    const listRules = [];
+    const seen = new Set();
+    for (const { parsed, line } of list.headerFilters ?? []) {
+      if (cancelled(list, parsed, line)) continue;
+      filters.total += 1;
+      const refuse = (reason) => list.skippedRecords.push({ reason, line });
+
+      const frameTypes = headerFrameTypes(parsed);
+      if (frameTypes.length === 0) {
+        refuse('header-modifier-no-document: the types the line names are not a page or a frame, and a policy is added to documents only');
+        continue;
+      }
+      // A policy for every document there is, from one line of a list: the
+      // converter takes a request type for a scope, and a header filter's
+      // type is not one it was given. It has to name a host or a site.
+      if (isMatchAllPattern(parsed.pattern)
+        && parsed.options.initiatorDomains.length === 0 && parsed.options.requestDomains.length === 0) {
+        refuse('header-modifier-unscoped: no pattern and no site — it would add its policy to every page and frame');
+        continue;
+      }
+      const base = headerBaseCondition(parsed);
+      if (base.reason) {
+        refuse(`header-modifier-not-converted: ${base.reason}`);
+        continue;
+      }
+      const split = frameHalves({ condition: base.condition, pattern: parsed.pattern, kind: parsed.header.kind, frameTypes });
+      let { halves } = split;
+      if (halves.length === 0) {
+        refuse(`header-modifier-matches-nothing: ${split.reasons[0]}`);
+        continue;
+      }
+
+      // An `$important` filter is one an exception does not reach.
+      for (const exception of parsed.options.important ? [] : exceptions) {
+        if (exception.kind !== parsed.header.kind) continue;
+        if (exception.value !== null && exception.value !== parsed.header.value) continue;
+        halves = halves.flatMap((half) => {
+          const against = exception.halves.find((candidate) => candidate.type === half.type);
+          if (!against) return [half];
+          const result = narrowHalf(half, against);
+          if (result.effect === 'none') return [half];
+          exception.narrowed += 1;
+          if (result.widened) exception.widened += 1;
+          return result.half === null ? [] : [result.half];
+        });
+      }
+      if (halves.length === 0) {
+        refuse('header-modifier-excepted: every document it names is one a header exception covers');
+        continue;
+      }
+
+      const priority = parsed.options.important ? DNR_PRIORITY.IMPORTANT_BLOCK : DNR_PRIORITY.BLOCK;
+      const action = {
+        type: 'modifyHeaders',
+        responseHeaders: [{
+          header: HEADER_OF_KIND[parsed.header.kind],
+          operation: 'append',
+          value: parsed.header.value,
+        }],
+      };
+      const own = [];
+      for (const condition of conditionsOf(halves)) {
+        const key = JSON.stringify([priority, condition, action]);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        own.push({ id: headerIdCounter++, priority, condition, action });
+      }
+      if (own.length === 0) {
+        refuse('header-modifier-duplicate: another line of this list compiles to the same rules');
+        continue;
+      }
+      filters.emitted += 1;
+      // Converted, but for less than the line names: say so, with the count.
+      // (Each of these errs toward adding the policy to fewer documents.)
+      const named = parsed.options.initiatorDomains.length + parsed.options.requestDomains.length;
+      const entities = [...parsed.options.initiatorDomains, ...parsed.options.requestDomains].filter((name) => name.includes('*')).length;
+      const partial = [];
+      if (entities > 0) {
+        partial.push(`${entities} of the ${named} sites it names are entities (name.*), which DNR cannot name; the policy is added on the other ${named - entities} only`);
+      }
+      if (split.reasons.length > 0) {
+        partial.push(`it is written for ${split.halves.map((half) => (half.type === 'main_frame' ? 'pages' : 'frames')).join(' and ')} only: ${split.reasons[0]}`);
+      }
+      if (partial.length > 0) {
+        filters.partial += 1;
+        list.skippedRecords.push({ reason: `header-modifier-partial: ${partial.join('; ')}`, line });
+      }
+      for (const [index, rule] of own.entries()) {
+        listRules.push(rule);
+        lineOf.set(rule, line);
+        if (index > 0) tied.add(rule);
+      }
+    }
+    rules.set(list, listRules);
+  }
+
+  for (const exception of exceptions) {
+    if (exception.narrowed === 0) {
+      counts.unmatched += 1;
+      exception.list.skippedRecords.push({
+        reason: 'header-exception-unmatched: no header rule this build emits can meet it, so there is nothing to take out',
+        line: exception.line,
+      });
+      continue;
+    }
+    counts.applied += 1;
+    if (exception.widened === 0) continue;
+    counts.widened += 1;
+    exception.list.skippedRecords.push({
+      reason: 'header-exception-widened: applied, but to more than it names — DNR can leave a host or an embedding site out of a rule, not a path, a party, or one host on one site',
+      line: exception.line,
+    });
+  }
+
+  return { rules, tied, lineOf, filters, exceptions: counts };
 }
 
 /** Action types that carve an exception out of some other rule. */
@@ -3135,6 +3561,36 @@ function assertStaticRulePriorityBands(rulesDirOverride = null) {
           `  - ${entry.id} rule ${rule?.id}: priority ${priority} ≥ runtime allowlist priority ` +
           `${RUNTIME_ALLOWLIST_PRIORITY} with action "${rule?.action?.type}" — it would override the user allowlist`
         );
+      }
+    }
+
+    // 3. A compiled header rule sits in a block band and nowhere else. Chrome
+    //    applies one only above every matching allow, so a header rule in or
+    //    over the allow band would add its policy to a page an exception, or
+    //    `@@…$document`, was written to leave alone. And its id is in the
+    //    range the service worker's statistics know as "modified, not
+    //    blocked" — which nothing else may be in.
+    if (entry.id !== 'system-unbreak') {
+      for (const rule of rules) {
+        const isHeaderRule = rule?.action?.type === 'modifyHeaders';
+        if ((rule?.id >= HEADER_RULE_ID_START) !== isHeaderRule) {
+          violations.push(
+            `  - ${entry.id} rule ${rule?.id}: ids from ${HEADER_RULE_ID_START} are for modifyHeaders rules and for nothing else ` +
+            `(action "${rule?.action?.type}")`
+          );
+        }
+        if (!isHeaderRule) continue;
+        const priority = rule?.priority ?? 1;
+        if (priority !== DNR_PRIORITY.BLOCK && priority !== DNR_PRIORITY.IMPORTANT_BLOCK) {
+          violations.push(
+            `  - ${entry.id} rule ${rule.id}: a modifyHeaders rule at priority ${priority}; it belongs in a block band ` +
+            `(${DNR_PRIORITY.BLOCK} or ${DNR_PRIORITY.IMPORTANT_BLOCK}), below the allows that must switch it off`
+          );
+        }
+        const types = rule.condition?.resourceTypes;
+        if (!Array.isArray(types) || types.length === 0 || !types.every((type) => FRAME_TYPES.includes(type))) {
+          violations.push(`  - ${entry.id} rule ${rule.id}: a modifyHeaders rule must name main_frame, sub_frame or both`);
+        }
       }
     }
 
@@ -4121,6 +4577,11 @@ async function buildFromVendoredLists(stagingDir) {
   // behind them, and which rule: each is compiled directly after that rule.
   const redirectRules = resolveRedirectRuleCandidates(shipped);
 
+  // `$csp=` and its kin: compiled here, for every list at once, because an
+  // exception in one list narrows the filters of another. They block nothing
+  // and stand on no other rule, so nothing above had to be settled first.
+  const headerRules = resolveHeaderFilters(shipped.map(({ parsed }) => parsed));
+
   // -------------------------------------------------------------------------
   // Phase 3 — compile each list.
   // -------------------------------------------------------------------------
@@ -4166,9 +4627,17 @@ async function buildFromVendoredLists(stagingDir) {
 
       // Split and stage rules for a single final write. Exceptions first —
       // see orderRulesForSharding — and a redirect that stands on a block
-      // rule in that rule's file — see sliceIntoShards.
-      const shardable = orderRulesForSharding(dnrRules);
-      const { shards, overflow: capacityOverflow } = sliceIntoShards(shardable, config.parts || 1, MAX_PER_FILE, tied);
+      // rule in that rule's file — see sliceIntoShards. The list's header
+      // rules come right behind its exceptions: they are few, and in the
+      // first file they are on whenever the list is. The rules of one header
+      // filter are tied to each other like those of any filter.
+      const ownHeaderRules = headerRules.rules.get(parsed) ?? [];
+      if (ownHeaderRules.length > 0) {
+        log(`   🧾 ${list.id}: ${ownHeaderRules.length} modifyHeaders rules from its $csp= / $inline-script filters`);
+      }
+      const shardable = orderRulesForSharding([...ownHeaderRules, ...dnrRules]);
+      const { shards, overflow: capacityOverflow } = sliceIntoShards(
+        shardable, config.parts || 1, MAX_PER_FILE, ownHeaderRules.length > 0 ? new Set([...tied, ...headerRules.tied]) : tied);
 
       // Belt and braces for §5.47: anything beyond shard capacity would
       // vanish at the writer, so record it rather than losing it silently.
@@ -4222,6 +4691,14 @@ async function buildFromVendoredLists(stagingDir) {
 
   const unmatchedExceptions = reportUnmatchedRedirectExceptions(redirectExceptions);
   log(`↩️  redirect exceptions: ${redirectExceptions.length - unmatchedExceptions} applied, ${unmatchedExceptions} matched no shipped redirect\n`);
+  {
+    const { filters, exceptions } = headerRules;
+    const written = [...headerRules.rules.values()].reduce((sum, rules) => sum + rules.length, 0);
+    log(`🧾 header filters ($csp=, $inline-script, $inline-font): ${filters.emitted} of ${filters.total} written as ${written} modifyHeaders rules, `
+      + `${filters.partial} of them for less than the line names; `
+      + `exceptions: ${exceptions.applied} of ${exceptions.total} applied by narrowing those rules (${exceptions.widened} to more than they name, ${exceptions.partial} in part), `
+      + `${exceptions.unmatched} met no rule, ${exceptions.unusable} could not be written\n`);
+  }
   const joinedRedirectRules = reportUnshippedRedirectRules(redirectRules.candidates);
   log(`↪️  $redirect-rule= (host-anchored): ${joinedRedirectRules.emitted} of ${redirectRules.candidates.length + redirectRules.skipped} emitted, each next to a shipped block that covers it; ${redirectRules.skipped} have no such block, ${joinedRedirectRules.skipped} did not convert\n`);
   for (const { listId, parseSkips, dnrDrops, truncatedCount, capacityOverflow } of skipLogs) {
@@ -4271,6 +4748,8 @@ export {
   reportUnmatchedRedirectExceptions,
   resolveRedirectRuleCandidates,
   reportUnshippedRedirectRules,
+  resolveHeaderFilters,
+  HEADER_RULE_ID_START,
   sliceIntoShards,
   mergeableHostOf,
   mergeHostBlocks,

@@ -4,7 +4,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { MAX_PER_FILE, MAX_HOSTS_PER_MERGED_RULE, hostLineOf } from '../scripts/build-rules.mjs';
+import * as build from '../scripts/build-rules.mjs';
+import { headerActions, outcome } from './helpers/dnr-reference.mjs';
+
+const { MAX_PER_FILE, MAX_HOSTS_PER_MERGED_RULE, hostLineOf, DNR_PRIORITY, HEADER_RULE_ID_START } = build;
 
 /**
  * Opens every compiled ruleset the manifest ships and checks the shapes Chrome
@@ -124,6 +127,23 @@ function checkRule(listId, rule) {
     }
   }
 
+  if (action.type === 'modifyHeaders') {
+    // Chrome rejects the ruleset for a header rule with nothing to do, an
+    // operation it does not know, or an append/set with no value.
+    const lists = [action.requestHeaders, action.responseHeaders].filter((list) => list !== undefined);
+    assert.ok(lists.length > 0, `${where}: modifyHeaders must modify a request or a response header`);
+    for (const list of lists) {
+      assert.ok(Array.isArray(list) && list.length > 0, `${where}: a header list must be a non-empty array`);
+      for (const info of list) {
+        assert.ok(typeof info.header === 'string' && /^[!#$%&'*+.^_`|~0-9a-z-]+$/.test(info.header),
+          `${where}: header name must be a lower-case token, got ${info.header}`);
+        assert.ok(['append', 'set', 'remove'].includes(info.operation), `${where}: unknown header operation ${info.operation}`);
+        if (info.operation === 'remove') assert.equal(info.value, undefined, `${where}: remove takes no value`);
+        else assert.ok(typeof info.value === 'string' && /^[\x20-\x7E]+$/.test(info.value), `${where}: ${info.operation} needs a printable ASCII value`);
+      }
+    }
+  }
+
   if (action.type === 'allowAllRequests') {
     // Chrome rejects the ruleset if allowAllRequests names any other type.
     const types = cond.resourceTypes;
@@ -203,20 +223,114 @@ test('every host a compiled rule names in requestDomains is one a request can ha
     `${leftAlone} bare hostname blocks have a rule each, against ${namedHosts} hosts in shared rules`);
 });
 
-test('a generated rule\'s id says whether it is an exception', { skip }, () => {
-  // The compiler numbers exceptions from 1,000,000 and everything else below;
-  // the service worker's statistics label a match by that alone
-  // (`onRuleMatchedDebug`). A merged rule takes the id of its first host, so
-  // it has to be on the right side too. system-unbreak.json is written by
-  // hand and is labelled by its ruleset name instead.
+test('a generated rule\'s id says what the rule does', { skip }, () => {
+  // The compiler numbers header rules from 2,000,000, exceptions from
+  // 1,000,000 and everything else below; the service worker's statistics
+  // label a match by that alone (`onRuleMatchedDebug`). A merged rule takes
+  // the id of its first host, so it has to be on the right side too.
+  // system-unbreak.json is written by hand and is labelled by its ruleset
+  // name instead.
+  assert.equal(HEADER_RULE_ID_START, 2_000_000);
+  const rangeOf = (id) => (id >= HEADER_RULE_ID_START ? 'header rule' : id >= 1_000_000 ? 'exception' : 'block or redirect');
+  const kindOf = (type) => (type === 'modifyHeaders' ? 'header rule'
+    : type === 'allow' || type === 'allowAllRequests' ? 'exception' : 'block or redirect');
   for (const entry of resources) {
     if (entry.id === 'system-unbreak') continue;
     for (const rule of loadRules(entry)) {
-      const exception = rule.action.type === 'allow' || rule.action.type === 'allowAllRequests';
-      assert.equal(rule.id >= 1_000_000, exception,
+      assert.equal(rangeOf(rule.id), kindOf(rule.action.type),
         `${entry.id} rule #${rule.id} is a ${rule.action.type}`);
     }
   }
+});
+
+// ---------------------------------------------------------------------------
+// `$csp=`, `$inline-script` and their kin are `modifyHeaders` rules
+// (scripts/header-rules.mjs). What is checked here is what was written to
+// disk: that each is the one shape the design allows, and that the over-block
+// these filters used to compile to is gone.
+// ---------------------------------------------------------------------------
+
+test('a compiled header rule appends one policy to documents, from a block band', { skip }, () => {
+  let headerRules = 0;
+  for (const entry of resources) {
+    for (const rule of loadRules(entry)) {
+      if (rule.action.type !== 'modifyHeaders') continue;
+      headerRules += 1;
+      const where = `${entry.id} rule #${rule.id}`;
+      // Above a matching allow Chrome applies it; in a block band an
+      // exception for the document, and the user's allowlist, switch it off.
+      assert.ok(rule.priority === DNR_PRIORITY.BLOCK || rule.priority === DNR_PRIORITY.IMPORTANT_BLOCK,
+        `${where}: priority ${rule.priority} is not a block band`);
+      assert.deepEqual(Object.keys(rule.action).sort(), ['responseHeaders', 'type'], where);
+      assert.equal(rule.action.responseHeaders.length, 1, where);
+      const [{ header, operation, value }] = rule.action.responseHeaders;
+      // Only this header: a browser enforces every Content-Security-Policy it
+      // is given, so one more can only take away. (`Permissions-Policy` is one
+      // dictionary whose last member wins: appending to it can relax.)
+      assert.equal(header, 'content-security-policy', where);
+      // A policy is added beside the site's own. Setting or removing the
+      // header would take the site's policy away.
+      assert.equal(operation, 'append', where);
+      assert.doesNotMatch(value, /report-(?:uri|to)\b/i, `${where}: an injected policy must not report anywhere`);
+      const types = rule.condition.resourceTypes;
+      assert.ok(Array.isArray(types) && types.length > 0 && types.every((type) => type === 'main_frame' || type === 'sub_frame'),
+        `${where}: a policy is added to a page or a frame, got ${JSON.stringify(types)}`);
+      if (types.includes('main_frame')) {
+        assert.equal(rule.condition.initiatorDomains, undefined, `${where}: who started a navigation says nothing about the page`);
+        assert.equal(rule.condition.excludedInitiatorDomains, undefined, where);
+        assert.equal(rule.condition.domainType, undefined, where);
+      }
+    }
+  }
+  if (isSampleBuild()) return; // the sample rulesets carry no header rules
+  // A floor, not a count: 75 filters in the lists as vendored.
+  assert.ok(headerRules >= 60, `header rules in the build: ${headerRules}`);
+});
+
+test('the header rules on disk are the ones every list compiles to together', { skip }, () => {
+  if (isSampleBuild()) return;
+  // An exception narrows filters of other lists: `@@*$csp,domain=…` is in
+  // ubo-unbreak and the filters it reaches are in four other lists. Compiled
+  // one list at a time the rules look the same to every other check here and
+  // have lost those exceptions. So: the lists' text, compiled as the build
+  // compiles it, against what each ruleset file holds.
+  const lists = build.FILTER_LISTS.map((list) => ({
+    id: list.id,
+    parsed: build.parseFilterList(fs.readFileSync(build.vendoredListPath(list.id), 'utf8')),
+  }));
+  const together = build.resolveHeaderFilters(lists.map((list) => list.parsed));
+  const shape = ({ id: _id, ...rule }) => rule;
+  let compared = 0;
+  let narrowedAcrossLists = 0;
+  for (const list of lists) {
+    const expected = (together.rules.get(list.parsed) ?? []).map(shape);
+    const files = resources.filter((entry) => entry.id === list.id || entry.id.startsWith(`${list.id}_`));
+    const onDisk = files.flatMap((entry) => loadRules(entry)).filter((rule) => rule.action.type === 'modifyHeaders').map(shape);
+    assert.deepEqual(onDisk, expected, `${list.id}: its header rules on disk`);
+    compared += expected.length;
+    // Alone, the list knows only its own exceptions.
+    const alone = build.resolveHeaderFilters([build.parseFilterList(fs.readFileSync(build.vendoredListPath(list.id), 'utf8'))]);
+    if (JSON.stringify([...alone.rules.values()][0].map(shape)) !== JSON.stringify(expected)) narrowedAcrossLists += 1;
+  }
+  assert.ok(compared >= 60, `header rules compared: ${compared}`);
+  assert.ok(narrowedAcrossLists >= 1, 'no list has a header rule that another list\'s exception narrows: this test no longer tells the two ways of compiling apart');
+});
+
+test('nothing blocks au.ign.com outright, and its documents are sent on with the policy', { skip }, () => {
+  if (isSampleBuild()) return;
+  // `||au.ign.com^$inline-script` (ubo-filters) lost its option and shipped as
+  // `||au.ign.com^`: every request to the host, blocked.
+  const rules = resources.flatMap((entry) => loadRules(entry));
+  const page = 'https://au.ign.com/articles/a-page';
+  for (const type of ['main_frame', 'sub_frame', 'script', 'stylesheet', 'image', 'xmlhttprequest', 'font']) {
+    const request = { url: type === 'main_frame' ? page : `https://au.ign.com/assets/file-${type}`, type, ...(type !== 'main_frame' && { initiator: page }) };
+    assert.equal(outcome(rules, request), 'pass', `a ${type} request to the host`);
+  }
+  const policies = headerActions(rules, { url: page, type: 'main_frame' });
+  assert.equal(policies.length, 1);
+  assert.equal(policies[0].header, 'content-security-policy');
+  assert.match(policies[0].value, /^script-src /);
+  assert.ok(!policies[0].value.includes("'unsafe-inline'"));
 });
 
 test('every redirect in a compiled ruleset points at a file a page is allowed to load', { skip }, () => {

@@ -30,10 +30,15 @@
  *     it open and the two rules would do different things, `decidingRule`
  *     throws instead of choosing.
  *
- * Left out on purpose: `modifyHeaders` (several such rules apply at once),
- * response-header conditions, tab ids, and what `allowAllRequests` does to the
- * rest of its frame. A rule that needs one of them makes this throw instead of
- * answer.
+ *   - `modifyHeaders` rules decide nothing and are "handled later"
+ *     (`headerActions`): if the request was not blocked or redirected, every
+ *     matching one applies whose priority is higher than that of any matching
+ *     `allow` or `allowAllRequests` rule. Modelled for response headers that
+ *     are appended to, which is all the build writes.
+ *
+ * Left out on purpose: response-header conditions, tab ids, header rules that
+ * set or remove, and what `allowAllRequests` does to the rest of its frame. A
+ * rule that needs one of them makes this throw instead of answer.
  */
 
 export const RESOURCE_TYPES = Object.freeze([
@@ -344,6 +349,7 @@ export function decidingRule(rules, request) {
   let level = [];
   let best = null;
   for (const rule of rules) {
+    if (rule.action.type === 'modifyHeaders') continue; // see `headerActions`
     const rank = ACTION_ORDER.indexOf(rule.action.type);
     if (rank === -1) throw new Error(`dnr-reference: action ${rule.action.type} is not modelled`);
     if (!ruleMatches(rule, request)) continue;
@@ -391,4 +397,40 @@ export function outcome(rules, request) {
     case 'redirect': return `redirect ${JSON.stringify(rule.action.redirect)}`;
     default: return 'pass';
   }
+}
+
+/**
+ * The response headers a set of rules appends to `request`, in the order
+ * Chrome applies them: higher priority first. Empty when the request is
+ * blocked or redirected, and for every header rule that does not outrank the
+ * strongest matching `allow` / `allowAllRequests`.
+ *
+ * @param {object[]} rules
+ * @param {{ url: string, type?: string, initiator?: string, method?: string }} request
+ * @returns {Array<{ header: string, operation: string, value: string }>}
+ */
+export function headerActions(rules, request) {
+  const deciding = decidingRule(rules, request);
+  if (deciding !== null && ['block', 'redirect', 'upgradeScheme'].includes(deciding.action.type)) return [];
+  let allowed = 0; // no priority is lower than 1
+  const matching = [];
+  for (const rule of rules) {
+    const { type } = rule.action;
+    if (type !== 'modifyHeaders' && type !== 'allow' && type !== 'allowAllRequests') continue;
+    if (!ruleMatches(rule, request)) continue;
+    const priority = rule.priority ?? 1;
+    if (type !== 'modifyHeaders') {
+      allowed = Math.max(allowed, priority);
+      continue;
+    }
+    if (rule.action.requestHeaders !== undefined
+      || !(rule.action.responseHeaders ?? []).every((info) => info.operation === 'append')) {
+      throw new Error('dnr-reference: only header rules that append to a response header are modelled');
+    }
+    matching.push({ priority, headers: rule.action.responseHeaders });
+  }
+  return matching
+    .filter((rule) => rule.priority > allowed)
+    .sort((a, b) => b.priority - a.priority)
+    .flatMap((rule) => rule.headers);
 }

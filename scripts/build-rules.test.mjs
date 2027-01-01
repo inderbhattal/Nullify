@@ -655,6 +655,7 @@ function artifactlessCheckout() {
   copy(path.join('scripts', 'build-rules.mjs'));
   copy(path.join('scripts', 'redirect-exceptions.mjs'));
   copy(path.join('scripts', 'redirect-rule-join.mjs'));
+  copy(path.join('scripts', 'header-rules.mjs'));
   copy('web_accessible_resources');
   copy(path.join('scripts', 'filter-lists.lock.json'));
   copy(path.join('scripts', 'filter-lists'));

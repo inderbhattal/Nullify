@@ -604,8 +604,9 @@ test('3.2: the operator matcher is case-insensitive in both engines', { skip }, 
 // ---------------------------------------------------------------------------
 
 // "Emit" per engine, exactly as REMEDIATION §3.3 defines it. The build parser
-// classifies `@@…$ghide` as `cosmetic-scope-exception` and `$csp=` as `skip`:
-// both are non-emitting network answers, never `undefined`.
+// classifies `@@…$ghide` as `cosmetic-scope-exception` and `$csp=` as
+// `header-modifier` (a `modifyHeaders` rule, compiled apart from the network
+// rules): both are non-emitting network answers, never `undefined`.
 const emitBuild = (line) => {
   const parsed = buildParseLine(line);
   return parsed?.type === 'network' && networkFilterToDNR(parsed) !== null;

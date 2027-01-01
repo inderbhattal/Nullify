@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { ruleMatches } from './helpers/dnr-reference.mjs';
+import { loadServiceWorker } from './sw-harness/sw-loader.mjs';
 
 /**
  * Runs the console snippets of the release checklist's static-ruleset section
@@ -67,20 +68,48 @@ function snippetsUnder(heading) {
 const ACTION_ORDER = ['allow', 'allowAllRequests', 'block', 'upgradeScheme', 'redirect'];
 
 /**
+ * The dynamic rules a default profile has, from the worker that installs
+ * them: started in the harness on empty storage, and asked.
+ *
+ * The person following the checklist has them too. They are `modifyHeaders`
+ * rules at priority 100 on every page, frame and third-party script, and
+ * `testMatchOutcome` names them before any static header rule and where no
+ * static rule matches at all. A step that reads Chrome's whole answer as an
+ * answer about the static rulesets is wrong on every real profile, and a
+ * model without these rules cannot tell.
+ */
+async function defaultDynamicRules() {
+  const worker = await loadServiceWorker({ awaitReady: true });
+  try {
+    return structuredClone(await worker.chrome.declarativeNetRequest.getDynamicRules());
+  } finally {
+    worker.hooks.cancelPendingStatsPersistForTest?.();
+    worker.teardown?.();
+  }
+}
+
+/**
  * `chrome`, as far as the snippets use it: every declared ruleset enabled,
  * which is how the extension runs, and no dynamic rule.
  */
-function chromeWith(rulesets) {
-  const counts = new Map(rulesets.map((set) => [set.id, set.rules.length]));
+function chromeWith(staticRulesets, dynamicRules = []) {
+  const counts = new Map(staticRulesets.map((set) => [set.id, set.rules.length]));
   const enabled = new Set(counts.keys());
   const ALLOWANCE = 330_000;
+  // The dynamic ruleset is always on, is no static ruleset, and is asked
+  // with the others. (Its id is below every static one: it loses a tie.)
+  const DYNAMIC = '_dynamic';
+  const rulesets = [{ id: DYNAMIC, rules: dynamicRules }, ...staticRulesets];
+  const isOn = (id) => id === DYNAMIC || enabled.has(id);
 
   /** The rules that decide a request: one, or several that are as strong as each other. */
   const decidedBy = ({ url, type, initiator }) => {
     let best = [];
     for (const set of rulesets) {
-      if (!enabled.has(set.id)) continue;
+      if (!isOn(set.id)) continue;
       for (const rule of set.rules) {
+        // A header rule decides nothing (see `headerRulesFor`).
+        if (rule.action.type === 'modifyHeaders') continue;
         if (!ruleMatches(rule, { url, type, initiator })) continue;
         const rank = [-(rule.priority ?? 1), ACTION_ORDER.indexOf(rule.action.type)];
         const order = best.length === 0 ? -1 : (rank[0] - best[0].rank[0] || rank[1] - best[0].rank[1]);
@@ -91,16 +120,39 @@ function chromeWith(rulesets) {
     return best;
   };
 
+  /** The header rules that apply to a request: the matching ones above `allowed`, strongest first. */
+  const headerRulesFor = ({ url, type, initiator }, allowed) => {
+    const applying = [];
+    for (const set of rulesets) {
+      if (!isOn(set.id)) continue;
+      for (const rule of set.rules) {
+        if (rule.action.type !== 'modifyHeaders' || (rule.priority ?? 1) <= allowed) continue;
+        if (ruleMatches(rule, { url, type, initiator })) applying.push({ rule, set: set.id });
+      }
+    }
+    return applying.sort((a, b) => (b.rule.priority ?? 1) - (a.rule.priority ?? 1));
+  };
+
   const chrome = {
     runtime: {
       getManifest: () => manifest,
       getURL: (file) => path.join(RULES_DIR, path.basename(file)),
     },
     declarativeNetRequest: {
-      // Chrome names one rule. Which, among equals, is its business: here it is the first.
-      testMatchOutcome: async (request) => ({
-        matchedRules: decidedBy(request).slice(0, 1).map((b) => ({ ruleId: b.rule.id, rulesetId: b.set })),
-      }),
+      // Chrome names one rule. Which, among equals, is its business: here it
+      // is the first. The exception is a request that is let through and has
+      // header rules to apply: Chromium's `testMatchOutcome` answers with "no
+      // action, a list of modifyHeaders actions or a single action of any
+      // other type", the header rules being those above any matching allow.
+      testMatchOutcome: async (request) => {
+        const [decided] = decidedBy(request);
+        const type = decided?.rule.action.type;
+        const headers = type === 'block' || type === 'redirect' || type === 'upgradeScheme'
+          ? []
+          : headerRulesFor(request, decided ? decided.rule.priority ?? 1 : 0);
+        const named = headers.length > 0 ? headers : (decided ? [decided] : []);
+        return { matchedRules: named.map((b) => ({ ruleId: b.rule.id, rulesetId: b.set })) };
+      },
       getEnabledRulesets: async () => [...enabled],
       getAvailableStaticRuleCount: async () => ALLOWANCE - [...enabled].reduce((sum, id) => sum + counts.get(id), 0),
       updateEnabledRulesets: async ({ disableRulesetIds = [], enableRulesetIds = [] }) => {
@@ -165,7 +217,7 @@ test('every step of the checklist\'s static-ruleset section that ends in a list 
   const snippets = snippetsUnder(SECTION);
   assert.ok(snippets.length >= 6, `snippets found: ${snippets.length}`);
 
-  const { chrome, fetch, enabled, counts, watch } = chromeWith(builtRulesets());
+  const { chrome, fetch, enabled, counts, watch } = chromeWith(builtRulesets(), await defaultDynamicRules());
   const scope = { chrome, fetch };
   const values = [await run(snippets[0], scope)];
   const undecided = watch(scope);
@@ -203,9 +255,22 @@ test('every step of the checklist\'s static-ruleset section that ends in a list 
 
 test('a step that cannot pass is told from one that can', { skip }, async () => {
   const [opening] = snippetsUnder(SECTION);
-  const { chrome, fetch } = chromeWith(builtRulesets());
+  const dynamicRules = await defaultDynamicRules();
+  const { chrome, fetch } = chromeWith(builtRulesets(), dynamicRules);
   const scope = { chrome, fetch };
   await run(opening, scope);
+
+  // The profile this is modelled on has rules of the worker's own, and Chrome
+  // names them: first on a page, and alone on a third-party script that no
+  // static rule matches. A step has to look past them to speak of the static
+  // rulesets, which is what the snippets' `ask` does.
+  assert.ok(dynamicRules.some((rule) => rule.action.type === 'modifyHeaders' && rule.condition.resourceTypes?.includes('main_frame')),
+    'a default profile no longer has a header rule on every page: this model, and the steps, can be simpler');
+  const raw = (url, type) => chrome.declarativeNetRequest.testMatchOutcome({ url, type, initiator: 'https://example.com' });
+  assert.equal((await raw('https://a-page-no-list-names.example.org/', 'main_frame')).matchedRules[0]?.rulesetId, '_dynamic');
+  assert.equal((await raw('https://not-in-any-list.example.org/a.js', 'script')).matchedRules[0]?.rulesetId, '_dynamic');
+  assert.deepEqual(await scope.ask('https://not-in-any-list.example.org/a.js'), [], 'the snippets\' `ask` answers for the static rulesets');
+  assert.equal(await scope.verdict('https://not-in-any-list.example.org/a.js'), 'none');
   // The host the snippet picks is one no other rule names.
   const naming = builtRulesets().flatMap((set) => set.rules)
     .filter((rule) => (rule.condition.requestDomains ?? []).some((domain) => scope.host === domain || scope.host.endsWith(`.${domain}`)));

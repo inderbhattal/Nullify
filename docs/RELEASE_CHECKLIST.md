@@ -80,25 +80,35 @@ const blocked = new Set(rules.filter((r) => named(r, 'block') && only(r, 'reques
 const under = (h) => h.split('.').some((_, i, parts) => blocked.has(parts.slice(i).join('.')));
 const exception = rules.find((r) => named(r, 'allow') && only(r, 'requestDomains', 'resourceTypes', 'initiatorDomains')
   && r.condition.requestDomains.some(under));
-// What Chrome says of a request: the rule it names, whether that is `rule`,
-// and what that rule does ('block', 'allow', …; 'none' when no rule matches).
-const ask = (url, type = 'script', initiator = 'https://example.com') =>
-  chrome.declarativeNetRequest.testMatchOutcome({ url, type, initiator });
+// What Chrome says of a request, as far as the static rulesets go: the rules
+// of theirs it names, whether `rule` is one of them, and what the first of
+// them does ('block', 'allow', …; 'none' when it names none). The worker has
+// dynamic rules of its own on a default profile (header rules at priority 100
+// on every page, frame and third-party script). Chrome names those too, ahead
+// of any static header rule and where no static rule matches; they are left
+// out here, because these steps are about the static rulesets. (Chrome keeps
+// ids that start with `_` for its own: `_dynamic`, `_session`.)
+const ask = async (url, type = 'script', initiator = 'https://example.com') =>
+  (await chrome.declarativeNetRequest.testMatchOutcome({ url, type, initiator })).matchedRules
+    .filter((m) => !m.rulesetId.startsWith('_'));
 const by = async (rule, ...request) =>
-  (await ask(...request)).matchedRules.some((m) => m.rulesetId === rule.set && m.ruleId === rule.id);
+  (await ask(...request)).some((m) => m.rulesetId === rule.set && m.ruleId === rule.id);
 const verdict = async (...request) => {
-  const [m] = (await ask(...request)).matchedRules;
-  return m ? rules.find((r) => r.set === m.rulesetId && r.id === m.ruleId)?.action.type ?? 'not a static rule' : 'none';
+  const [m] = await ask(...request);
+  return m ? rules.find((r) => r.set === m.rulesetId && r.id === m.ruleId).action.type : 'none';
 };
 ({ merged: [merged.set, merged.id, host], address: address?.condition.urlFilter, exception: exception?.condition });
 ```
 
 `testMatchOutcome` exists on unpacked installs only. The steps that ask it
 end in a list, and **every entry of every list should be `true`**. For a
-`false`, run `await ask(…)` with that line's URL to see the rule Chrome names
-instead. (`tests/release-checklist.test.mjs` runs these same snippets against
-the built rules and a model of Chrome's matching, so a step that could not
-pass is found before anybody opens a browser.)
+`false`, run `await ask(…)` with that line's URL to see the static rule
+Chrome names instead, and `chrome.declarativeNetRequest.testMatchOutcome`
+itself for its whole answer, dynamic rules included.
+(`tests/release-checklist.test.mjs` runs these same snippets against the
+built rules, the dynamic rules a default profile has, and a model of Chrome's
+matching, so a step that could not pass is found before anybody opens a
+browser.)
 
 - [ ] **Every ruleset loaded.** chrome://extensions shows no "Errors"
       button for Nullify, and no warning naming a rule id or a rules file.
@@ -179,6 +189,33 @@ pass is found before anybody opens a browser.)
 
       A `false` in the second entry is a bug in this release: an excepted
       host is being blocked.
+- [ ] **A `$csp=` or `$inline-script` filter adds its policy and blocks
+      nothing.** They are `modifyHeaders` rules that append a
+      `Content-Security-Policy` to a page and its frames. One of them used
+      to compile to a block of every request to `au.ign.com`:
+
+      ```js
+      const policy = rules.find((r) => r.action.type === 'modifyHeaders' && r.condition.urlFilter === '||au.ign.com^');
+      const page = 'https://au.ign.com/';
+      [
+        await by(policy, page, 'main_frame'),                    // Chrome names the header rule for the page
+        await verdict(page, 'main_frame') === 'modifyHeaders',   // and, of the static rules, none that blocks it
+        await verdict('https://au.ign.com/a.js', 'script', page) === 'none',   // the host is not blocked
+        policy.id >= 2000000,                                    // the ids the badge does not count
+        policy.action.responseHeaders[0].operation === 'append',
+      ];
+      ```
+
+      If `policy` is undefined the list dropped that filter: take any of
+      `rules.filter((r) => r.action.type === 'modifyHeaders')` on a site
+      you are willing to open. Then load the page in a tab. DevTools →
+      Network → the document → Response Headers shows one more
+      `content-security-policy` with the value of
+      `policy.action.responseHeaders[0].value`, beside the site's own; the
+      console has "Refused to execute inline script" lines that name it;
+      the badge does not count the page load, and Options → Logger lists
+      the match as `modify`. Add the site to the allowlist and reload: the
+      extra header is gone.
 - [ ] **Load time.** With DevTools open on the worker, time a full cycle
       and note it beside the previous release's figure:
 
@@ -195,7 +232,10 @@ pass is found before anybody opens a browser.)
 - [ ] **Blocking still counts.** Browse cnn.com for 30 s: the popup's
       blocked count rises as before, and the logger (Options → Logger)
       shows `easylist#<id>` entries. A merged rule reports one id for all
-      of its hosts, so the id no longer identifies a filter.
+      of its hosts, so the id no longer identifies a filter. A match from
+      `anti-adblock` or `ubo-unbreak` with an id below 1,000,000 is now
+      shown, and counted, as the block it is (both used to be listed as
+      allows whatever the rule did).
 
 ## YouTube — the high-blast-radius journey
 

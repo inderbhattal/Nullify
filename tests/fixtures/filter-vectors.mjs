@@ -686,6 +686,23 @@ export const NETWORK_VECTORS = [
     },
   },
   {
+    // Recorded, not agreed. `inline-script` alone names no request at all: it
+    // is "the scripts written into the document", which the build compiles to
+    // a header rule and no network rule. The user-filter compiler still drops
+    // the option and ships the rest, so a user who types this line blocks
+    // every request to the host. Whichever side changes, this fails.
+    line: '||example.com^$inline-script',
+    expect: {
+      kind: 'network', emit: true, action: 'block',
+      condition: { urlFilter: '||example.com^' },
+      build: {
+        emit: false,
+        why: 'the static compiler writes a lone $inline-script as a modifyHeaders rule and no block; '
+          + 'the user-filter compiler (wasm-core) still ignores the option and blocks the host',
+      },
+    },
+  },
+  {
     line: '*$script,3p,domain=x.com',
     expect: {
       kind: 'network', emit: true, action: 'block',

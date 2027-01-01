@@ -235,6 +235,42 @@ test('the band assertion rejects a static block that would outrank the allowlist
   }
 });
 
+test('the band assertion rejects a header rule that an exception could not switch off', async () => {
+  // Chrome applies a `modifyHeaders` rule only above every matching allow. In
+  // the allow band or over it, a `$csp=` rule would add its policy to a page
+  // that `@@…$document` was written to leave alone; at the allowlist's
+  // priority, to a site the user trusts.
+  const { assertStaticRulePriorityBands, DNR_PRIORITY, HEADER_RULE_ID_START } = await import('../scripts/build-rules.mjs');
+  const header = (overrides) => ({
+    id: HEADER_RULE_ID_START,
+    priority: DNR_PRIORITY.BLOCK,
+    condition: { urlFilter: '||site.example^', resourceTypes: ['main_frame', 'sub_frame'] },
+    action: { type: 'modifyHeaders', responseHeaders: [{ header: 'content-security-policy', operation: 'append', value: "script-src 'self'" }] },
+    ...overrides,
+  });
+  const check = (rules) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nullify-bands-'));
+    try {
+      fs.writeFileSync(path.join(dir, 'easylist.json'), JSON.stringify(rules));
+      return assertStaticRulePriorityBands(dir);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  };
+  // The shape the build writes passes, in both block bands.
+  check([header({}), header({ id: HEADER_RULE_ID_START + 1, priority: DNR_PRIORITY.IMPORTANT_BLOCK })]);
+  assert.throws(() => check([header({ priority: DNR_PRIORITY.ALLOW })]), /belongs in a block band/);
+  assert.throws(() => check([header({ priority: DNR_PRIORITY.REDIRECT })]), /belongs in a block band/);
+  // The id is how the service worker's statistics know it blocked nothing…
+  assert.throws(() => check([header({ id: 41 })]), /are for modifyHeaders rules and for nothing else/);
+  // …and nothing else may be numbered as one.
+  assert.throws(() => check([{ id: HEADER_RULE_ID_START + 5, priority: 3, condition: { urlFilter: '||x.example^' }, action: { type: 'allow' } }]),
+    /are for modifyHeaders rules and for nothing else/);
+  // A policy is added to documents.
+  assert.throws(() => check([header({ condition: { urlFilter: '||site.example^', resourceTypes: ['script'] } })]), /must name main_frame, sub_frame or both/);
+  assert.throws(() => check([header({ condition: { urlFilter: '||site.example^' } })]), /must name main_frame, sub_frame or both/);
+});
+
 test('system-unbreak priorities stay inside the documented band', async () => {
   const {
     SYSTEM_UNBREAK_PRIORITY,

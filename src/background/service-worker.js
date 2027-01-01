@@ -4049,12 +4049,20 @@ if (networkStatsAvailable) chrome.declarativeNetRequest.onRuleMatchedDebug.addLi
   const id = rule.ruleId;
   const ruleset = rule.rulesetId || '';
 
-  // Check static rulesets (exceptions assigned 1,000,000+ range by compiler)
-  if (id >= 1000000) {
+  // Static rulesets the compiler writes are numbered by what a rule does:
+  // header rules (`$csp=`, `$inline-script`) from 2,000,000, exceptions from
+  // 1,000,000, and everything that blocks or redirects below
+  // (HEADER_RULE_ID_START in scripts/header-rules.mjs). A header rule matches
+  // on every load of a page it names and blocks nothing, so it is not counted.
+  if (id >= 2000000) {
+    actionLabel = 'modify';
+  } else if (id >= 1000000) {
     actionLabel = 'allow';
   } 
-  // Check known allow-only static rulesets
-  else if (['ubo-unbreak', 'anti-adblock', 'system-unbreak', '_allowlist'].some(r => ruleset.includes(r))) {
+  // Rulesets that are not numbered that way. `ubo-unbreak` and `anti-adblock`
+  // used to be listed here as allow-only; both are compiled, both hold blocks,
+  // and their ids say which is which.
+  else if (['system-unbreak', '_allowlist'].some(r => ruleset.includes(r))) {
     actionLabel = 'allow';
   }
   // Handle Dynamic Rules categorization

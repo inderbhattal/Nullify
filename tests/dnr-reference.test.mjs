@@ -246,3 +246,71 @@ test('didn\'t re-break: priority, then the kind of action, still come before any
   const level = reference.levelRules([redirectTo(8, 'a.js', { urlFilter: '||ads.example^' }), fallback], { url, type: 'script' });
   assert.deepEqual(level.map((rule) => rule.id), [1, 8], 'the deciding rule first');
 });
+
+// ---------------------------------------------------------------------------
+// Header rules. Chrome's documentation ("Rule evaluation"): rules with a
+// `modifyHeaders` action are not among those that decide a request; they are
+// "handled later", and then "only rules which have a higher priority than any
+// matching allow or allowAllRequests rules are included", if the request was
+// not blocked or redirected. Chromium says the same in code: a header rule
+// whose priority is `<=` the strongest matching allow is erased
+// (`ExtensionUrlPatternIndexMatcher::GetModifyHeadersActions`).
+// ---------------------------------------------------------------------------
+
+const appendRule = (id, priority, value, condition = {}) => ({
+  id,
+  priority,
+  condition: { urlFilter: '||site.example^', resourceTypes: ['main_frame', 'sub_frame'], ...condition },
+  action: { type: 'modifyHeaders', responseHeaders: [{ header: 'content-security-policy', operation: 'append', value }] },
+});
+const PAGE = { url: 'https://site.example/', type: 'main_frame' };
+
+test('a header rule does not decide a request, and does not stop another rule deciding it', () => {
+  const header = appendRule(2_000_000, 1, "script-src 'self'");
+  assert.equal(reference.decidingRule([header], PAGE), null);
+  assert.equal(outcome([header], PAGE), 'pass');
+
+  const block = { id: 1, priority: 1, condition: { urlFilter: '||site.example^', resourceTypes: ['main_frame'] }, action: { type: 'block' } };
+  assert.equal(outcome([header, block], PAGE), 'block');
+  assert.equal(reference.decidingRule([header, block], PAGE), block);
+});
+
+test('every matching header rule applies, the stronger first', () => {
+  const rules = [appendRule(2_000_000, 1, 'a'), appendRule(2_000_001, 4, 'b'), appendRule(2_000_002, 1, 'c', { urlFilter: '||other.example^' })];
+  assert.deepEqual(reference.headerActions(rules, PAGE).map((info) => info.value), ['b', 'a']);
+  // Not a document the rules name.
+  assert.deepEqual(reference.headerActions(rules, { url: 'https://site.example/a.js', type: 'script', initiator: PAGE.url }), []);
+});
+
+test('a header rule applies only above every matching allow', () => {
+  const allowAt = (priority, type = 'allow') => ({
+    id: 1_000_000 + priority,
+    priority,
+    condition: { urlFilter: '||site.example^', resourceTypes: ['main_frame'] },
+    action: { type },
+  });
+  const header = appendRule(2_000_000, 4, 'p');
+  const values = (rules) => reference.headerActions(rules, PAGE).map((info) => info.value);
+  assert.deepEqual(values([header, allowAt(3)]), ['p']);
+  // Equal is not higher.
+  assert.deepEqual(values([header, allowAt(4)]), []);
+  assert.deepEqual(values([header, allowAt(6, 'allowAllRequests')]), []);
+  // An allow that does not match this request does not count.
+  assert.deepEqual(values([header, { ...allowAt(6), condition: { urlFilter: '||other.example^', resourceTypes: ['main_frame'] } }]), ['p']);
+});
+
+test('a request that is blocked or redirected gets no header', () => {
+  const header = appendRule(2_000_000, 1, 'p');
+  const at = (type, extra = {}) => ({ id: 5, priority: 1, condition: { urlFilter: '||site.example^', resourceTypes: ['main_frame'] }, action: { type, ...extra } });
+  assert.deepEqual(reference.headerActions([header, at('block')], PAGE), []);
+  assert.deepEqual(reference.headerActions([header, at('redirect', { redirect: { url: 'https://elsewhere.example/' } })], PAGE), []);
+});
+
+test('a header rule this model does not cover makes it throw, not answer', () => {
+  const set = appendRule(2_000_000, 1, 'p');
+  set.action.responseHeaders[0].operation = 'set';
+  assert.throws(() => reference.headerActions([set], PAGE), /only header rules that append/);
+  const request = appendRule(2_000_001, 1, 'p');
+  request.action = { type: 'modifyHeaders', requestHeaders: [{ header: 'dnt', operation: 'set', value: '1' }] };
+  assert.throws(() => reference.headerActions([request], PAGE), /only header rules that append/);
+});

@@ -55,7 +55,7 @@ export async function measureWorker(root, store, { quick = false } = {}) {
       const last = repeats[repeats.length - 1];
       const id = `nav.${mode}.${frame}`;
       store.exact(`${id}.first.chrome-calls`, first.callCount, 'calls', `Chrome API calls, first visit: ${JSON.stringify(first.calls)}`);
-      store.exact(`${id}.first.db-calls`, first.dbCalls, 'calls', `RulesDB calls, first visit: ${JSON.stringify(first.db)}`);
+      store.exact(`${id}.first.db-calls`, first.dbCalls, 'calls', `RulesDB calls a first visit causes, the page-bundle write included, which is started and not waited for (the reply is out before it lands): ${JSON.stringify(first.db)}`);
       store.exact(`${id}.repeat.chrome-calls`, last.callCount, 'calls', `Chrome API calls, repeat visit: ${JSON.stringify(last.calls)}`);
       store.exact(`${id}.repeat.storage-gets`, last.storageGets, 'calls', 'chrome.storage.local.get calls per frame, repeat visit');
       store.exact(`${id}.repeat.db-calls`, last.dbCalls, 'calls', `RulesDB calls, repeat visit: ${JSON.stringify(last.db)}`);

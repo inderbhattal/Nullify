@@ -6406,6 +6406,65 @@ async function handleMessage(message, sender) {
 // than served until the lists next change.
 const PAGE_BUNDLE_FORMAT = 'user-css-apart';
 
+// Writes of page bundles that have been started and have not ended, each with
+// the pruning pass it may have started.
+const _pageBundleWrites = new Set();
+// A pruning pass is running. It reads the whole store, so there is one at a time.
+let _pageBundlePruning = false;
+// The first write to fail in this worker life has been reported.
+let _pageBundleWriteFailureReported = false;
+
+/**
+ * Store a page's bundle for the next worker life, and do not make the page
+ * wait for it. A lookup used to: with a slow store the commit that was first
+ * to look a host up issued its insertCSS only after the write, and the page's
+ * reply, which waits for that insertion, was held as long.
+ *
+ * Called in the same turn in which the lookup decides that its bundle may be
+ * kept, so the write's transaction is created before that of any clear that
+ * is asked for later (the end of a rebuild, a save of the user's filters).
+ * IndexedDB runs read-write transactions on one store in the order they were
+ * created: a row that is on its way when the store is cleared lands first and
+ * is cleared with the rest.
+ *
+ * The write says how many rows the store holds. A pruning pass has to read
+ * all of them to rank them, so it is not started for every new hostname: the
+ * store runs a batch past its cap, and one pass brings it back down; while
+ * one is running, a second write that finds the store over starts no other.
+ * Given the cap, the write also carries the uses recorded in memory to their
+ * rows once the store is past it, so that they do not wait for a pass this
+ * worker may not live to see.
+ *
+ * A write or a pass that fails costs the next worker life a recompile and
+ * nothing else. The first failure is reported; the rest would repeat it.
+ */
+function persistPageBundle(hostname, bundle) {
+  const write = (async () => {
+    const stored = await db.putPageBundle(hostname, bundle, activeRuleDataVersion, CONFIG.PAGE_BUNDLE_DB_MAX);
+    if (stored <= CONFIG.PAGE_BUNDLE_DB_MAX + CONFIG.PAGE_BUNDLE_DB_PRUNE_BATCH || _pageBundlePruning) return;
+    _pageBundlePruning = true;
+    try {
+      await db.prunePageBundles(CONFIG.PAGE_BUNDLE_DB_MAX);
+    } finally {
+      _pageBundlePruning = false;
+    }
+  })().catch((err) => {
+    if (_pageBundleWriteFailureReported) return;
+    _pageBundleWriteFailureReported = true;
+    reportError('pageBundle:persist', err);
+  }).finally(() => {
+    _pageBundleWrites.delete(write);
+  });
+  // Kept, so that it is not a promise nobody holds, and so that a test can
+  // wait for the store without sleeping (`whenPageBundleWritesSettled`).
+  _pageBundleWrites.add(write);
+}
+
+/** Resolves when no write of a page bundle, and no pruning pass one started, is still out. */
+async function whenPageBundleWritesSettled() {
+  while (_pageBundleWrites.size > 0) await Promise.all([..._pageBundleWrites]);
+}
+
 async function getCosmeticBundleForPage(hostname) {
   // Wait for critical caches if they aren't ready yet
   if (!_criticalReady && _criticalPromise) await _criticalPromise;
@@ -6546,17 +6605,10 @@ async function getCosmeticBundleForPage(hostname) {
       // rebuild's `domainRulesCache.clear()` has already run by then, so an
       // ungated write reseeds the memory cache the rebuild just emptied.
       setCachedDomainRules(hostname, bundle);
-      // The write says how many rows the store holds. A pruning pass has to
-      // read all of them to rank them, so it is not started for every new
-      // hostname: the store runs a batch past its cap, and one pass brings it
-      // back down. Given the cap, the write also carries the uses recorded in
-      // memory to their rows once the store is past it, so that they do not
-      // wait for a pass this worker may not live to see.
-      await db.putPageBundle(hostname, bundle, activeRuleDataVersion, CONFIG.PAGE_BUNDLE_DB_MAX)
-        .then((stored) => (stored > CONFIG.PAGE_BUNDLE_DB_MAX + CONFIG.PAGE_BUNDLE_DB_PRUNE_BATCH
-          ? db.prunePageBundles(CONFIG.PAGE_BUNDLE_DB_MAX)
-          : 0))
-        .catch(() => {});
+      // The page has its bundle. The store is for the next worker life, and
+      // nothing here waits for it: the write is started, and answers for
+      // itself (`persistPageBundle`).
+      persistPageBundle(hostname, bundle);
     }
     return bundle;
   } finally {
@@ -7010,6 +7062,7 @@ export const __testHooks = {
   },
   // Cosmetic index / navigation
   getCosmeticBundleForPage,
+  whenPageBundleWritesSettled,
   hasCachedDomainRules: (hostname) => domainRulesCache.has(hostname),
   buildPageBundle,
   queueActiveIndexRebuild,

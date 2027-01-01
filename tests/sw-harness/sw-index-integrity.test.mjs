@@ -328,6 +328,8 @@ test('5.4: a lookup that starts before a rebuild and ends after it is never pers
   await lookup;
   db.getCosmeticRules = origGetCosmeticRules;
 
+  // The lookup starts its write and does not wait for it: the store is read once the write has settled.
+  await hooks.whenPageBundleWritesSettled();
   const persisted = await db.getPageBundle('example.com', hooks.getActiveRuleDataVersion());
   assert.equal(persisted, null,
     'a bundle computed against pre-clear state must not be written to IndexedDB');
@@ -348,6 +350,8 @@ test('5.4 (didn\'t re-break): an uncontended lookup is still persisted and cache
   const { hooks } = await loadServiceWorker({ awaitReady: true });
 
   await hooks.getCosmeticBundleForPage('quiet.example');
+  // The lookup starts its write and does not wait for it: the store is read once the write has settled.
+  await hooks.whenPageBundleWritesSettled();
   const persisted = await hooks.db.getPageBundle('quiet.example', hooks.getActiveRuleDataVersion());
   assert.notEqual(persisted, null, 'the normal path must still populate the persisted cache');
 

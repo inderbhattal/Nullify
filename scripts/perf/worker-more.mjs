@@ -5,7 +5,7 @@
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { repoRoot, metricStore, hasFlag, summarize, allocatedBytes, timeIt, utf8, fromRoot, emitJson } from './lib.mjs';
-import { bootWorker, countDb, tally, total, settle, wake } from './worker-env.mjs';
+import { bootWorker, countDb, frameSender, tally, total, settle, wake } from './worker-env.mjs';
 
 /** Every matched DNR rule, on an unpacked install, runs this listener once. */
 async function measureRequests(w, store, { quick }) {
@@ -106,6 +106,73 @@ async function measureTables(root, store) {
   store.alloc('tables.compile.alloc', bytes, 'JS heap allocated by one compile');
 }
 
+// A first visit when the page-bundle store is slow. The store is for the next
+// worker life, and a page should not feel it: how long until the commit's
+// sheet is inserted, and how long the page's request takes, when the commit
+// is the first to look the host up (no warm-up before it) and when the
+// request is. The store's write takes SLOW_STORE_MS here; its transaction is
+// created at once, as in a browser, and the insertCSS is answered 2 ms late.
+const SLOW_STORE_MS = 120;
+export async function measureSlowStore(root, store, { quick = false } = {}) {
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const w = await bootWorker(root);
+  await settle(20);
+  const db = w.hooks.db;
+  const put = db.putPageBundle.bind(db);
+  db.putPageBundle = async (...args) => {
+    const written = put(...args);
+    await sleep(SLOW_STORE_MS);
+    return written;
+  };
+  let inserted = 0;
+  const insertCSS = w.chrome.scripting.insertCSS.bind(w.chrome.scripting);
+  w.chrome.scripting.insertCSS = async (injection) => {
+    inserted = performance.now();
+    const result = await insertCSS(injection);
+    await sleep(2);
+    return result;
+  };
+  const waitedSoFar = async () => (await w.chrome.runtime.sendMessage({ type: 'GET_ERROR_REPORT' })).earlyCss?.waited ?? 0;
+  const rounds = quick ? 3 : 7;
+  const toInsert = []; const during = []; const before = [];
+  const waitedAtStart = await waitedSoFar();
+  for (let i = 0; i < rounds; i++) {
+    const visit = (order) => {
+      const url = `https://slow-store-${order}-${i}.example.org/`;
+      const documentId = `slow-store-${order}-${i}`;
+      return {
+        commit: () => w.hooks.handleCommitted({ tabId: 7, frameId: 0, url, documentId }),
+        ask: async () => {
+          const asked = performance.now();
+          await w.chrome.runtime.sendMessage({ type: 'GET_INIT_DATA', payload: {} }, frameSender(url, { documentId }));
+          return (performance.now() - asked) * 1000;
+        },
+      };
+    };
+    // The commit is first, and the request comes 10 ms into it.
+    const racing = visit('during-commit');
+    const committed = performance.now();
+    const committing = racing.commit();
+    await sleep(10);
+    during.push(await racing.ask());
+    await committing;
+    toInsert.push((inserted - committed) * 1000);
+    await sleep(SLOW_STORE_MS + 30);
+    // The request is first.
+    const early = visit('before-commit');
+    before.push(await early.ask());
+    await early.commit();
+    await sleep(SLOW_STORE_MS + 30);
+  }
+  const waited = (await waitedSoFar()) - waitedAtStart;
+  store.timed('first-visit.slow-store.commit-to-insert-css.time', summarize(toInsert), `from a frame's commit to its insertCSS being issued, on a host seen for the first time, with a page-bundle write that takes ${SLOW_STORE_MS} ms`);
+  store.timed('first-visit.slow-store.request-during-commit.reply.time', summarize(during), 'the page request that arrives 10 ms after that commit: from the request to its reply');
+  store.timed('first-visit.slow-store.request-before-commit.reply.time', summarize(before), 'the page request that arrives before the commit and is itself the first lookup of the host: from the request to its reply');
+  store.exact('first-visit.slow-store.request-during-commit.held', waited, 'replies', `of ${rounds} such requests, how many were held for the commit's insertion`);
+  w.hooks.cancelPendingStatsPersistForTest();
+  w.teardown();
+}
+
 export async function measureWorkerMore(root, store, { quick = false } = {}) {
   const w = await bootWorker(root);
   store.timed('start.first-install.ready.time', summarize([w.boot.readyUs]), 'first start with nothing indexed: ingest of rules/filter-sources.json included (one sample)');
@@ -122,7 +189,16 @@ export async function measureWorkerMore(root, store, { quick = false } = {}) {
   on.teardown();
   sequences.on = await measureStart(root, w, store, { quick, flags: { docStartScriptlets: true }, label: 'flag-on-tables' });
   await measureTables(root, store);
+  await measureSlowStore(root, store, { quick });
   return { sequences };
+}
+
+if (import.meta.url === `file://${process.argv[1]}` && hasFlag('--slow-store')) {
+  // Only the slow-store section: node worker-more.mjs --slow-store
+  const store = metricStore();
+  await measureSlowStore(repoRoot(), store, { quick: hasFlag('--quick') });
+  for (const [id, m] of Object.entries(store.metrics)) console.log(id.padEnd(60), String(m.value).padStart(10), m.unit, m.kind === 'count' ? '' : `±${Math.round((m.spread ?? 0) * 100)}%`);
+  process.exit(0);
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {

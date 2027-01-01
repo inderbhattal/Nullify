@@ -42,7 +42,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
-  answerLikeAFreshPage, bootWorker, countDb, navigate, settle, shippedSourcesVersion, tally, wake,
+  answerLikeAFreshPage, bootWorker, countDb, navigate, request, settle, shippedSourcesVersion, tally, wake,
 } from '../scripts/perf/worker-env.mjs';
 import { entityKeys } from '../src/shared/hostname.js';
 import { lookupDomains } from '../src/shared/psl.js';
@@ -128,6 +128,9 @@ async function measureMode(options) {
     const visit = await navigate(first, db, spec);
     const repeat = await navigate(first, db, spec);
     measured[`${frame}.first.chrome-calls`] = { value: visit.callCount, detail: visit.calls };
+    // Every store call the first visit causes. One of them, the write of the
+    // page's bundle, is started and not waited for: the reply is out before
+    // it lands (`first-visit.store-writes-the-reply-waits-for` below is 0).
     measured[`${frame}.first.db-calls`] = { value: visit.dbCalls, detail: visit.db };
     measured[`${frame}.repeat.chrome-calls`] = { value: repeat.callCount, detail: repeat.calls };
     measured[`${frame}.repeat.storage-gets`] = { value: repeat.storageGets };
@@ -241,7 +244,7 @@ for (const [mode, options] of Object.entries(MODES)) {
 // The bundle store on a first visit
 // ---------------------------------------------------------------------------
 
-test('budget: rows a first visit reads back from the page-bundle store (forty bundles stored, cap 250)', async (t) => {
+test('budget: what a first visit costs the page-bundle store, and what its reply waits for there (forty bundles stored, cap 250)', async (t) => {
   const w = await bootWorker(ROOT, { sources: samplePackagedSources() });
   await settle(20);
   w.newDocument = answerLikeAFreshPage(w.chrome);
@@ -255,8 +258,36 @@ test('budget: rows a first visit reads back from the page-bundle store (forty bu
   await settle(20);
   const rows = w.idb._rowsRead('page_bundles');
 
-  check(t, { 'first-visit.page-bundle-rows-read': { value: rows, detail: 'rows handed back by reads of the page_bundles store' } },
-    { 'first-visit.page-bundle-rows-read': { recorded: 0 } });
+  // What the page's reply waits for in this store on a first visit: nothing.
+  // The write is held open here until the reply is in. A worker that waits
+  // for it is let go after three seconds, and counted.
+  const putPageBundle = w.hooks.db.putPageBundle.bind(w.hooks.db);
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  let writesOut = 0;
+  w.hooks.db.putPageBundle = async (...args) => {
+    writesOut += 1;
+    await gate;
+    try {
+      return await putPageBundle(...args);
+    } finally {
+      writesOut -= 1;
+    }
+  };
+  const giveUp = setTimeout(release, 3000);
+  await request(w, { url: 'https://held-write.example.net/' }, 'during-commit');
+  const waitedFor = writesOut > 0 ? 0 : 1;
+  clearTimeout(giveUp);
+  release();
+  await w.hooks.whenPageBundleWritesSettled?.();
+
+  check(t, {
+    'first-visit.page-bundle-rows-read': { value: rows, detail: 'rows handed back by reads of the page_bundles store' },
+    'first-visit.store-writes-the-reply-waits-for': { value: waitedFor, detail: 'a first visit whose bundle write is held open: 0 when the reply came while it was still out' },
+  }, {
+    'first-visit.page-bundle-rows-read': { recorded: 0 },
+    'first-visit.store-writes-the-reply-waits-for': { recorded: 0 },
+  });
   w.hooks.cancelPendingStatsPersistForTest();
   w.teardown();
 });
@@ -480,7 +511,7 @@ const NEEDS_DIST = HAVE_DIST ? false : 'dist/ has not been built (npm run build:
 // to catch is a module dragged into a bundle whole (the public-suffix table is
 // 84 KB, the element picker 72 KB).
 const BUNDLE_BUDGETS = {
-  'service-worker.js': { recorded: 209682, margin: 8192 },
+  'service-worker.js': { recorded: 209854, margin: 8192 },
   'content.js': { recorded: 137717, margin: 4096 },
   'popup.js': { recorded: 90137, margin: 4096 },
   'options.js': { recorded: 107318, margin: 4096 },

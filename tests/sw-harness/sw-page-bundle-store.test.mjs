@@ -64,6 +64,7 @@ test('a first visit writes its bundle and reads no row of the store back', async
   worker.idb._resetRowsRead();
 
   await worker.hooks.getCosmeticBundleForPage('first-visit.example.net');
+  await worker.hooks.whenPageBundleWritesSettled();
 
   assert.equal(worker.rows().has('first-visit.example.net'), true, 'the bundle is stored');
   // Prior code: 41 rows here, every bundle in the store handed back to the worker.
@@ -84,6 +85,7 @@ test('the store is ranked once per batch of new hostnames, and then back down to
   assert.equal(worker.idb._rowsRead('page_bundles'), 0);
 
   await worker.hooks.getCosmeticBundleForPage('one-more.example.net');
+  await worker.hooks.whenPageBundleWritesSettled();
 
   assert.equal(worker.passes(), 1, 'one hostname more and the store is ranked');
   assert.equal(worker.rows().size, CAP, 'back down to the cap');
@@ -160,6 +162,7 @@ test("a bundle is compiled once and served from the store in the next worker lif
   assert.match(compiled.cssText, /\.site-ad/, 'precondition: the bundle holds the site\'s rule');
   // A host nothing is listed for is stored as well: the next life answers it from one row.
   await first.hooks.getCosmeticBundleForPage('quiet.example');
+  await first.hooks.whenPageBundleWritesSettled();
   assert.equal(first.rows().has('quiet.example'), true);
 
   const second = await start({ packagedSources: samplePackagedSources() }, first);
@@ -168,6 +171,7 @@ test("a bundle is compiled once and served from the store in the next worker lif
   second.hooks.db.getCosmeticRules = async (key) => { compiles += 1; return getCosmeticRules(key); };
 
   assert.deepEqual(await second.hooks.getCosmeticBundleForPage('example.com'), compiled);
+  await second.hooks.whenPageBundleWritesSettled();
   assert.equal(compiles, 0, 'the stored bundle answered; the index was not read');
   second.teardown();
 });
@@ -177,10 +181,12 @@ test('a write or a pass that fails does not fail the page', async () => {
   const db = worker.hooks.db;
   db.putPageBundle = async () => { throw new Error('QuotaExceededError'); };
   assert.match((await worker.hooks.getCosmeticBundleForPage('example.com')).cssText, /\.site-ad/);
+  await worker.hooks.whenPageBundleWritesSettled();
 
   db.putPageBundle = async () => CAP + BATCH + 1;
   db.prunePageBundles = async () => { throw new Error('transaction aborted'); };
   assert.equal(typeof (await worker.hooks.getCosmeticBundleForPage('other.example')).cssText, 'string');
+  await worker.hooks.whenPageBundleWritesSettled();
   worker.teardown();
 });
 
@@ -259,9 +265,11 @@ test('the worker hands its cap to every write, so its own uses are kept', async 
   // host-0 has long left the memory cache (a hundred hosts), so this is answered from the store: a use.
   const stampBefore = worker.rows().get('host-0.example.net').updatedAt;
   await worker.hooks.getCosmeticBundleForPage('host-0.example.net');
+  await worker.hooks.whenPageBundleWritesSettled();
   assert.equal(worker.rows().get('host-0.example.net').updatedAt, stampBefore, 'a use writes nothing by itself');
 
   await worker.hooks.getCosmeticBundleForPage('first-visit.example.net');
+  await worker.hooks.whenPageBundleWritesSettled();
 
   assert.ok(worker.rows().get('host-0.example.net').updatedAt > stampBefore, 'the next first visit writes it to the row');
   assert.equal(worker.passes(), 0, 'without a pruning pass');
@@ -380,5 +388,127 @@ test('a stamp that cannot be written does not take the bundle write with it', as
   assert.equal(stored, 6);
   assert.deepEqual(await db.getPageBundle('f.example', 'v1'), { cssText: 'f' }, "the page's bundle is stored");
   assert.equal(worker.rows().get('a.example').updatedAt, written, 'a keeps its old stamp');
+  worker.teardown();
+});
+
+// ---------------------------------------------------------------------------
+// The page does not wait for the store
+//
+// A lookup that has compiled a bundle has what the page needs. The write is
+// for the next worker life, and it used to be awaited before the bundle was
+// returned: with a store that takes 120 ms, the commit that was first to look
+// a host up issued its insertCSS 120 ms late, and the page's reply, which
+// waits for that insertion, with it. The write is started and not waited for.
+// ---------------------------------------------------------------------------
+
+/** Keep every write of a bundle out until released. Its transaction is not created before that. */
+function holdWrites(worker) {
+  const db = worker.hooks.db;
+  const putPageBundle = db.putPageBundle.bind(db);
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const held = { started: 0, release };
+  db.putPageBundle = async (...args) => {
+    held.started += 1;
+    await gate;
+    return putPageBundle(...args);
+  };
+  return held;
+}
+
+const soon = (promise, ms = 200) => Promise.race([
+  promise.then(() => 'returned'),
+  new Promise((resolve) => setTimeout(() => resolve('still waiting'), ms)),
+]);
+
+test('a first visit has its bundle while the row is still being written', { timeout: 10_000 }, async () => {
+  const worker = await start({ packagedSources: samplePackagedSources() });
+  const held = holdWrites(worker);
+
+  const lookup = worker.hooks.getCosmeticBundleForPage('example.com');
+
+  // Prior code: the lookup did not return until the write had.
+  assert.equal(await soon(lookup), 'returned');
+  assert.match((await lookup).cssText, /\.site-ad/);
+  assert.equal(held.started, 1, 'the write was started');
+  assert.equal(worker.rows().has('example.com'), false, 'and is still out');
+  // A second lookup is answered from memory, and starts no second write.
+  assert.equal(await soon(worker.hooks.getCosmeticBundleForPage('example.com')), 'returned');
+  assert.equal(held.started, 1);
+
+  held.release();
+  await worker.hooks.whenPageBundleWritesSettled();
+  assert.equal(worker.rows().has('example.com'), true, 'it lands once the store gets to it');
+  worker.teardown();
+});
+
+test('a write that fails is reported once, and the pages go on', { timeout: 10_000 }, async () => {
+  const worker = await start({ packagedSources: samplePackagedSources() });
+  worker.hooks.db.putPageBundle = async () => { throw new Error('QuotaExceededError'); };
+
+  for (const host of ['example.com', 'one.example.net', 'two.example.net']) {
+    assert.equal(typeof (await worker.hooks.getCosmeticBundleForPage(host)).cssText, 'string');
+  }
+  await worker.hooks.whenPageBundleWritesSettled();
+
+  const reported = worker.hooks.errorReport.warnings.filter((entry) => entry.context === 'pageBundle:persist');
+  assert.equal(reported.length, 1, 'three writes failed; the first says so, the rest would only repeat it');
+  assert.match(reported[0].message, /QuotaExceededError/);
+  worker.teardown();
+});
+
+test('two writes that find the store a batch past its cap start one pruning pass', { timeout: 10_000 }, async () => {
+  const worker = await start();
+  const db = worker.hooks.db;
+  db.putPageBundle = async () => CAP + BATCH + 7; // every write reports a store that is over
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  let begun = 0;
+  let running = 0;
+  let most = 0;
+  db.prunePageBundles = async () => {
+    begun += 1;
+    running += 1;
+    most = Math.max(most, running);
+    await gate;
+    running -= 1;
+    return 7;
+  };
+
+  await Promise.all(['a', 'b', 'c'].map((name) => worker.hooks.getCosmeticBundleForPage(`${name}.example.net`)));
+  for (let i = 0; i < 20; i++) await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(begun, 1, 'three writes, one pass');
+
+  release();
+  await worker.hooks.whenPageBundleWritesSettled();
+  assert.equal(most, 1, 'never two at once');
+
+  // With that pass over, the next write that finds the store over starts the next one.
+  await worker.hooks.getCosmeticBundleForPage('d.example.net');
+  await worker.hooks.whenPageBundleWritesSettled();
+  assert.equal(begun, 2);
+  worker.teardown();
+});
+
+test("a clear that follows a lookup is not undone by the lookup's write", { timeout: 10_000 }, async () => {
+  // A rebuild, and a save of the user's filters, end by clearing this store.
+  // The write of a lookup that finished just before is already on its way,
+  // and is no longer waited for. Its transaction is created first (the write
+  // is called before the lookup returns), and IndexedDB runs read-write
+  // transactions on one store in the order they were created: the row lands,
+  // and the clear takes it.
+  const worker = await start({ packagedSources: samplePackagedSources() });
+  const db = worker.hooks.db;
+
+  await worker.hooks.getCosmeticBundleForPage('example.com');
+  await db.clearPageBundles();
+  await worker.hooks.whenPageBundleWritesSettled();
+  assert.equal(worker.rows().size, 0, 'nothing written before the clear is there after it');
+
+  // The same at the store itself: a write and a clear called one after the other, neither waited for.
+  const write = db.putPageBundle('direct.example', { cssText: 'x' }, 'v1');
+  const clear = db.clearPageBundles();
+  await Promise.all([write, clear]);
+  assert.equal(worker.rows().size, 0);
   worker.teardown();
 });

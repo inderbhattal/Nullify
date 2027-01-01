@@ -56,6 +56,8 @@ test('5.3: a bundle computed during a rebuild is never persisted', async () => {
   db.getAllFilterSources = origGetAllFilterSources;
 
   assert.equal(hooks.isActiveIndexRebuildInFlight(), false);
+  // The lookup starts its write and does not wait for it: the store is read once the write has settled.
+  await hooks.whenPageBundleWritesSettled();
   const persisted = await db.getPageBundle('racehost.example', hooks.getActiveRuleDataVersion());
   assert.equal(persisted, null,
     'no page bundle may be persisted for a lookup that raced a rebuild');
@@ -212,6 +214,8 @@ test('3.2: a schema bump rebuilds the index on an unchanged packaged bundle', as
   // Cache a page bundle under the current stamp, as a navigation would.
   await first.hooks.getCosmeticBundleForPage('example.com');
   const activeVersion = first.hooks.getActiveRuleDataVersion();
+  // The lookup starts its write and does not wait for it: the store is read once the write has settled.
+  await first.hooks.whenPageBundleWritesSettled();
   assert.ok(await first.hooks.db.getPageBundle('example.com', activeVersion),
     'precondition: a bundle was persisted under the current version');
 

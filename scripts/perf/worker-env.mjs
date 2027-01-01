@@ -205,6 +205,9 @@ export async function navigate(w, db, { url, tabId = 7, frameId = 0, topUrl = ur
   const css = w.chrome.calls.entries.filter((c) => c.api === 'scripting.insertCSS').reduce((s, c) => s + utf8(c.css), 0);
   const fields = {};
   for (const [key, value] of Object.entries(reply || {})) fields[key] = utf8(JSON.stringify(value) ?? '');
+  // The worker starts the write of a first visit's bundle and does not wait
+  // for it. The counts below include it, so it is waited for here, by name.
+  await w.hooks.whenPageBundleWritesSettled?.();
   await settle();
   return {
     calls, callCount: total(calls), storageGets: calls['storage.get'] || 0, executeScript: calls['scripting.executeScript'] || 0,

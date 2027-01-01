@@ -419,3 +419,32 @@ test('an injection that fails before it reaches insertCSS leaves nothing waiting
   assert.equal((await counts(worker)).waited, 0);
   worker.teardown();
 });
+
+// ---------------------------------------------------------------------------
+// The store is not in the page's way
+// ---------------------------------------------------------------------------
+
+test('a commit that is first to look a host up inserts its sheet without waiting for the bundle store', { timeout: 10_000 }, async () => {
+  const worker = await start();
+  const db = worker.hooks.db;
+  // A store that does not answer for as long as this test runs.
+  const putPageBundle = db.putPageBundle.bind(db);
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  db.putPageBundle = async (...args) => { await gate; return putPageBundle(...args); };
+  const inserted = () => worker.chrome.calls.filter((call) => call.api === 'scripting.insertCSS').length;
+
+  const committing = commit(worker, SHEET_ONLY);
+  // Prior code: the commit's lookup waited for the write, so no insertCSS went
+  // out, and a page request that came now was held for that insertion.
+  await until(() => inserted() === 1, 'the sheet is inserted while the write is still out');
+  await committing;
+  const asked = watch(page(worker, SHEET_ONLY));
+  await pause(25);
+  assert.equal(asked.answered, true, 'and the page is answered');
+  assert.equal(asked.reply.earlyCssApplied, true);
+
+  release();
+  await worker.hooks.whenPageBundleWritesSettled();
+  worker.teardown();
+});

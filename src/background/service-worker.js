@@ -565,6 +565,9 @@ const FEATURE_DEFAULTS = Object.freeze({
   // boot and the GET_INIT_DATA reply, not through executeScript. OFF for the
   // release that introduces it.
   docStartScriptlets: false,
+  // Item 13 — scriptlets added after the YouTube shield was last tuned are not
+  // dispatched on the shield's hosts until this is on (SHIELD_HELD_SCRIPTLETS).
+  shieldHostNewScriptlets: false,
 });
 let cachedFeatureFlags = { ...FEATURE_DEFAULTS };
 // The stored object as read, before defaults are applied: the only place that
@@ -5117,7 +5120,10 @@ const TRUSTED_FILTER_LIST_IDS = new Set(ALL_KNOWN_LIST_IDS);
  * corpus names scriptlets with no implementation, and until now nothing in the
  * worker, popup, options page or build read `getUnknownScriptlets()`, so a
  * coverage regression was invisible in production. `refusedUntrusted` counts
- * specs this gate dropped. Both surface through GET_ERROR_REPORT.
+ * specs this gate dropped, and `heldOnShieldHosts` the specs not dispatched
+ * beside the YouTube shield (SHIELD_HELD_SCRIPTLETS): a rule that is held back
+ * must not do nothing without a trace. All three surface through
+ * GET_ERROR_REPORT.
  *
  * Bounded: a hostile page cannot make either map grow without limit.
  */
@@ -5125,6 +5131,7 @@ const MAX_SCRIPTLET_DIAGNOSTIC_KEYS = 200;
 const scriptletDiagnostics = {
   unknown: new Map(),           // name -> misses observed in pages
   refusedUntrusted: new Map(),  // name -> specs refused by the trust gate
+  heldOnShieldHosts: new Map(), // name -> specs held back on the shield's hosts
 };
 // REVIEW-2026-09 §5.4 — CHECK_SEMANTIC_AD counters. `attempted` counts texts
 // that passed validation and reached the engine call; `refused` counts the
@@ -5150,6 +5157,8 @@ function scriptletDiagnosticsSnapshot() {
     unknownTotal: total(scriptletDiagnostics.unknown),
     refusedUntrusted: toObject(scriptletDiagnostics.refusedUntrusted),
     refusedUntrustedTotal: total(scriptletDiagnostics.refusedUntrusted),
+    heldOnShieldHosts: toObject(scriptletDiagnostics.heldOnShieldHosts),
+    heldOnShieldHostsTotal: total(scriptletDiagnostics.heldOnShieldHosts),
     semanticChecksAttempted,
     semanticChecksRefused,
   };
@@ -5200,15 +5209,41 @@ function filterTrustedScriptlets(rules, origin) {
 }
 
 /**
+ * Scriptlets that did not exist when the YouTube shield was last tested beside
+ * the rest of the bundle (plan item 13, first leg; aliases included). The
+ * shield's hosts are where a new hook costs most and where nothing here can
+ * check it, so a rule naming one of these is not dispatched on them until
+ * `shieldHostNewScriptlets` is on. Elsewhere they are scriptlets like any
+ * other.
+ */
+const SHIELD_HELD_SCRIPTLETS = new Set([
+  'noeval-if', 'prevent-eval-if',
+  'prevent-bab', 'nobab', 'bab-defuser',
+  'trusted-suppress-native-method',
+  'trusted-replace-argument',
+  'nowebrtc',
+]);
+
+/**
  * Everything one frame is to run: the rules that matched its hostname, plus
  * the scriptlets the user's settings add to a top frame. Shared by
  * GET_INIT_DATA and the `docStartScriptlets` fallback so the two can never
  * disagree about a frame.
  */
-function frameScriptlets({ hostname, settings, isTopFrame, scriptletRules }) {
-  const scriptletsToRun = [...scriptletRules];
-
+function frameScriptlets({ hostname, settings, isTopFrame, scriptletRules, countHeld = true }) {
   const youtubeHostnames = new Set(YOUTUBE_SHIELD_TARGETS.map(t => t.hostname));
+  // The one gate for scriptlets held back beside the shield: every way a
+  // frame's scriptlets leave the worker (injected before the reply, handed
+  // over in it, injected by the fallback) is built from this list.
+  const scriptletsToRun = youtubeHostnames.has(hostname) && !isFeatureEnabled('shieldHostNewScriptlets')
+    ? scriptletRules.filter((rule) => {
+      if (!SHIELD_HELD_SCRIPTLETS.has(rule?.name)) return true;
+      // Once for a frame: the fallback goes over the list the reply was built from.
+      if (countHeld) bumpScriptletDiagnostic(scriptletDiagnostics.heldOnShieldHosts, rule.name, 1);
+      return false;
+    })
+    : [...scriptletRules];
+
   if (!youtubeHostnames.has(hostname) && isTopFrame && settings.fingerprintProtection === true) {
     scriptletsToRun.push({ name: 'fingerprint-noise', args: [] });
     scriptletsToRun.push({ name: 'battery-spoof', args: [] });
@@ -6179,7 +6214,7 @@ async function handleMessage(message, sender) {
       // GET_INIT_DATA already counted this frame's unknown names; leaving them
       // out here keeps the page bundle from reporting them a second time.
       const scriptletsToRun = knownScriptletsOnly(
-        frameScriptlets({ hostname, settings, isTopFrame: (sender.frameId || 0) === 0, scriptletRules }),
+        frameScriptlets({ hostname, settings, isTopFrame: (sender.frameId || 0) === 0, scriptletRules, countHeld: false }),
         { count: false }
       ).filter((spec) => !ranEarly.has(encodeScriptletSpec(spec)));
       if (scriptletsToRun.length > 0) {
@@ -6233,6 +6268,7 @@ async function handleMessage(message, sender) {
       errorReport.lastError = null;
       scriptletDiagnostics.unknown.clear();
       scriptletDiagnostics.refusedUntrusted.clear();
+      scriptletDiagnostics.heldOnShieldHosts.clear();
       return { ok: true };
     }
     case 'CONTENT_BLOCKED': {

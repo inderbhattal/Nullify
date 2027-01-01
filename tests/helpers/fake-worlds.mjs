@@ -1,0 +1,124 @@
+/**
+ * Two JavaScript worlds over one document, for the document-start channel
+ * tests (flag `docStartScriptlets`).
+ *
+ * A page's MAIN world and an extension's isolated world share the DOM and
+ * nothing else: each has its own `EventTarget.prototype`, its own
+ * `CustomEvent`, its own `JSON`. `makeWorld()` hands out a set of classes per
+ * world over one shared `document`, so a test can replace a "native" in the
+ * page's world and see that the other world — and anything captured before the
+ * replacement — is untouched, without ever modifying Node's own prototypes.
+ *
+ * The document records what a page could observe: listeners currently
+ * attached per event type, and every event dispatched on it.
+ */
+
+/**
+ * One document. `mutate()` stands for the parser (or anything else) adding a
+ * node: observers are told in a microtask, which is when a real
+ * MutationObserver callback runs — after the current script, before the next.
+ */
+export function makeDocument() {
+  const listeners = new Map(); // type -> Set<listener>
+  const observers = new Set();
+  const dispatched = [];
+
+  class DocumentTarget extends EventTarget {
+    addEventListener(type, listener, options) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(listener);
+      return super.addEventListener(type, listener, options);
+    }
+
+    removeEventListener(type, listener, options) {
+      listeners.get(type)?.delete(listener);
+      return super.removeEventListener(type, listener, options);
+    }
+
+    dispatchEvent(event) {
+      dispatched.push({ type: event.type, detail: event.detail, cancelable: event.cancelable });
+      return super.dispatchEvent(event);
+    }
+  }
+
+  const doc = new DocumentTarget();
+
+  class FakeMutationObserver {
+    constructor(callback) {
+      this.callback = callback;
+      this.records = [];
+    }
+
+    observe(target, options) {
+      this.target = target;
+      this.options = options;
+      observers.add(this);
+    }
+
+    disconnect() {
+      observers.delete(this);
+      this.records = [];
+    }
+
+    takeRecords() {
+      const records = this.records;
+      this.records = [];
+      return records;
+    }
+  }
+
+  return {
+    doc,
+    DocumentTarget,
+    MutationObserver: FakeMutationObserver,
+    /** Listeners attached right now for `type`. */
+    listenerCount: (type) => listeners.get(type)?.size ?? 0,
+    /** Event types that have at least one listener right now. */
+    listenedTypes: () => [...listeners].filter(([, set]) => set.size > 0).map(([type]) => type),
+    dispatched,
+    observerCount: () => observers.size,
+    mutate(record = { type: 'childList' }) {
+      for (const observer of observers) {
+        observer.records.push(record);
+        queueMicrotask(() => {
+          if (!observers.has(observer) || observer.records.length === 0) return;
+          observer.callback(observer.takeRecords(), observer);
+        });
+      }
+    },
+  };
+}
+
+/**
+ * The globals one world sees. Every class is this world's own subclass, so
+ * `world.CustomEvent.prototype` can be replaced or broken by a "page" without
+ * reaching the other world.
+ */
+export function makeWorld(page) {
+  class WorldEventTarget extends page.DocumentTarget {}
+  class WorldEvent extends Event {}
+  class WorldCustomEvent extends CustomEvent {
+    // An own accessor, as in a browser: `CustomEvent.prototype` owns `detail`.
+    get detail() { return super.detail; }
+  }
+  // `preventDefault` is reached through WorldEvent.prototype; give it an own
+  // slot a test can overwrite.
+  WorldEvent.prototype.preventDefault = function preventDefault() {
+    return Event.prototype.preventDefault.call(this);
+  };
+
+  const world = {
+    document: page.doc,
+    EventTarget: WorldEventTarget,
+    Event: WorldEvent,
+    CustomEvent: WorldCustomEvent,
+    MutationObserver: page.MutationObserver,
+    crypto: globalThis.crypto,
+  };
+  return world;
+}
+
+/** Let queued microtasks (observer callbacks) run. */
+export async function settle() {
+  for (let i = 0; i < 5; i++) await Promise.resolve();
+}

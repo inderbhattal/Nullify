@@ -863,3 +863,95 @@ test('9.14: every CopyWebpackPlugin target is relative to output.path', async ()
       `copy target "${pattern.to}" escapes output.path`);
   }
 });
+
+// ---------------------------------------------------------------------------
+// The document-start scriptlet bundle (flag `docStartScriptlets`)
+// ---------------------------------------------------------------------------
+// dist/scriptlets-main.js is evaluated in every frame of every filtered site,
+// in the page's own world. What it is built from is checked here from source,
+// so it holds without a build: its entry, that the boot-key boot is not part
+// of it, and that nothing a minifier keeps (string and template literals,
+// regex sources, property names) names the blocker.
+
+/** Every module `entry` pulls in, as `{ file, ast }`, following static imports. */
+async function importGraph(entry) {
+  const espree = await import('espree');
+  const seen = new Map();
+  const queue = [path.join(ROOT, entry)];
+  while (queue.length > 0) {
+    const file = queue.pop();
+    if (seen.has(file)) continue;
+    const ast = espree.parse(fs.readFileSync(file, 'utf8'), { ecmaVersion: 'latest', sourceType: 'module' });
+    seen.set(file, ast);
+    for (const node of ast.body) {
+      const source = node.source?.value;
+      if (typeof source !== 'string') continue;
+      assert.ok(source.startsWith('.'), `${path.relative(ROOT, file)} imports "${source}": only relative imports are followed here`);
+      queue.push(path.resolve(path.dirname(file), source));
+    }
+  }
+  return [...seen].map(([file, ast]) => ({ file: path.relative(ROOT, file), ast }));
+}
+
+/** The text of `ast` that survives minification, as `[kind, text]` pairs. */
+function survivingText(ast) {
+  const out = [];
+  const visit = (node, parent, key) => {
+    if (!node || typeof node.type !== 'string') return;
+    if (node.type === 'Literal') {
+      if (typeof node.value === 'string') out.push(['string', node.value]);
+      else if (node.regex) out.push(['regex', node.regex.pattern]);
+    } else if (node.type === 'TemplateElement') {
+      out.push(['template', node.value.raw]);
+    } else if (node.type === 'Identifier' && parent) {
+      const isPropertyName =
+        (parent.type === 'MemberExpression' && key === 'property' && !parent.computed) ||
+        (['Property', 'MethodDefinition', 'PropertyDefinition'].includes(parent.type) && key === 'key' && !parent.computed);
+      if (isPropertyName) out.push(['property', node.name]);
+    }
+    for (const [childKey, child] of Object.entries(node)) {
+      if (childKey === 'type' || childKey === 'loc' || childKey === 'range') continue;
+      if (Array.isArray(child)) child.forEach((item) => visit(item, node, childKey));
+      else if (child && typeof child === 'object') visit(child, node, childKey);
+    }
+  };
+  visit(ast, null, null);
+  return out;
+}
+
+test('the document-start boot is its own webpack entry, beside the boot-key one', async () => {
+  for (const [mode, config] of await webpackConfigs()) {
+    assert.equal(config.entry['scriptlets-main'], './src/scriptlets/main-boot.js', mode);
+    assert.equal(config.entry['scriptlets-world'], './src/scriptlets/index.js',
+      `${mode}: the boot-key bundle keeps its entry while the flag is off`);
+  }
+});
+
+test('the document-start bundle is built without the boot-key boot', async () => {
+  const graph = await importGraph('src/scriptlets/main-boot.js');
+  const files = graph.map(({ file }) => file);
+  assert.ok(files.includes('src/scriptlets/registry.js'), 'it dispatches through the shared registry');
+  assert.ok(files.includes('src/scriptlets/boot-channel.js'));
+  assert.ok(!files.includes('src/scriptlets/index.js'),
+    'index.js is the boot-key boot: importing it would publish a dispatcher on the global');
+  assert.ok(files.length > 40, `expected every scriptlet module in the graph, found ${files.length}`);
+});
+
+test('nothing the document-start bundle keeps names the blocker', async () => {
+  const BRAND = /nullify|adblock|ublock|\bubo\b/i;
+  const found = [];
+  for (const { file, ast } of await importGraph('src/scriptlets/main-boot.js')) {
+    for (const [kind, text] of survivingText(ast)) {
+      if (BRAND.test(text)) found.push(`${file}: ${kind} ${JSON.stringify(text.slice(0, 80))}`);
+    }
+  }
+  assert.deepEqual(found, [],
+    'this bundle runs in the page\'s world on every site; a literal that names the blocker is readable from any function it exposes');
+});
+
+test('the boot-key bundle is the only one that still names the boot key', async () => {
+  // The other half: the legacy boot is unchanged, and it is where that name lives.
+  const legacy = await importGraph('src/scriptlets/index.js');
+  const names = legacy.flatMap(({ ast }) => survivingText(ast)).map(([, text]) => text);
+  assert.ok(names.includes('__nullifyBootKey'), 'precondition: the boot-key boot still reads its key');
+});

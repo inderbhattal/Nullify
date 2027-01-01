@@ -208,7 +208,7 @@ test('dom-bypass: with no property list, contentWindow answers with this window 
 // ---------------------------------------------------------------------------
 
 test('both scriptlets are registered, and only trusted lists may invoke the trusted ones', async () => {
-  const source = await (await import('node:fs/promises')).readFile(new URL('./index.js', import.meta.url), 'utf8');
+  const source = await (await import('node:fs/promises')).readFile(new URL('./registry.js', import.meta.url), 'utf8');
   for (const name of ['edit-inbound-object', 'trusted-edit-inbound-object', 'trusted-prevent-dom-bypass']) {
     assert.match(source, new RegExp(`\\['${name}',`), `${name} must be a registry key`);
   }

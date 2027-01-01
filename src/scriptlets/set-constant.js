@@ -19,7 +19,7 @@ function isProtoPollutionKey(key) {
 
 /** Returned by `resolveValue` for values uBO refuses to set. Distinct from a
  *  resolved `undefined`, which is a legitimate value (`set, foo, undefined`). */
-const ABORT = Symbol('nullify:set-constant:abort');
+const ABORT = Symbol('set-constant:abort');
 
 export function setConstant(prop, value, ...args) {
   setConstantFn(false, prop, value, ...args);

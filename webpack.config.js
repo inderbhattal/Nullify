@@ -26,6 +26,9 @@ export default (_env = {}, argv = {}) => ({
     'youtube-shield': './src/content/youtube-shield.js',
     // Scriptlets bundle injected into MAIN world — must be self-contained
     'scriptlets-world': './src/scriptlets/index.js',
+    // The same scriptlets behind the document-start boot, which keeps no
+    // global. Registered by the service worker under `docStartScriptlets`.
+    'scriptlets-main': './src/scriptlets/main-boot.js',
   },
 
   output: {

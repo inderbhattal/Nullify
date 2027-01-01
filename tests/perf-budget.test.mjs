@@ -180,8 +180,8 @@ const MODE_BUDGETS = {
     'third-party-frame.repeat.chrome-calls': { recorded: 1 },
     'third-party-frame.repeat.storage-gets': { recorded: 0 },
     'third-party-frame.repeat.db-calls': { recorded: 0 },
-    'racing-frame.reply.css-bytes': { recorded: 75 },
-    'racing-frame-with-scriptlets.reply.css-bytes': { recorded: 69 },
+    'racing-frame.reply.css-bytes': { recorded: 0 },
+    'racing-frame-with-scriptlets.reply.css-bytes': { recorded: 0 },
     'start.later.chrome-calls': { recorded: 24 },
     'start.later.source-fetches': { recorded: 0 },
   },
@@ -202,7 +202,7 @@ const MODE_BUDGETS = {
     'third-party-frame.repeat.chrome-calls': { recorded: 1 },
     'third-party-frame.repeat.storage-gets': { recorded: 0 },
     'third-party-frame.repeat.db-calls': { recorded: 0 },
-    'racing-frame.reply.css-bytes': { recorded: 75 },
+    'racing-frame.reply.css-bytes': { recorded: 0 },
     'racing-frame-with-scriptlets.reply.css-bytes': { recorded: 69 },
     'start.later.chrome-calls': { recorded: 25 },
     'start.later.source-fetches': { recorded: 0 },
@@ -224,7 +224,7 @@ const MODE_BUDGETS = {
     'third-party-frame.repeat.chrome-calls': { recorded: 1 },
     'third-party-frame.repeat.storage-gets': { recorded: 0 },
     'third-party-frame.repeat.db-calls': { recorded: 0 },
-    'racing-frame.reply.css-bytes': { recorded: 75 },
+    'racing-frame.reply.css-bytes': { recorded: 0 },
     'racing-frame-with-scriptlets.reply.css-bytes': { recorded: 69 },
     'start.later.chrome-calls': { recorded: 26 },
     'start.later.source-fetches': { recorded: 0 },
@@ -447,9 +447,9 @@ test('the version record that ships is the digest of the sources that ship', { s
 // it (see LIST_CONTENT). The sheet is 0 bytes both when the commit was dealt
 // with first and when the request arrives while its insertCSS is out.
 const SHIPPED_BUDGETS = {
-  'no-rules-host.reply.envelope.bytes': { recorded: 249, margin: 16 },
-  'no-rules-host.reply.css-bytes': { recorded: 5893 },
-  'no-rules-host.during-commit.reply.css-bytes': { recorded: 5893 },
+  'no-rules-host.reply.envelope.bytes': { recorded: 108, margin: 16 },
+  'no-rules-host.reply.css-bytes': { recorded: 0 },
+  'no-rules-host.during-commit.reply.css-bytes': { recorded: 0 },
 };
 
 // ---------------------------------------------------------------------------
@@ -462,7 +462,7 @@ const NEEDS_DIST = HAVE_DIST ? false : 'dist/ has not been built (npm run build:
 // to catch is a module dragged into a bundle whole (the public-suffix table is
 // 84 KB, the element picker 72 KB).
 const BUNDLE_BUDGETS = {
-  'service-worker.js': { recorded: 208016, margin: 8192 },
+  'service-worker.js': { recorded: 208618, margin: 8192 },
   'content.js': { recorded: 137717, margin: 4096 },
   'popup.js': { recorded: 90137, margin: 4096 },
   'options.js': { recorded: 107318, margin: 4096 },

@@ -57,6 +57,7 @@ const CONFIG = {
   DOMAIN_RULES_CACHE_MAX: 100,      // Max entries in LRU domain rules cache
   PAGE_BUNDLE_DB_MAX: 250,          // Page bundles kept in IndexedDB by a pruning pass
   PAGE_BUNDLE_DB_PRUNE_BATCH: 50,   // How far past that the store may run before a pass is started
+  EARLY_CSS_REPLY_WAIT_MS: 250,     // How long a page reply waits for the early sheet's insertCSS to be answered
   FILTER_UPDATE_INTERVAL_MINUTES: 1440,  // 24 hours — also the ceiling for a list's declared Expires
   FILTER_EXPIRES_FLOOR_MINUTES: 120,     // §4.5 (A2a) — floor for a list's declared Expires
   ACTIVE_INDEX_REBUILD_STALL_MS: 120_000, // §5.4 — release a rebuild that never settles
@@ -105,7 +106,6 @@ import init, {
   BloomFilter as WasmBloom,
   KeywordMatcher,
   AllowlistMatcher,
-  UrlSanitizer,
   compile_active_filter_index,
   build_allowlist_rules,
   build_css_from_selectors,
@@ -216,7 +216,6 @@ let wasmReadyPromise = null;  // Promise that resolves when WASM is ready
 let trackerMatcher = null;
 // Stateful WASM objects — built once, never rebuilt unless data changes.
 let allowlistMatcher = null;  // AllowlistMatcher: O(1) allowlist checks
-let urlSanitizer = null;      // UrlSanitizer: AC built once for tracking-param stripping
 
 const trackerKeywordsCsv = [
   'telemetry', 'analytics', 'tracking', 'pixel', 'beacon', 'metrics',
@@ -2247,7 +2246,6 @@ function startInitialization() {
       // Initialize tracker detector using string-based interface
       trackerMatcher = new KeywordMatcher(trackerKeywordsCsv);
       // Pre-build stateful objects — these never need rebuilding unless data changes.
-      urlSanitizer = new UrlSanitizer(trackerKeywordsCsv);
       rebuildAllowlistMatcher();
 
       log('[Nullify] WASM Core initialized');
@@ -5869,23 +5867,63 @@ async function handleMessage(message, sender) {
         }
       }
 
+      // §5.11 (A2f) — flag `singleCssInjection`. Reported only under the
+      // flag, so with it off the content script injects its own sheet exactly
+      // as before.
+      //
+      // When the insertion for this document is still out, its answer is
+      // waited for (`earlyCssAnswered`). Everything else this handler needs
+      // is in memory for most frames, so without the wait it would usually
+      // say "not applied" a moment before the sheet landed, send the sheet,
+      // and have the content script add the second copy the flag is there to
+      // remove. The insertion was started at the commit, before this request;
+      // the wait runs beside the work above, not after it.
+      //
+      // Not when the reply carries scriptlets. Those are the reason a page
+      // wants this reply early, and insertCSS is answered only once the page's
+      // main thread has taken it: holding them for the sheet's sake would let
+      // the page's own scripts run first, which is what handing them over in
+      // the reply is there to prevent. Such a reply says what is true when it
+      // is ready, and where that is "not applied" the frame gets the sheet
+      // twice.
+      let earlyCssApplied = null;
+      if (isFeatureEnabled('singleCssInjection')) {
+        const documentId = senderDocumentId(sender);
+        const out = documentId === null ? undefined : earlyCssPending.get(documentId);
+        if (out && handedOver !== '') {
+          earlyCssReplies.notHeld += 1;
+        } else if (out) {
+          earlyCssReplies.waited += 1;
+          if (!(await earlyCssAnswered(out))) earlyCssReplies.gaveUp += 1;
+        }
+        earlyCssApplied = isEarlyCssApplied(documentId);
+        if (earlyCssApplied) earlyCssReplies.applied += 1;
+        else earlyCssReplies.notApplied += 1;
+      }
+
+      // This reply goes to every frame of every page, so it holds what the
+      // content script reads and nothing else (`main` in content-main.js and
+      // `resolvePageRules`; tests/sw-harness/sw-init-reply.test.mjs keeps the
+      // two in step). It used to carry `settings`, `networkStatsAvailable`
+      // and a `sanitizedUrl` that cost a WASM call per frame, none of which
+      // was read there.
       let responseData = {
         isAllowed,
-        networkStatsAvailable, // §4.25 — false in packed builds (no onRuleMatchedDebug)
-        settings,
         cosmeticRules: cosmeticBundle.rules,
-        cssText: cosmeticBundle.cssText || '',
-        genericProceduralRules: shouldSkipGenericCosmeticForHostname(hostname, cachedGenericCosmeticExcludedDomains)
-          ? []
-          : cachedGenericProceduralRules,
       };
-
-      // §5.11 (A2f) — flag `singleCssInjection`. Present only under the flag,
-      // so with it off the reply is byte-for-byte what it was and the content
-      // script injects its own pair exactly as before.
-      if (isFeatureEnabled('singleCssInjection')) {
-        responseData.earlyCssApplied =
-          isEarlyCssApplied(sender.tab?.id, sender.frameId || 0, sender.url);
+      // The content script adds this sheet only when the early one did not
+      // apply. When it did, the same CSS is already in the frame, and the
+      // sheet (6 KB for a host with no rules of its own) does not travel to be
+      // dropped on arrival.
+      if (earlyCssApplied !== true) {
+        responseData.cssText = cosmeticBundle.cssText || '';
+      }
+      responseData.genericProceduralRules =
+        shouldSkipGenericCosmeticForHostname(hostname, cachedGenericCosmeticExcludedDomains)
+          ? []
+          : cachedGenericProceduralRules;
+      if (earlyCssApplied !== null) {
+        responseData.earlyCssApplied = earlyCssApplied;
       }
 
       // Present only under the flag, so with it off the reply is byte-for-byte
@@ -5902,16 +5940,8 @@ async function handleMessage(message, sender) {
           // deliberately left in place as the fallback.
           responseData.cosmeticRulesBinary =
             encodeBinaryRules(cosmeticBundle.cosmeticRulesBinary);
-
-          // Also provide a sanitized URL for privacy reporting/cleanup.
-          // `urlSanitizer` is initialized alongside WASM readiness, so if
-          // it is missing we skip sanitization rather than reconstructing
-          // the AC per call (the standalone fn has been removed).
-          if (sender.tab?.url && urlSanitizer) {
-            responseData.sanitizedUrl = urlSanitizer.sanitize(sender.tab.url);
-          }
         } catch (err) {
-          console.error('[Nullify] Rule serialization/sanitization failed:', err);
+          console.error('[Nullify] Rule serialization failed:', err);
         }
       }
 
@@ -6189,6 +6219,12 @@ async function handleMessage(message, sender) {
         // bundle's own miss counter, which had no consumer anywhere until now;
         // `refusedUntrusted` is what the trust gate dropped.
         scriptlets: scriptletDiagnosticsSnapshot(),
+        // Page replies under `singleCssInjection`, since this worker started:
+        // how many could say the early sheet was applied (only those save the
+        // frame a second copy), how many found the insertion still out and
+        // waited for it, how many of those gave up waiting, and how many found
+        // it out and were not held because they carried scriptlets.
+        earlyCss: { ...earlyCssReplies },
       };
     }
     case 'CLEAR_ERROR_REPORT': {
@@ -6572,44 +6608,116 @@ function isHostnameAllowedCached(hostname) {
 //   - the record is made only in the FULFILLED branch of the insertCSS (the
 //     production call swallows rejections, and Chrome rejects for a removed
 //     frame, a closed tab or a restricted page);
-//   - it is keyed per frame, because the content script runs in every frame
-//     and GET_INIT_DATA answers sub-frames;
-//   - it stores the document URL it was made for, and GET_INIT_DATA matches
-//     it against `sender.url`. A document_start content script can ask before
-//     the worker has processed that frame's `onCommitted`: both wake the
-//     worker, and the order is not guaranteed. So a bare boolean could hand a
-//     new document the previous one's `true`, whose sheet died with it.
+//   - it is kept per document, under the `documentId` Chrome gives both the
+//     commit and the sender of a message (since 106; the floor is 130). Tab,
+//     frame and URL do not name a document: a reload is the same three, a
+//     document_start content script can ask before the worker has seen its
+//     frame's commit, and an insertion can be answered after its frame has
+//     moved on. A mark made for one document must never answer for another,
+//     whose own insertion may yet fail. A prerendered page changes its frame
+//     id when it is shown and keeps its document id, as does a page that
+//     comes back from the back/forward cache, sheet included;
+//   - a commit or a sender that names no document gets no record and no
+//     "applied": the answer is then `false`, never a guess.
 // Every failure mode above resolves to `false`, i.e. one duplicated sheet in
 // that frame, which is exactly what shipped before this flag.
 // ---------------------------------------------------------------------------
 const MAX_EARLY_CSS_FRAMES = 200;
-const earlyCssFrames = new Map(); // `${tabId}:${frameId}` -> document URL
+// documentId -> tabId, for every document whose user-origin sheet has landed.
+const earlyCssDocuments = new Map();
 
-const earlyCssKey = (tabId, frameId) => `${tabId}:${frameId}`;
-
-function markEarlyCssApplied(tabId, frameId, urlStr) {
-  const key = earlyCssKey(tabId, frameId);
-  // Bounded: a page that opens frames without end must not grow this map.
-  // Evicting a live record only ever costs a duplicated sheet.
-  if (!earlyCssFrames.has(key) && earlyCssFrames.size >= MAX_EARLY_CSS_FRAMES) {
-    earlyCssFrames.delete(earlyCssFrames.keys().next().value);
-  }
-  earlyCssFrames.set(key, urlStr);
+/** `details.documentId` of a navigation event, or null when there is none. */
+function navigationDocumentId(details) {
+  return typeof details?.documentId === 'string' && details.documentId !== '' ? details.documentId : null;
 }
 
-function isEarlyCssApplied(tabId, frameId, urlStr) {
-  return typeof urlStr === 'string' &&
-    earlyCssFrames.get(earlyCssKey(tabId, frameId)) === urlStr;
+function markEarlyCssApplied(tabId, documentId) {
+  if (documentId === null) return;
+  // Bounded: a page that opens frames without end must not grow this map.
+  // Evicting a live record only ever costs a duplicated sheet.
+  if (!earlyCssDocuments.has(documentId) && earlyCssDocuments.size >= MAX_EARLY_CSS_FRAMES) {
+    earlyCssDocuments.delete(earlyCssDocuments.keys().next().value);
+  }
+  earlyCssDocuments.set(documentId, tabId);
+}
+
+function isEarlyCssApplied(documentId) {
+  return documentId !== null && earlyCssDocuments.has(documentId);
 }
 
 function clearEarlyCssForTab(tabId) {
-  const prefix = `${tabId}:`;
-  for (const key of earlyCssFrames.keys()) {
-    if (key.startsWith(prefix)) earlyCssFrames.delete(key);
+  for (const [documentId, ownerTab] of earlyCssDocuments) {
+    if (ownerTab === tabId) earlyCssDocuments.delete(documentId);
+  }
+  // Insertions that are still out for the tab: nobody will ask about them.
+  for (const [documentId, pending] of earlyCssPending) {
+    if (pending.tabId === tabId) earlyCssPending.delete(documentId);
   }
 }
 
-async function performEarlyInjection(tabId, frameId, urlStr) {
+// An early injection that has been started for a document and not answered
+// yet: documentId -> { tabId, answered: Promise<void> }. From the first
+// statement of `performEarlyInjection` (which the commit handler reaches
+// before it yields) until the insertCSS has been answered either way, or the
+// injection turned out to have nothing to insert, or failed before it got
+// that far.
+const earlyCssPending = new Map();
+
+// What GET_INIT_DATA told pages about their early sheet (see GET_ERROR_REPORT).
+const earlyCssReplies = { applied: 0, notApplied: 0, waited: 0, gaveUp: 0, notHeld: 0 };
+
+/**
+ * Wait for an early injection that is out (an entry of `earlyCssPending`), so
+ * that `isEarlyCssApplied` is asked after it has been answered.
+ *
+ * The caller looks the entry up by the document that is asking. A request
+ * that reaches the worker before its document's commit finds none and is not
+ * held, as before; it is told "not applied" and adds its own sheet.
+ *
+ * The wait is bounded. An insertCSS that is never answered must not keep a
+ * page from its rules: after EARLY_CSS_REPLY_WAIT_MS the reply goes out as
+ * "not applied", which costs that frame a second copy of the sheet and
+ * nothing else.
+ *
+ * @returns {Promise<boolean>} false when the wait was given up
+ */
+async function earlyCssAnswered(pending) {
+  let timer = null;
+  const gaveUp = new Promise((resolve) => {
+    timer = setTimeout(() => resolve(false), CONFIG.EARLY_CSS_REPLY_WAIT_MS);
+    // Node (test harness) only, as for the stall timer above.
+    timer?.unref?.();
+  });
+  const answered = await Promise.race([pending.answered.then(() => true), gaveUp]);
+  clearTimeout(timer);
+  return answered;
+}
+
+async function performEarlyInjection(tabId, frameId, urlStr, documentId = null) {
+  if (documentId === null) {
+    // No document to speak for: inserted all the same, recorded for no one.
+    await injectEarlyCss(tabId, frameId, urlStr, null);
+    return;
+  }
+  let answer;
+  const pending = { tabId, answered: new Promise((resolve) => { answer = resolve; }) };
+  // Bounded like the record of applied sheets. Dropping an entry only means
+  // a reply is not held for it.
+  if (!earlyCssPending.has(documentId) && earlyCssPending.size >= MAX_EARLY_CSS_FRAMES) {
+    earlyCssPending.delete(earlyCssPending.keys().next().value);
+  }
+  earlyCssPending.set(documentId, pending);
+  try {
+    await injectEarlyCss(tabId, frameId, urlStr, documentId);
+  } finally {
+    // The same document can commit again (a back/forward-cache restore): a
+    // later injection's entry is not this one's to remove.
+    if (earlyCssPending.get(documentId) === pending) earlyCssPending.delete(documentId);
+    answer();
+  }
+}
+
+async function injectEarlyCss(tabId, frameId, urlStr, documentId) {
   if (!urlStr?.startsWith('http')) return;
   let url;
   try {
@@ -6655,7 +6763,7 @@ async function performEarlyInjection(tabId, frameId, urlStr) {
       css: cssText,
       origin: 'USER',
     }).then(
-      () => { markEarlyCssApplied(tabId, frameId, urlStr); },
+      () => { markEarlyCssApplied(tabId, documentId); },
       () => { }
     );
   }
@@ -6690,11 +6798,9 @@ async function handleBeforeNavigate(details) {
  */
 async function handleCommitted(details) {
   const frameId = details.frameId || 0;
-  // §5.11 — a commit means this frame is showing a NEW document, whose
-  // user-origin sheet does not exist yet. Drop the previous document's record
-  // before re-injecting so nothing can read it in between.
-  earlyCssFrames.delete(earlyCssKey(details.tabId, frameId));
-  await performEarlyInjection(details.tabId, frameId, details.url);
+  // §5.11 — the record of an applied sheet is kept by document, so the one a
+  // frame showed before this commit cannot be taken for the new document's.
+  await performEarlyInjection(details.tabId, frameId, details.url, navigationDocumentId(details));
 }
 
 // Listener bodies route failures to reportError (§5.6): a persistent
@@ -6808,7 +6914,8 @@ export const __testHooks = {
   checkFilterListUpdates,
   getActiveRuleDataVersion: () => activeRuleDataVersion,
   performEarlyInjection,
-  earlyCssRecordCount: () => earlyCssFrames.size,
+  earlyCssRecordCount: () => earlyCssDocuments.size,
+  earlyCssPendingCount: () => earlyCssPending.size,
   filterHolds: (key) => Boolean(bloom) && bloom.has(key) === true,
   MAX_EARLY_CSS_FRAMES,
   handleBeforeNavigate,

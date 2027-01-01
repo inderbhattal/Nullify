@@ -502,6 +502,24 @@ test('5.11: no <style> is added when the SW reports the CSS was inserted', async
   assert.equal(FakeEngine.instances.length, 1);
 });
 
+test('5.11: a reply that says the CSS was inserted need not carry it', async () => {
+  // The worker leaves `cssText` out of such a reply: this script would not
+  // use it (tests/sw-harness/sw-init-reply.test.mjs has the worker's half).
+  const env = makeEnv({
+    hostname: 'example.test',
+    initRes: {
+      isAllowed: false,
+      earlyCssApplied: true,
+      rules: { generic: ['div:has-text(Ad)'], domainSpecific: [], exceptions: [] },
+    },
+  });
+  await run(env);
+
+  assert.deepEqual(env.state.styles, []);
+  assert.equal(FakeEngine.instances.length, 1, 'the procedural rules are applied all the same');
+  assert.deepEqual(env.state.sent.filter((msg) => msg.type === 'REPORT_CONTENT_ERROR'), [], 'and nothing went wrong');
+});
+
 test('5.11 (didn\'t re-break): the <style> is added when the field is absent or false', async () => {
   // Anything short of a strict `true` injects: the field is absent until the
   // SW's `singleCssInjection` flag is on, and `'true'`/`1` are not a report.

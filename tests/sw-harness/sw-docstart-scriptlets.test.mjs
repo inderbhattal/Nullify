@@ -158,8 +158,11 @@ const CALLS_FOR_ONE_PAGE = [
   'scripting.executeScript func',
   'scripting.executeScript func',
 ];
-const REPLY_FOR_ONE_PAGE = '{"isAllowed":false,"networkStatsAvailable":true,'
-  + '"settings":{"enabled":true,"showBadge":true},'
+// Re-recorded on purpose: `"networkStatsAvailable":true` and
+// `"settings":{"enabled":true,"showBadge":true}` stood after `isAllowed`.
+// Nothing on the page side read either (tests/sw-harness/sw-init-reply.test.mjs),
+// so they no longer travel. What is left is in the order it was.
+const REPLY_FOR_ONE_PAGE = '{"isAllowed":false,'
   + '"cosmeticRules":{"generic":[],"domainSpecific":[],"exceptions":[]},'
   + '"cssText":"","genericProceduralRules":[],"earlyCssApplied":false}';
 

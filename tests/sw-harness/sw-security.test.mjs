@@ -334,9 +334,11 @@ test('4.25: without onRuleMatchedDebug the SW reports networkStatsAvailable:fals
   const daily = await chrome.runtime.sendMessage({ type: 'GET_DAILY_BLOCKED_TOTAL' });
   assert.equal(daily.networkStatsAvailable, false);
 
+  // The page reply used to repeat the signal. Nothing on the page reads it
+  // (the popup takes it from the two messages above), so it is not sent there.
   const init = await chrome.runtime.sendMessage(
     { type: 'GET_INIT_DATA', payload: { hostname: 'site.example' } }, contentScriptSender());
-  assert.equal(init.networkStatsAvailable, false);
+  assert.equal('networkStatsAvailable' in init, false);
 
   hooks.cancelPendingStatsPersistForTest();
 });

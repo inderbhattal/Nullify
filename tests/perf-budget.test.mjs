@@ -1057,7 +1057,7 @@ const NEEDS_DIST = HAVE_DIST ? false : 'dist/ has not been built (npm run build:
 // gained (23,835 before). With the read of the cosmetic store's keys for that
 // compile it is 230,849.
 const BUNDLE_BUDGETS = {
-  'service-worker.js': { recorded: 230849, margin: 8192 },
+  'service-worker.js': { recorded: 231154, margin: 8192 },
   'content.js': { recorded: 55381, margin: 4096 },
   'popup.js': { recorded: 5896, margin: 1024 },
   'options.js': { recorded: 24051, margin: 2048 },

@@ -3084,14 +3084,12 @@ function applyPrivacySettings() {
 
 async function _applyPrivacySettingsNow() {
   // Everything below is decided by flags (`privacyApplyOnChange`,
-  // `privacyRulesDiff`), so it does not start before the start has read them,
-  // and what the record flags were last seen as (`recordFlagsReady`). For the
-  // start's own apply that has long happened. For a settings change that
-  // starts the worker it means: the new settings are stored at once, as
-  // before, and applied when the start's critical stages are through. The
-  // answer to UPDATE_SETTINGS waits for that, and so does every privacy
-  // operation queued behind it. On an ordinary wake that is a few reads; on
-  // the first start after an install or an update it is the index build.
+  // `privacyRulesDiff`), so it does not start before they have been read, and
+  // what the record flags were last seen as (`recordFlagsReady`). For the
+  // start's own apply that has long happened. A settings change that arrives
+  // while the worker is still starting reads those two keys itself, one
+  // call, and is applied then: it does not wait for the start, which may be
+  // building the index for seconds, or be stuck.
   await recordFlagsReady();
   // Strict read (REVIEW-2026-12): everything below treats an absent key as
   // "on" (`!== false`), so a FAILED read used to look like factory defaults —
@@ -4270,6 +4268,10 @@ const recordVoid = {};
 const recordFlagSettled = {};
 // FLAGS_SEEN as this worker life read or wrote it; null while not known.
 let recordFlagsSeen = null;
+// Has this worker life been handed the flags and what they were last seen as,
+// or been told that they could not be read? From then on there is nothing
+// left to read for (`recordFlagsReady`).
+let recordFlagsNoted = false;
 let _recordFlagsChain = Promise.resolve();
 
 /**
@@ -4278,6 +4280,7 @@ let _recordFlagsChain = Promise.resolve();
  * step that fails leaves the distrust in place and is reported.
  */
 function noteRecordFlags(seenStored, { read = true } = {}) {
+  recordFlagsNoted = true;
   _recordFlagsChain = _recordFlagsChain
     .then(() => settleRecordFlags(seenStored, read))
     .catch((err) => { reportError('recordFlags', err); });
@@ -4342,15 +4345,64 @@ async function settleRecordFlags(seenStored, read) {
 
 /**
  * Resolves once this worker life knows what its record flags' records are
- * worth: after the start's critical stages, which read the flags and what
- * they were last seen as. Whatever believes a record waits for this first.
- * Never rejects; a start that never got to its read counts as one that
- * failed it.
+ * worth: the flags have been read, and what they were last seen as, and the
+ * two have been compared (`settleRecordFlags`). Whatever believes a record,
+ * or chooses a path by a record flag, waits for this first. Never rejects.
+ *
+ * It waits for those two keys of storage.local and for nothing else. Not for
+ * the start: the start's critical stages include the rule-data pass and, on
+ * the first start after an install or an update, the index build, which
+ * takes seconds and can hang on a stuck IndexedDB transaction. A settings
+ * change that arrived during that waited for all of it, with every flag
+ * unset, before it was applied; before there were record flags it was
+ * applied at once.
+ *
+ * So: where the start's own read of the memory cache has delivered the two
+ * keys (or has failed to), there is nothing to wait for but a comparison
+ * that may be running. Where it has not yet, they are read here, in one
+ * call, and compared; the start's read of the same keys, when it comes,
+ * finds the comparison made and changes nothing. That read is the whole
+ * cost: for a user who never stored a flag, the earliest settings change of
+ * a worker life makes one read it did not make before, and no other call.
  */
 async function recordFlagsReady() {
-  await startInitialization();
-  if (Object.keys(recordFlagSettled).length === 0) await noteRecordFlags(undefined, { read: false });
+  // Delivered already: nothing is read, and this is the two turns it was
+  // when it waited for a start that had long finished, so that the order of
+  // an ordinary start's calls is the recorded one.
+  await (recordFlagsNoted ? null : readRecordFlagsNow());
   await _recordFlagsChain;
+}
+
+let _recordFlagsOwnRead = null;
+
+/**
+ * The two keys, read ahead of the start. A read that fails is what a failed
+ * start-up read is: the flags stay as they are, and no record is believed
+ * (`settleRecordFlags` with nothing read). Never rejects.
+ */
+function readRecordFlagsNow() {
+  if (!_recordFlagsOwnRead) {
+    _recordFlagsOwnRead = (async () => {
+      let data = null;
+      try {
+        data = await getStorageBulk([StorageKeys.FEATURE_FLAGS, StorageKeys.FLAGS_SEEN]);
+      } catch (err) {
+        if (!(err instanceof StorageReadError)) throw err;
+        reportError('recordFlags:storageRead', err);
+      }
+      // The start's own read came in while this one was out: its comparison stands.
+      if (recordFlagsNoted) return;
+      if (!data) {
+        await noteRecordFlags(undefined, { read: false });
+        return;
+      }
+      // The flags as stored, which is what the start's reads will make them.
+      cachedFeatureFlags = normalizeFeatureFlags(data[StorageKeys.FEATURE_FLAGS]);
+      cachedStoredFeatureFlags = data[StorageKeys.FEATURE_FLAGS];
+      await noteRecordFlags(data[StorageKeys.FLAGS_SEEN]);
+    })().catch((err) => { reportError('recordFlags:ownRead', err); });
+  }
+  return _recordFlagsOwnRead;
 }
 
 let loggerRecordEpoch = 0;
@@ -8491,6 +8543,7 @@ export const __testHooks = {
   }),
   recordFlagsForTest: () => ({
     seen: recordFlagsSeen && { ...recordFlagsSeen }, settled: { ...recordFlagSettled }, void: { ...recordVoid },
+    noted: recordFlagsNoted,
   }),
   badgeBelievedShownForTest: (tabId) => badgeTextShown.get(tabId),
   // Cosmetic index / navigation

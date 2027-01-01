@@ -1013,8 +1013,11 @@ chrome.runtime.reload();
       with pages that visibly lack scriptlets means the flag stays off.
 - [ ] **A settings change that starts the worker** (no flag). With the worker
       stopped and the options page open, change a privacy switch: the page
-      answers, and the setting is applied. Note how long the answer takes on
-      the first start after an update, when the index is being rebuilt.
+      answers at once and the setting is applied
+      (`await chrome.privacy.network.webRTCIPHandlingPolicy.get({})` in the
+      worker console says which). Do it again during the first start after
+      an update, while the index is being rebuilt: the answer does not wait
+      for the rebuild, and the setting is applied before it ends.
 
 ## Settings & UI
 

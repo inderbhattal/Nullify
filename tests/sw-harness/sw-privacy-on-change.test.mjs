@@ -236,37 +236,46 @@ test('flag on, then off, then on again: the record does not sit through the time
   c.teardown();
 });
 
-test('a settings change that starts the worker is applied by the flag\'s path, not before the flag is read', async () => {
+test('a settings change that starts the worker is applied by the flag\'s path, without waiting for the start', async () => {
   // The options page is open, the worker asleep, the record says WebRTC is
   // set. The user unticks the box and ticks it again. The first message
   // starts the worker and used to be applied before its flags were read, the
   // unconditional way: Chrome was told "clear" and the record kept saying
   // "set". The second was then compared with that record and skipped, and so
   // was every start after it: the switch said on, the protection was off.
+  //
+  // The change reads the two keys that decide its path itself
+  // (`recordFlagsReady`), so it is applied at once and by the right path.
+  // (For one release it waited for the whole start instead; this test pinned
+  // that wait, and tests/sw-harness/sw-early-settings-change.test.mjs is why
+  // it no longer does.)
   const stub = makeChromeStub();
   const first = await life(stub);
   assert.equal(record(stub).webRTC, 'set');
   first.end();
   stub.calls.clear();
   const webrtc = () => stub.calls.entries.filter((c) => c.api.startsWith('privacy.webRTC.')).map((c) => c.api.split('.').pop());
+  const privacyCalls = () => stub.calls.entries.filter((c) => c.api.startsWith('privacy.')).length;
 
   const w = await loadServiceWorker({
     stub, idb: first.idb, cold: true,
     seed: { featureFlags: ON, settings: stub.storage.local._data().settings },
   });
-  const off = stub.runtime.sendMessage({ type: 'UPDATE_SETTINGS', payload: { blockWebRTC: false } });
-  for (let i = 0; i < 30; i++) await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(w.hooks.isFeatureEnabled('privacyApplyOnChange'), false, 'precondition: the flags have not been read');
-  assert.deepEqual(webrtc(), [], 'nothing is applied yet');
-  assert.equal(stub.storage.local._data().settings.blockWebRTC, false, 'the setting itself is stored at once');
+  assert.equal(w.hooks.isFeatureEnabled('privacyApplyOnChange'), false, 'precondition: the start has not read its flags');
+  const off = await stub.runtime.sendMessage({ type: 'UPDATE_SETTINGS', payload: { blockWebRTC: false } });
+  assert.equal(off.settings.blockWebRTC, false, 'answered while the start is held');
+  assert.deepEqual(webrtc(), ['clear']);
+  assert.equal(privacyCalls(), 1, 'by the flag\'s path: the one control that differs from the record');
+  assert.equal(record(stub).webRTC, 'clear', 'and the record says what Chrome was told');
 
+  const on = await stub.runtime.sendMessage({ type: 'UPDATE_SETTINGS', payload: { blockWebRTC: true } });
+  assert.equal(on.settings.blockWebRTC, true);
   w.releaseCold();
-  const on = stub.runtime.sendMessage({ type: 'UPDATE_SETTINGS', payload: { blockWebRTC: true } });
-  assert.deepEqual((await off).settings.blockWebRTC, false);
-  assert.deepEqual((await on).settings.blockWebRTC, true);
+  await w.hooks.whenCriticalReady();
   await w.hooks.whenBackgroundSetupDone();
 
-  assert.deepEqual(webrtc(), ['clear', 'set'], 'both changes reach Chrome, in order');
+  assert.deepEqual(webrtc(), ['clear', 'set'], 'both changes reached Chrome, in order, and the start added nothing');
+  assert.equal(privacyCalls(), 2);
   assert.equal(record(stub).webRTC, 'set');
   assert.equal(stub.storage.local._data().settings.blockWebRTC, true);
   w.hooks.cancelPendingStatsPersistForTest();
@@ -350,33 +359,35 @@ test('a start whose read of the memory cache failed believes no record: all thre
   w.end();
 });
 
-test('flags unset: a settings change that starts the worker makes the calls it always made, once the start has read its flags', async () => {
-  // The wait is there whatever the flag: the flag cannot be known to be off
-  // before it is read. What moves for a user who never stored it is when the
-  // change is applied (after the start's critical stages, not before them),
-  // not what is applied.
+test('flags unset: a settings change that starts the worker is applied at once, with the calls it always made', async () => {
+  // The flag cannot be known to be off before it is read, so the change
+  // reads it (and what it was last seen as) before it is applied: one read.
+  // It does not wait for the start. (This test pinned that wait for one
+  // release: "not applied before the flags are read" meant "not before the
+  // start's critical stages", which is what was wrong.)
   const stub = makeChromeStub();
   const first = await life(stub, { flags: null });
   first.end();
   stub.calls.clear();
   const privacy = () => stub.calls.entries.filter((c) => c.api.startsWith('privacy.')).map((c) => `${c.api} ${JSON.stringify(c.opts)}`);
+  const unconditional = ['privacy.webRTC.clear {}', 'privacy.hyperlinkAuditing.set {"value":false}', 'privacy.thirdPartyCookies.clear {}'];
 
   const w = await loadServiceWorker({
     stub, idb: first.idb, cold: true,
     seed: { featureFlags: undefined, settings: stub.storage.local._data().settings },
   });
-  const change = stub.runtime.sendMessage({ type: 'UPDATE_SETTINGS', payload: { blockWebRTC: false } });
-  for (let i = 0; i < 30; i++) await new Promise((resolve) => setImmediate(resolve));
-  assert.deepEqual(privacy(), [], 'not applied before the flags are read');
-  assert.equal(stub.storage.local._data().settings.blockWebRTC, false, 'stored at once');
+  const answer = await stub.runtime.sendMessage({ type: 'UPDATE_SETTINGS', payload: { blockWebRTC: false } });
+  assert.equal(answer.settings.blockWebRTC, false, 'answered while the start is held');
+  assert.deepEqual(privacy(), unconditional, 'and applied: all three controls, as ever');
+  assert.equal(stub.storage.local._data().settings.blockWebRTC, false);
 
   w.releaseCold();
-  assert.equal((await change).settings.blockWebRTC, false);
+  await w.hooks.whenCriticalReady();
   await w.hooks.whenBackgroundSetupDone();
-  const unconditional = ['privacy.webRTC.clear {}', 'privacy.hyperlinkAuditing.set {"value":false}', 'privacy.thirdPartyCookies.clear {}'];
-  assert.deepEqual(privacy(), [...unconditional, ...unconditional], 'the change\'s apply and the start\'s own: all three controls each time, as ever');
+  assert.deepEqual(privacy(), [...unconditional, ...unconditional], 'then the start\'s own apply, as on every start');
   assert.deepEqual(stub.calls.entries.filter((c) => c.api === 'storage.remove'
     || (c.area === 'session' && JSON.stringify(c.keys ?? Object.keys(c.entries ?? {})).includes('privacy'))), []);
+  assert.equal(stub.storage.local._data().flagsSeen, undefined);
   w.hooks.cancelPendingStatsPersistForTest();
   w.teardown();
 });

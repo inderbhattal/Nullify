@@ -211,7 +211,7 @@ With `quietStats` the worker paces itself at a quarter of a second. A worker Chr
 
 Two of these keep a record in `storage.session` (who is reading the logger; what the privacy controls were last told). A record is believed only while the flag has been on since it was written: the value each flag had at the last worker start is kept under `flagsSeen`, and a start that finds it switched removes the record first.
 
-With no flag set, a worker start on an unchanged profile makes 18 Chrome calls, down from 24: the stored filter, the settings, the enabled rulesets and the dynamic rules are each read once. One thing moved for everyone: a settings change that has to start the worker is applied once the start's critical stages are through, not before them, because which way it is applied is decided by flags that have to be read first. The calls and their arguments are the same.
+With no flag set, a worker start on an unchanged profile makes 18 Chrome calls, down from 24: the stored filter, the settings, the enabled rulesets and the dynamic rules are each read once. One thing moved for everyone: which way a settings change is applied is decided by two keys of storage, `featureFlags` and `flagsSeen`, so a change that arrives before the worker's start has read them reads them itself, in one call, and is applied then. It does not wait for the start, which after an install or an update may be rebuilding the index for seconds. Such a change makes as many Chrome calls as it did (eight): that read stands where a second read of the settings was, and the other calls and their arguments are the same.
 
 ### MV3 Rule Limits
 | Type | Limit | Our Usage |

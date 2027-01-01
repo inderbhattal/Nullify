@@ -3613,6 +3613,18 @@ function generateSampleScriptletRules() {
 // ---------------------------------------------------------------------------
 
 /**
+ * The host a filter names as a whole, or null: `||host^`. A line that is
+ * nothing but a hostname or an address is that filter by the time it gets
+ * here (`hostLineOf`, in `parseLine`); a line that only looks like one,
+ * `adsbygoogle.js`, is not.
+ */
+const WHOLE_HOST_ANCHORED = /^\|\|([^/*?^]+)\^?$/;
+function wholeHostOf(pattern) {
+  const match = WHOLE_HOST_ANCHORED.exec(pattern);
+  return match ? match[1] : null;
+}
+
+/**
  * Score a parsed network rule by its expected coverage breadth.
  * Higher score = block more traffic = keep when budget is tight.
  *
@@ -3637,8 +3649,8 @@ function scoreNetworkRule(rule) {
   if (options.important) score += 500;
 
   // Pattern breadth
-  if (/^\|\|[^/*?^]+\^?$/.test(pattern)) {
-    score += 300;                              // Domain-only anchor (broadest)
+  if (wholeHostOf(pattern) !== null) {
+    score += 300;                              // A whole host (broadest)
   } else if (pattern.startsWith('||')) {
     score += 150;                              // Domain anchor + path
   } else if (pattern.startsWith('|https://') || pattern.startsWith('|http://')) {
@@ -3668,24 +3680,157 @@ function scoreNetworkRule(rule) {
   return score;
 }
 
+// --- What a whole-host filter covers -----------------------------------------
+//
+// Over its limit, a list does not spend room on a path filter when a filter
+// on the whole host already blocks everything the path filter would. "Already
+// blocks everything" is a claim about the rules the two compile to, so that is
+// where it is decided: the host filter's block rule must match every request
+// the path filter's rules match, and at no lower a priority. Then, whatever
+// else is in the ruleset, the path filter's rules are never the ones that
+// decide, and leaving them out changes nothing.
+//
+// A path that is `$important` under a plain host filter is therefore not
+// covered (another band: it still blocks where an exception allows the host),
+// nor is one that redirects or strips a parameter (another action), nor one
+// that reaches a request the host filter does not (a navigation, another
+// party, a site the host filter is kept off).
+
+/** The types a DNR condition reaches: the ones it names, or all but the ones it leaves out. */
+function typeReachOf(condition) {
+  if (condition.resourceTypes !== undefined) return { only: new Set(condition.resourceTypes) };
+  // With neither list a rule matches everything but a navigation; with only
+  // the excluded list, everything that is not in it.
+  return { allBut: new Set(condition.excludedResourceTypes ?? ['main_frame']) };
+}
+
+function typesCover(broad, narrow) {
+  const b = typeReachOf(broad);
+  const n = typeReachOf(narrow);
+  if (b.only) return n.only !== undefined && [...n.only].every((type) => b.only.has(type));
+  if (n.only) return [...n.only].every((type) => !b.allBut.has(type));
+  return [...b.allBut].every((type) => n.allBut.has(type));
+}
+
+const isUnder = (name, domains) => domains.some((domain) => name === domain || name.endsWith(`.${domain}`));
+const sameList = (a, b) => (a === undefined || b === undefined
+  ? a === b
+  : a.length === b.length && a.every((name, index) => name === b[index]));
+
+/**
+ * Whether every host that passes `narrow`'s included and excluded lists of
+ * one kind (the initiator's, or the request's) passes `broad`'s too.
+ *
+ * Chrome's documentation says an excluded list "takes precedence over" the
+ * included one. Chromium does not do that: of the entries a host is under,
+ * the longest decides, and the excluded one only on a tie
+ * (`DoesHostMatchDomainLists`, components/url_pattern_index). A rule that
+ * names `sub.a.example` and excludes `a.example` therefore does match
+ * `sub.a.example`, and a rule that is merely kept off `a.example` does not
+ * cover it. So:
+ *   - the same two lists on both sides are the same test;
+ *   - where `broad` names hosts, `narrow` must name hosts too, each under
+ *     one of them;
+ *   - where `broad` is kept off hosts, a `narrow` that names hosts must name
+ *     none above or below one of those (then no host it matches is under
+ *     one), and a `narrow` that names none must itself be kept off every one
+ *     of them, or off a parent.
+ */
+function domainListsCover(broadIn, broadOut, narrowIn, narrowOut) {
+  if (sameList(broadIn, narrowIn) && sameList(broadOut, narrowOut)) return true;
+  if (broadIn !== undefined && !(narrowIn !== undefined && narrowIn.every((name) => isUnder(name, broadIn)))) return false;
+  if (broadOut === undefined) return true;
+  if (narrowIn !== undefined) {
+    return narrowIn.every((name) => !isUnder(name, broadOut) && !broadOut.some((out) => isUnder(out, [name])));
+  }
+  return narrowOut !== undefined && broadOut.every((name) => isUnder(name, narrowOut));
+}
+
+const WHOLE_HOST_URL_FILTER = /^\|\|([^/*?^|]+)\^?$/;
+/**
+ * Whether `broad`, a filter on a whole host, matches every URL `narrow` does:
+ * `narrow` is anchored on the same host and goes on with a character that
+ * ends a host in a URL. (`||host*` and `||host.evil.example` go on past it.)
+ * A case-sensitive `broad` is not trusted to: a host is lower case in a URL,
+ * and `||Host^$match-case` matches none.
+ */
+function urlFilterCovers(broad, narrow) {
+  if (typeof broad.urlFilter !== 'string' || typeof narrow.urlFilter !== 'string') return false;
+  if (broad.isUrlFilterCaseSensitive === true) return false;
+  const whole = WHOLE_HOST_URL_FILTER.exec(broad.urlFilter.toLowerCase());
+  if (!whole) return false;
+  const start = `||${whole[1]}`;
+  const under = narrow.urlFilter.toLowerCase();
+  return under.startsWith(start) && under.length > start.length && '/^:'.includes(under[start.length]);
+}
+
+const CONDITIONS_COMPARED = new Set([
+  'urlFilter', 'isUrlFilterCaseSensitive', 'resourceTypes', 'excludedResourceTypes', 'domainType',
+  'initiatorDomains', 'excludedInitiatorDomains', 'requestDomains', 'excludedRequestDomains',
+  'requestMethods', 'excludedRequestMethods',
+]);
+
+/** Whether block rule `broad` blocks every request block rule `narrow` blocks, at no lower a priority. */
+function blockRuleCovers(broad, narrow) {
+  if (broad.action.type !== 'block' || narrow.action.type !== 'block') return false;
+  if (broad.priority < narrow.priority) return false;
+  const b = broad.condition;
+  const n = narrow.condition;
+  // A condition on the broad rule that is not compared below is a way for it
+  // to be the narrower of the two.
+  if (!Object.keys(b).every((key) => CONDITIONS_COMPARED.has(key))) return false;
+  return urlFilterCovers(b, n)
+    && typesCover(b, n)
+    && (b.domainType === undefined || b.domainType === n.domainType)
+    && domainListsCover(b.initiatorDomains, b.excludedInitiatorDomains, n.initiatorDomains, n.excludedInitiatorDomains)
+    && domainListsCover(b.requestDomains, b.excludedRequestDomains, n.requestDomains, n.excludedRequestDomains)
+    && (b.requestMethods === undefined
+      || (n.requestMethods !== undefined && n.requestMethods.every((method) => b.requestMethods.includes(method))))
+    && (b.excludedRequestMethods === undefined
+      || (n.excludedRequestMethods !== undefined && b.excludedRequestMethods.every((method) => n.excludedRequestMethods.includes(method))));
+}
+
+/** The host a host-anchored pattern starts with, whatever follows it. */
+const ANCHORED_HOST = /^\|\|([^/*?^:|]+)/;
+
 /**
  * Trim `networkRules` (parsed ABP objects) to at most `limit` entries
  * using three passes:
  *
- *  1. Early dedup — drop rules with identical (pattern + exception + important + types)
- *     before scoring, so duplicates don't consume budget.
+ *  1. Early dedup — drop a filter that says exactly what an earlier one said
+ *     (`canonicalNetworkKey`, the form `$badfilter` is matched on), so repeats
+ *     do not take up the limit.
  *
- *  2. Score & sort — rank surviving rules by coverage breadth (see scoreNetworkRule).
+ *  2. Rank — exceptions first, then the filters that name a whole host or
+ *     address, then everything else; within each, by coverage breadth (see
+ *     scoreNetworkRule). A host is worth more than any one path under some
+ *     other host, and since bare hosts share `requestDomains` rules it is
+ *     also nearly free: a list over its limit keeps all of them and fills
+ *     what is left with paths. Among paths that score the same the hosts
+ *     take turns, each in the list's own order: the malware list is sorted by
+ *     name and nearly all of it is files under two code-hosting domains, so
+ *     in list order one of those took every place from its own on and the
+ *     hosts sorted after it got none.
  *
- *  3. Subsumption filter — once we have a domain-only anchor rule (||domain.com^),
- *     skip any more-specific rule whose pattern is anchored to the same domain
- *     (e.g. ||domain.com/specific/path) — it's already covered.
+ *  3. Subsumption filter — once a whole-host filter (||domain.com^) is kept,
+ *     a filter anchored under the same host (||domain.com/specific/path) is
+ *     skipped when the host filter covers it (see `blockRuleCovers`).
+ *
+ * `conversionOptions` are the list's (`conversionOptionsFor`): what a filter
+ * covers depends on what it compiles to, and on the malware list a filter
+ * without types reaches the navigation too.
  */
-function smartTruncate(networkRules, limit) {
-  // Pass 1: early ABP-level dedup
+function smartTruncate(networkRules, limit, conversionOptions = {}) {
+  // Pass 1: early ABP-level dedup. Two filters can only say the same thing if
+  // they have the same pattern, so the full key is worked out only where a
+  // pattern repeats: on the list this runs on, that is almost nowhere, and a
+  // key for each of several hundred thousand filters was most of the pass.
+  const timesWritten = new Map();
+  for (const r of networkRules) timesWritten.set(r.pattern, (timesWritten.get(r.pattern) ?? 0) + 1);
   const abpSeen = new Set();
   networkRules = networkRules.filter(r => {
-    const key = `${r.pattern}|${r.exception ? 1 : 0}|${r.options.important ? 1 : 0}|${r.options.resourceTypes.join(',')}`;
+    if (timesWritten.get(r.pattern) === 1) return true;
+    const key = canonicalNetworkKey(r);
     if (abpSeen.has(key)) return false;
     abpSeen.add(key);
     return true;
@@ -3694,89 +3839,48 @@ function smartTruncate(networkRules, limit) {
 
   if (networkRules.length <= limit) return networkRules;
 
-  // Pass 2: score & sort descending
-  networkRules.sort((a, b) => scoreNetworkRule(b) - scoreNetworkRule(a));
+  // Pass 2: rank. Each rule is scored once, not once per comparison: the list
+  // this runs on is the one with several hundred thousand filters. Among the
+  // filters that are neither exceptions nor whole hosts, a host's first filter
+  // is in the first round, its second in the second, and so on.
+  const rounds = new Map();
+  const ranked = networkRules.map((rule) => {
+    const tier = rule.exception ? 0 : (wholeHostOf(rule.pattern) !== null ? 1 : 2);
+    const host = tier === 2 ? ANCHORED_HOST.exec(rule.pattern)?.[1].toLowerCase() : undefined;
+    const round = host === undefined ? 0 : (rounds.get(host) ?? 0);
+    if (host !== undefined) rounds.set(host, round + 1);
+    return { rule, tier, score: scoreNetworkRule(rule), round };
+  });
+  ranked.sort((a, b) => a.tier - b.tier || b.score - a.score || a.round - b.round);
+  networkRules = ranked.map(({ rule }) => rule);
 
-  // Pass 3: subsumption — domain-only anchors subsume path-specific anchors,
-  // but ONLY when the broader rule's resourceTypes is a superset of the
-  // narrower rule's. Otherwise ||ads.foo (no types) wrongly subsumes
-  // ||ads.foo$image, which actually covers a different request set.
-  // dominantDomains: domain -> Set<resourceType> | null (null = all types)
-  const dominantDomains = new Map();
+  // Pass 3: subsumption. What a filter compiles to is asked of the converter,
+  // with the ids it hands out put back: nothing here is shipped.
+  const compiledFor = (rule) => {
+    const ids = [ruleIdCounter, exceptionIdCounter];
+    try {
+      return networkFilterToDNRRules(rule, { coverDocuments: conversionOptions.coverDocuments === true });
+    } finally {
+      [ruleIdCounter, exceptionIdCounter] = ids;
+    }
+  };
+  // host -> the block rules of the whole-host filters kept so far
+  const hostBlocks = new Map();
   const selected = [];
-
-  const typeSetFor = (rule) => {
-    const types = rule.options?.resourceTypes;
-    return Array.isArray(types) && types.length > 0 ? new Set(types) : null;
-  };
-
-  const domainSetFor = (rule) => {
-    const domains = rule.options?.initiatorDomains || [];
-    const reqDomains = rule.options?.requestDomains || [];
-    if (domains.length === 0 && reqDomains.length === 0) return null;
-    return new Set([...domains, ...reqDomains]);
-  };
-
-  const broaderCoversNarrower = (broaderTypes, narrowerTypes) => {
-    // Broader has no resourceTypes constraint → matches all types → always covers.
-    if (broaderTypes === null) return true;
-    // Narrower has no constraint but broader does → broader is NOT a superset.
-    if (narrowerTypes === null) return false;
-    for (const t of narrowerTypes) if (!broaderTypes.has(t)) return false;
-    return true;
-  };
-
-  const broaderDomainsCoverNarrower = (broaderDomains, narrowerDomains) => {
-    // Broader has no domain restriction → covers everything.
-    if (broaderDomains === null) return true;
-    // Narrower has no restriction but broader does → broader does NOT cover.
-    if (narrowerDomains === null) return false;
-    for (const d of narrowerDomains) if (!broaderDomains.has(d)) return false;
-    return true;
-  };
 
   for (const r of networkRules) {
     if (selected.length >= limit) break;
 
-    const isDomainOnly = /^\|\|([^/*?^]+)\^?$/.exec(r.pattern);
-    if (isDomainOnly && !r.exception) {
-      const existing = dominantDomains.get(isDomainOnly[1]);
-      const incomingTypes = typeSetFor(r);
-      const incomingDomains = domainSetFor(r);
-      // Track the broadest rule per domain — null wins for each dimension.
-      if (!existing) {
-        dominantDomains.set(isDomainOnly[1], {
-          types: incomingTypes === null ? null : new Set(incomingTypes),
-          domains: incomingDomains === null ? null : new Set(incomingDomains),
-        });
-      } else {
-        if (incomingTypes === null) {
-          existing.types = null;
-        } else if (existing.types !== null) {
-          for (const t of incomingTypes) existing.types.add(t);
-        }
-        if (incomingDomains === null) {
-          existing.domains = null;
-        } else if (existing.domains !== null) {
-          for (const d of incomingDomains) existing.domains.add(d);
-        }
-      }
-      selected.push(r);
-      continue;
-    }
-
-    if (!r.exception && r.pattern.startsWith('||')) {
-      const domainMatch = /^\|\|([^/*?^]+)/.exec(r.pattern);
-      if (domainMatch && dominantDomains.has(domainMatch[1])) {
-        const broaderEntry = dominantDomains.get(domainMatch[1]);
-        const broaderTypes = broaderEntry.types;
-        const broaderDomains = broaderEntry.domains;
-        const narrowerTypes = typeSetFor(r);
-        const narrowerDomains = domainSetFor(r);
-        if (broaderCoversNarrower(broaderTypes, narrowerTypes) &&
-            broaderDomainsCoverNarrower(broaderDomains, narrowerDomains)) {
-          continue;
-        }
+    // (An exception compiles to no block rule: it neither covers nor is covered.)
+    const host = ANCHORED_HOST.exec(r.pattern)?.[1].toLowerCase();
+    if (host !== undefined) {
+      if (wholeHostOf(r.pattern) !== null) {
+        const blocks = compiledFor(r).filter((rule) => rule.action.type === 'block');
+        if (blocks.length > 0) hostBlocks.set(host, [...(hostBlocks.get(host) ?? []), ...blocks]);
+      } else if (hostBlocks.has(host)) {
+        const blocks = hostBlocks.get(host);
+        // (A filter that compiles to nothing is covered too: it blocks nothing.)
+        if (compiledFor(r).every((rule) => blocks.some((block) => blockRuleCovers(block, rule)))) continue;
       }
     }
 
@@ -3845,7 +3949,9 @@ function shippedNetworkRules(listId, parsed, corpusBadfilterKeys) {
   // vanish at the shard writer with no skip-log record (§5.47).
   const limit = effectiveListLimit(config);
   const beforeLimit = unsuppressed.length;
-  const networkRules = beforeLimit > limit ? smartTruncate(unsuppressed, limit) : unsuppressed;
+  const networkRules = beforeLimit > limit
+    ? smartTruncate(unsuppressed, limit, conversionOptionsFor(listId))
+    : unsuppressed;
   return {
     config,
     limit,
@@ -3972,7 +4078,7 @@ async function buildFromVendoredLists(stagingDir) {
         console.warn(`   ⚠️  ${list.id}: totalLimit ${config.totalLimit} exceeds shard capacity ${limit} (${config.parts || 1} × ${MAX_PER_FILE}); using ${limit}`);
       }
       if (beforeLimit > limit) {
-        log(`   ⚠️  Rule count (${beforeLimit}) exceeds limit for ${list.id}: smart selection kept ${networkRules.length} (${truncatedCount} trimmed by smartTruncate)`);
+        log(`   ⚠️  Rule count (${beforeLimit}) exceeds limit for ${list.id}: smart selection kept ${networkRules.length}, host and address lines first (${truncatedCount} trimmed by smartTruncate)`);
       }
 
       shipped.push({ list, text, parsed, config, networkRules, truncatedCount });
@@ -4145,6 +4251,8 @@ export {
   mergeHostBlocks,
   conversionOptionsFor,
   shippedNetworkRules,
+  smartTruncate,
+  blockRuleCovers,
   describeStaticRuleBudget,
   serializeRuleset,
   MAX_HOSTS_PER_MERGED_RULE,

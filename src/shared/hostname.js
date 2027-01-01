@@ -1,23 +1,12 @@
 /**
  * Hostname normalization helpers used by the allowlist and site-scoped lookups.
+ *
+ * This module imports the public-suffix table (psl.js, 84 KB of source), and a
+ * bundle that imports this module carries the table. What needs no table is in
+ * hostname-core.js.
  */
 import { ancestorDomains, isPublicSuffix } from './psl.js';
-
-/**
- * `value` without the dots at its two ends.
- *
- * A loop, and not `value.replace(/^\.+|\.+$/g, '')`. On a run of dots that is
- * not at an end, that expression tries `\.+$` from every dot of the run and
- * fails each time: quadratic in the run, 3.5 s for 80,000 dots. The string is
- * a page's to choose (the host of an image's URL, a hostname a frame claims).
- */
-function trimDots(value) {
-  let start = 0;
-  let end = value.length;
-  while (start < end && value.charCodeAt(start) === 46) start += 1;
-  while (end > start && value.charCodeAt(end - 1) === 46) end -= 1;
-  return value.slice(start, end);
-}
+import { hostnameOf, trimDots, uniqueHostnames, withoutWww } from './hostname-core.js';
 
 /**
  * Convert a user-entered hostname or URL-ish string into a canonical hostname.
@@ -29,41 +18,10 @@ function trimDots(value) {
  * @returns {string}
  */
 export function normalizeHostname(input, { stripWww = true } = {}) {
-  if (typeof input !== 'string') return '';
-
-  let value = input.trim().toLowerCase();
-  if (!value) return '';
-
-  const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(value)
-    ? value
-    : `${value.startsWith('//') ? 'http:' : 'http://'}${value}`;
-
-  try {
-    const url = new URL(withScheme);
-    value = url.hostname.toLowerCase();
-  } catch {
-    const cutoff = value.search(/[/?#]/);
-    if (cutoff !== -1) value = value.slice(0, cutoff);
-    value = value.replace(/^[^@]*@/, '');
-
-    const colonCount = (value.match(/:/g) || []).length;
-    if (colonCount === 1) {
-      value = value.replace(/:\d+$/, '');
-    }
-  }
-
-  value = trimDots(value);
-
-  if (stripWww && value.startsWith('www.') && value.includes('.', 4)) {
-    const stripped = value.slice(4);
-    // Don't collapse www.<public-suffix> — e.g. `www.co.uk` must not become
-    // the bare suffix `co.uk`, which would allowlist every site on that TLD.
-    if (!isPublicSuffix(stripped)) {
-      value = stripped;
-    }
-  }
-
-  return value;
+  const value = hostnameOf(input);
+  // Don't collapse www.<public-suffix> — e.g. `www.co.uk` must not become
+  // the bare suffix `co.uk`, which would allowlist every site on that TLD.
+  return stripWww ? withoutWww(value, isPublicSuffix) : value;
 }
 
 /**
@@ -106,17 +64,7 @@ export function isValidAllowlistDomain(domain) {
  * @returns {string[]}
  */
 export function normalizeAllowlist(domains) {
-  const seen = new Set();
-  const normalized = [];
-
-  for (const domain of Array.isArray(domains) ? domains : []) {
-    const value = normalizeHostname(domain);
-    if (!value || seen.has(value)) continue;
-    seen.add(value);
-    normalized.push(value);
-  }
-
-  return normalized;
+  return uniqueHostnames((Array.isArray(domains) ? domains : []).map((domain) => normalizeHostname(domain)));
 }
 
 /**

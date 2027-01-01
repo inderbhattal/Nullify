@@ -11,7 +11,7 @@
 
 import { CosmeticEngine } from './cosmetic-engine.js';
 import { activatePicker, deactivatePicker } from './element-picker.js';
-import { normalizeHostname } from '../shared/hostname.js';
+import { hostnameOf } from '../shared/hostname-core.js';
 import { resolvePageRules } from '../shared/rule-transport.js';
 import { PROC_OP_REGEX } from '../shared/proc-ops.js';
 import { RELAY_HOOK, leftToWorkerOnce } from '../shared/scriptlet-channel.js';
@@ -20,7 +20,12 @@ import { RELAY_HOOK, leftToWorkerOnce } from '../shared/scriptlet-channel.js';
 // rules up under it, and lists key rules on the exact host (REVIEW-2026-12 Y2).
 // The worker re-derives it from `sender.url` for real frames; this value only
 // decides for `about:blank`-style frames and for error reports.
-const hostname = normalizeHostname(location.hostname, { stripWww: false });
+//
+// `hostnameOf`, not `normalizeHostname` with its `www.` rule switched off: the
+// two give the same name, and the second lives in hostname.js, which imports
+// the public-suffix table. This script runs in every frame of every site and
+// has no question for that table.
+const hostname = hostnameOf(location.hostname);
 // `docStartScriptlets` — is this a top-level document that the document-start
 // path leaves to the worker (a window its opener could have prepared, a page
 // that is being prerendered)? Then the first message says so, and the worker

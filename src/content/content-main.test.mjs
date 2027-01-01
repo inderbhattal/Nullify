@@ -28,6 +28,7 @@ import vm from 'node:vm';
 
 import { PROC_OP_REGEX } from '../shared/proc-ops.js';
 import { normalizeHostname } from '../shared/hostname.js';
+import { hostnameOf } from '../shared/hostname-core.js';
 import { LEFT_MARK, RELAY_HOOK, leftToWorkerOnce } from '../shared/scriptlet-channel.js';
 
 const SOURCE_URL = new URL('./content-main.js', import.meta.url);
@@ -135,7 +136,7 @@ function makeEnv({
     activatePicker: (options) => state.pickerCalls.push(['activate', options]),
     deactivatePicker: () => state.pickerCalls.push(['deactivate']),
     // The real helper: which hostname this module reports is the point of Y2.
-    normalizeHostname,
+    hostnameOf,
     resolvePageRules: (res) => res?.rules ?? { generic: [], domainSpecific: [], exceptions: [] },
     // The real shared list: the point of §3.2 is that this module reads it.
     PROC_OP_REGEX,
@@ -302,6 +303,27 @@ test('Y2: the page hostname is reported with its `www.` label', async () => {
     await run(env);
     const init = env.state.sent.find((m) => m.type === 'GET_INIT_DATA');
     assert.equal(init.payload.hostname, expected);
+  }
+});
+
+test('the page hostname is named without the public-suffix table', async () => {
+  // This script runs in every frame of every site and asks the table nothing:
+  // it reports the host with its `www.` label. Taking `normalizeHostname` from
+  // hostname.js for that put psl.js, 84 KB of source, into every frame.
+  const source = await readFile(SOURCE_URL, 'utf8');
+  const imported = [...source.matchAll(/^import\s.*?from\s+'([^']+)';$/gm)].map((m) => m[1]);
+  assert.ok(imported.includes('../shared/hostname-core.js'), 'the table-free half');
+  assert.ok(!imported.includes('../shared/hostname.js'), 'hostname.js imports the table');
+  assert.ok(!imported.includes('../shared/psl.js'));
+});
+
+test('Y2 (didn\'t re-break): the reported hostname is what normalizeHostname gave with its www rule off', async () => {
+  for (const host of ['www.youtube.com', 'WWW.Example.COM', 'example.com', 'www.co.uk', 'www.bbc.co.uk', '',
+    'localhost', '[::1]', '192.168.1.1', 'xn--bcher-kva.example', 'a.b.example.com.', 'www.www.example.com']) {
+    const env = makeEnv({ hostname: host, initRes: { isAllowed: false } });
+    await run(env);
+    const init = env.state.sent.find((m) => m.type === 'GET_INIT_DATA');
+    assert.equal(init.payload.hostname, normalizeHostname(host, { stripWww: false }), JSON.stringify(host));
   }
 });
 

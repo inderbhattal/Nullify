@@ -7336,6 +7336,17 @@ async function handleMessage(message, sender) {
         // waited for it, how many of those gave up waiting, and how many found
         // it out and were not held because they carried scriptlets.
         earlyCss: { ...earlyCssReplies },
+        // What the early sheets of this worker life came to: insertions
+        // Chrome fulfilled and refused, and the bytes handed to it, for
+        // top-level documents and for every other frame; and how often the
+        // sheet's text had to be put together (`earlySheetText`). A browser
+        // run reads here how many frames a real page costs, and what each is
+        // handed.
+        earlySheets: {
+          top: { ...earlySheetsHandedOver.top },
+          other: { ...earlySheetsHandedOver.other },
+          joins: earlySheetJoins,
+        },
       };
     }
     case 'CLEAR_ERROR_REPORT': {
@@ -7865,10 +7876,76 @@ async function earlyCssAnswered(pending) {
   return answered;
 }
 
-async function performEarlyInjection(tabId, frameId, urlStr, documentId = null) {
+// ---------------------------------------------------------------------------
+// The early sheet's text.
+//
+// A frame's sheet is the shared generic sheet, a line break, and the page's
+// own CSS. The shared sheet is the same string from frame to frame (221 KB
+// with the shipped lists), and the page's CSS is the same text for every host
+// the lists have no rules of their own for. Joining the two anew for each
+// frame copied those 221 KB each time: most of the worker's time for a frame,
+// and nearly all of what it allocated.
+//
+// The joined text is kept for the last few page texts and handed over again
+// when both parts are equal. What `insertCSS` is given is the same text, in
+// the same one call, at the same moment. A shared sheet that has been rebuilt
+// differs from every kept one, so nothing stale can be handed over; at most
+// EARLY_SHEET_TEXTS_KEPT joined texts are held.
+// ---------------------------------------------------------------------------
+const EARLY_SHEET_TEXTS_KEPT = 4;
+// [{ shared, page, text, bytes }], the one used longest ago first.
+const earlySheetTexts = [];
+let earlySheetJoins = 0;
+// The shared sheet's size in bytes, measured once per sheet and not per frame.
+let sharedSheetMeasured = { text: null, bytes: 0 };
+
+function sharedSheetBytes(shared) {
+  if (sharedSheetMeasured.text !== shared) sharedSheetMeasured = { text: shared, bytes: utf8ByteLength(shared) };
+  return sharedSheetMeasured.bytes;
+}
+
+/**
+ * The text of a frame's early sheet and its size: `shared` (the generic
+ * sheet, or null where generic hiding is off), a line break, `page` (the
+ * page's CSS, possibly empty). With only one of the two it is that one, as it
+ * stands.
+ *
+ * @returns {{text: string, bytes: number}}
+ */
+function earlySheetText(shared, page) {
+  if (!shared) return { text: page || '', bytes: page ? utf8ByteLength(page) : 0 };
+  if (!page) return { text: shared, bytes: sharedSheetBytes(shared) };
+  for (let i = earlySheetTexts.length - 1; i >= 0; i--) {
+    const kept = earlySheetTexts[i];
+    if (kept.shared !== shared || kept.page !== page) continue;
+    // Equal text can be another string (the sheet read again from storage, a
+    // second host's copy of the same page CSS). Kept as the one that was just
+    // compared, so that the next comparison is of one string with itself.
+    kept.shared = shared;
+    kept.page = page;
+    if (i !== earlySheetTexts.length - 1) {
+      earlySheetTexts.splice(i, 1);
+      earlySheetTexts.push(kept);
+    }
+    return kept;
+  }
+  earlySheetJoins += 1;
+  const joined = { shared, page, text: `${shared}\n${page}`, bytes: sharedSheetBytes(shared) + 1 + utf8ByteLength(page) };
+  earlySheetTexts.push(joined);
+  if (earlySheetTexts.length > EARLY_SHEET_TEXTS_KEPT) earlySheetTexts.shift();
+  return joined;
+}
+
+// Insertions of this worker life, for GET_ERROR_REPORT: see there.
+const earlySheetsHandedOver = {
+  top: { inserted: 0, refused: 0, bytes: 0 },
+  other: { inserted: 0, refused: 0, bytes: 0 },
+};
+
+async function performEarlyInjection(tabId, frameId, urlStr, documentId = null, frameType = undefined) {
   if (documentId === null) {
     // No document to speak for: inserted all the same, recorded for no one.
-    await injectEarlyCss(tabId, frameId, urlStr, null);
+    await injectEarlyCss(tabId, frameId, urlStr, null, frameType);
     return;
   }
   let answer;
@@ -7880,7 +7957,7 @@ async function performEarlyInjection(tabId, frameId, urlStr, documentId = null) 
   }
   earlyCssPending.set(documentId, pending);
   try {
-    await injectEarlyCss(tabId, frameId, urlStr, documentId);
+    await injectEarlyCss(tabId, frameId, urlStr, documentId, frameType);
   } finally {
     // The same document can commit again (a back/forward-cache restore): a
     // later injection's entry is not this one's to remove.
@@ -7889,7 +7966,7 @@ async function performEarlyInjection(tabId, frameId, urlStr, documentId = null) 
   }
 }
 
-async function injectEarlyCss(tabId, frameId, urlStr, documentId) {
+async function injectEarlyCss(tabId, frameId, urlStr, documentId, frameType) {
   if (!urlStr?.startsWith('http')) return;
   let url;
   try {
@@ -7919,12 +7996,19 @@ async function injectEarlyCss(tabId, frameId, urlStr, documentId) {
   // the bundle was being built.
   if (isHostnameAllowedCached(hostname)) return;
 
-  const cssText = [
+  const sheet = earlySheetText(
     shouldSkipGenericCosmeticForHostname(hostname, cachedGenericCosmeticExcludedDomains) ? null : cachedGenericCss,
-    bundle.cssText,
-  ].filter(Boolean).join('\n');
+    bundle.cssText
+  );
+  const cssText = sheet.text;
 
   if (cssText) {
+    // Told apart by what the commit says its frame is; a commit that does not
+    // say (before Chrome 106, and the tests' own) is the top when its frame is 0.
+    const handedOver = (frameType === undefined ? frameId === 0 : frameType === 'outermost_frame')
+      ? earlySheetsHandedOver.top
+      : earlySheetsHandedOver.other;
+    handedOver.bytes += sheet.bytes;
     // §5.11 — `.then(onFulfilled, onRejected)` rather than `.catch`: the
     // rejection stays swallowed exactly as before, but the record is made
     // only on the fulfilled path. An awaited `.catch(() => {})` resolves for
@@ -7935,8 +8019,8 @@ async function injectEarlyCss(tabId, frameId, urlStr, documentId) {
       css: cssText,
       origin: 'USER',
     }).then(
-      () => { markEarlyCssApplied(tabId, documentId); },
-      () => { }
+      () => { handedOver.inserted += 1; markEarlyCssApplied(tabId, documentId); },
+      () => { handedOver.refused += 1; }
     );
   }
 }
@@ -7974,7 +8058,7 @@ async function handleCommitted(details) {
   if (frameId === 0) forgetBadge(details.tabId);
   // §5.11 — the record of an applied sheet is kept by document, so the one a
   // frame showed before this commit cannot be taken for the new document's.
-  await performEarlyInjection(details.tabId, frameId, details.url, navigationDocumentId(details));
+  await performEarlyInjection(details.tabId, frameId, details.url, navigationDocumentId(details), details.frameType);
 }
 
 // Listener bodies route failures to reportError (§5.6): a persistent
@@ -8111,6 +8195,8 @@ export const __testHooks = {
   digestPackagedSources,
   performEarlyInjection,
   earlyCssRecordCount: () => earlyCssDocuments.size,
+  earlySheetJoinCount: () => earlySheetJoins,
+  earlySheetTextsKept: () => earlySheetTexts.length,
   earlyCssPendingCount: () => earlyCssPending.size,
   filterHolds: (key) => Boolean(bloom) && bloom.has(key) === true,
   MAX_EARLY_CSS_FRAMES,

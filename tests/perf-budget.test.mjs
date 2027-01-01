@@ -124,9 +124,17 @@ async function measureMode(options) {
 
   first.newDocument = answerLikeAFreshPage(first.chrome);
   const db = countDb(first.hooks.db);
+  // How often the early sheet's text is put together (the shared sheet and
+  // the page's CSS joined into a new string): once for a page text the worker
+  // has not just served, never for a frame like one it has.
+  const joins = { first: 0, repeat: 0 };
   for (const [frame, spec] of Object.entries(FRAMES)) {
+    let joined = first.hooks.earlySheetJoinCount();
     const visit = await navigate(first, db, spec);
+    joins.first += first.hooks.earlySheetJoinCount() - joined;
+    joined = first.hooks.earlySheetJoinCount();
     const repeat = await navigate(first, db, spec);
+    joins.repeat += first.hooks.earlySheetJoinCount() - joined;
     measured[`${frame}.first.chrome-calls`] = { value: visit.callCount, detail: visit.calls };
     // Every store call the first visit causes. One of them, the write of the
     // page's bundle, is started and not waited for: the reply is out before
@@ -136,6 +144,8 @@ async function measureMode(options) {
     measured[`${frame}.repeat.storage-gets`] = { value: repeat.storageGets };
     measured[`${frame}.repeat.db-calls`] = { value: repeat.dbCalls, detail: repeat.db };
   }
+  measured['three-frames.first.sheet-joins'] = { value: joins.first, detail: 'one of the three has CSS of its own' };
+  measured['three-frames.repeat.sheet-joins'] = { value: joins.repeat };
 
   // The page's request while the commit's insertCSS is still out (see
   // `request` in worker-env.mjs), on a host that has a sheet. The reply waits
@@ -187,6 +197,8 @@ const MODE_BUDGETS = {
     'third-party-frame.repeat.db-calls': { recorded: 0 },
     'racing-frame.reply.css-bytes': { recorded: 0 },
     'racing-frame-with-scriptlets.reply.css-bytes': { recorded: 0 },
+    'three-frames.first.sheet-joins': { recorded: 1 },
+    'three-frames.repeat.sheet-joins': { recorded: 0 },
     'start.later.chrome-calls': { recorded: 18 },
     'start.later.source-fetches': { recorded: 0 },
   },
@@ -209,6 +221,8 @@ const MODE_BUDGETS = {
     'third-party-frame.repeat.db-calls': { recorded: 0 },
     'racing-frame.reply.css-bytes': { recorded: 0 },
     'racing-frame-with-scriptlets.reply.css-bytes': { recorded: 69 },
+    'three-frames.first.sheet-joins': { recorded: 1 },
+    'three-frames.repeat.sheet-joins': { recorded: 0 },
     'start.later.chrome-calls': { recorded: 19 },
     'start.later.source-fetches': { recorded: 0 },
   },
@@ -231,6 +245,8 @@ const MODE_BUDGETS = {
     'third-party-frame.repeat.db-calls': { recorded: 0 },
     'racing-frame.reply.css-bytes': { recorded: 0 },
     'racing-frame-with-scriptlets.reply.css-bytes': { recorded: 69 },
+    'three-frames.first.sheet-joins': { recorded: 1 },
+    'three-frames.repeat.sheet-joins': { recorded: 0 },
     'start.later.chrome-calls': { recorded: 20 },
     'start.later.source-fetches': { recorded: 0 },
   },
@@ -591,6 +607,42 @@ test('budget, shipped index: what a page reply weighs beyond the rules in it, an
   w.teardown();
 });
 
+// One page: a top-level document with CSS of its own (nytimes.com has, in the
+// vendored lists) and eight frames from eight other hosts that the lists have
+// no rules of their own for. Every frame is handed the whole
+// shared sheet and its page's CSS (for such a host, the generic selectors that
+// some site excepts), in one call each, as before. The text is put together
+// twice: once for the top-level document's CSS and once for the text the
+// eight frames share. It was put together nine times.
+const PAGE_OF_NINE_BUDGETS = {
+  'page-of-nine.insert-css-calls': { recorded: 9 },
+  'page-of-nine.sheet-joins': { recorded: 2 },
+};
+
+test('budget, shipped index: the sheets of a page with eight frames', { skip: NEEDS_RULES }, async (t) => {
+  const w = await bootWorker(ROOT);
+  await settle(20);
+  w.newDocument = answerLikeAFreshPage(w.chrome);
+  const db = countDb(w.hooks.db);
+  const top = 'https://www.nytimes.com/';
+  const frames = unlistedHosts(8).map((host, index) => ({ url: `https://${host}/slot`, frameId: index + 1, topUrl: top }));
+  const joinsBefore = w.hooks.earlySheetJoinCount();
+  let calls = 0;
+  let handed = 0;
+  for (const spec of [{ url: top }, ...frames]) {
+    const visit = await navigate(w, db, spec);
+    calls += visit.calls['scripting.insertCSS'] || 0;
+    handed += visit.insertCssBytes;
+  }
+  t.diagnostic(`${handed} bytes handed to insertCSS for the nine documents, ${Math.round(handed / 9)} each`);
+  check(t, {
+    'page-of-nine.insert-css-calls': { value: calls },
+    'page-of-nine.sheet-joins': { value: w.hooks.earlySheetJoinCount() - joinsBefore, detail: `${handed} B handed over in all` },
+  }, PAGE_OF_NINE_BUDGETS);
+  w.hooks.cancelPendingStatsPersistForTest();
+  w.teardown();
+});
+
 test('shipped index: every host a scriptlet is listed for is still looked up', { skip: NEEDS_RULES }, async (t) => {
   // The budget above is only worth having if the hosts that are skipped are
   // the ones with nothing to find. The worker skips the store when the host
@@ -699,7 +751,7 @@ const NEEDS_DIST = HAVE_DIST ? false : 'dist/ has not been built (npm run build:
 // the worker-flags series (`quietStats` and the four after it), so that the
 // margin stays room for what comes next and is not spent on what is known.
 const BUNDLE_BUDGETS = {
-  'service-worker.js': { recorded: 220382, margin: 8192 },
+  'service-worker.js': { recorded: 221105, margin: 8192 },
   'content.js': { recorded: 55225, margin: 4096 },
   'popup.js': { recorded: 5896, margin: 1024 },
   'options.js': { recorded: 23835, margin: 2048 },

@@ -652,6 +652,11 @@ const FEATURE_DEFAULTS = Object.freeze({
   // "Statistics without a call per request"). OFF for the release that
   // introduces it.
   quietStats: false,
+  // The three browser privacy controls are written when what they should be
+  // differs from what this browser session's workers last got Chrome to
+  // accept, not on every worker start (`applyBrowserControlsOnChange`). OFF
+  // for the release that introduces it.
+  privacyApplyOnChange: false,
 });
 let cachedFeatureFlags = { ...FEATURE_DEFAULTS };
 // The stored object as read, before defaults are applied: the only place that
@@ -2964,6 +2969,16 @@ function applyPrivacySettings() {
 }
 
 async function _applyPrivacySettingsNow() {
+  // Everything below is decided by flags (`privacyApplyOnChange`,
+  // `privacyRulesDiff`), so it does not start before the start has read them,
+  // and what the record flags were last seen as (`recordFlagsReady`). For the
+  // start's own apply that has long happened. For a settings change that
+  // starts the worker it means: the new settings are stored at once, as
+  // before, and applied when the start's critical stages are through. The
+  // answer to UPDATE_SETTINGS waits for that, and so does every privacy
+  // operation queued behind it. On an ordinary wake that is a few reads; on
+  // the first start after an install or an update it is the index build.
+  await recordFlagsReady();
   // Strict read (REVIEW-2026-12): everything below treats an absent key as
   // "on" (`!== false`), so a FAILED read used to look like factory defaults —
   // one transient storage fault re-added every header/upgrade/referrer rule
@@ -2981,6 +2996,47 @@ async function _applyPrivacySettingsNow() {
     reportError('applyPrivacySettings:storageRead', err);
     return;
   }
+
+  if (isFeatureEnabled('privacyApplyOnChange')) await applyBrowserControlsOnChange(settings);
+  else await applyBrowserControls(settings);
+
+  // §5.2 (A2c) — flag `privacyRulesDiff`. Dynamic rules persist across worker
+  // lives, but the six writers below rewrote theirs on every start: six
+  // updateDynamicRules calls per wake on a profile where nothing had changed.
+  // With the flag on they only state their desired rules here and one diffed
+  // batch is issued at the end; with it off each writer issues exactly the
+  // call it issued before.
+  const plan = isFeatureEnabled('privacyRulesDiff') ? [] : null;
+
+  // Update header stripping rules
+  await applyHeaderRules(settings.stripTrackingHeaders !== false, plan);
+
+  // Upgrade insecure requests where possible.
+  await applyUpgradeSchemeRules(settings.upgradeInsecureRequests !== false, plan);
+
+  // Update stealth rules (CSP stripping)
+  await applyStealthRules(plan);
+
+  // Update persona rules
+  await applyPersonaRules(settings.stealthPersona || 'default', plan);
+
+  // Update cache protection rules
+  await applyCacheProtectionRules(settings.cacheProtection !== false, plan);
+
+  // Update referrer control rules
+  await applyReferrerControlRules(settings.referrerControl !== false, plan);
+
+  if (plan) await commitPrivacyRulePlan(plan);
+}
+
+/**
+ * The three browser privacy controls, written unconditionally: what every
+ * worker start and every settings change did before `privacyApplyOnChange`,
+ * and still does with that flag off.
+ */
+async function applyBrowserControls(settings) {
+  // No record may outlive a write it did not see.
+  await dropPrivacyRecord();
 
   // Block WebRTC IP leaks
   if (chrome.privacy?.network?.webRTCIPHandlingPolicy) {
@@ -3025,34 +3081,151 @@ async function _applyPrivacySettingsNow() {
       }
     });
   }
+}
 
-  // §5.2 (A2c) — flag `privacyRulesDiff`. Dynamic rules persist across worker
-  // lives, but the six writers below rewrote theirs on every start: six
-  // updateDynamicRules calls per wake on a profile where nothing had changed.
-  // With the flag on they only state their desired rules here and one diffed
-  // batch is issued at the end; with it off each writer issues exactly the
-  // call it issued before.
-  const plan = isFeatureEnabled('privacyRulesDiff') ? [] : null;
+// ── The browser controls, written on change (`privacyApplyOnChange`) ───────
+// `chrome.privacy` settings are kept by Chrome. Settings set in the regular
+// scope "are stored to disk and remain in place until they are cleared by the
+// governing extension, or the governing extension is disabled or uninstalled"
+// (chrome.types, "Scope and lifecycle"). Writing all three again on every
+// worker start, some thirty seconds after the last event, repeats what Chrome
+// already holds.
+//
+// With the flag on, what was last written is on record and a control is
+// written only when what it should be differs from the record. What the
+// record can be trusted across decides where it is kept:
+//
+//   - storage.session, so it is gone when the browser restarts and when the
+//     extension is reloaded, updated, or disabled and enabled again. Those are
+//     exactly the moments after which Chrome may no longer hold what was set,
+//     and the first worker after each of them writes all three as before.
+//   - A control is recorded only once Chrome has accepted the write, so a
+//     write that failed is made again by the next start.
+//   - Another extension, or a policy, taking the setting over is not a reason
+//     to write again. Chrome gives it to the most recently installed
+//     extension and to policy above any extension (chrome.types, Precedence),
+//     and a second `set` from here changes neither; when they let go, the
+//     value this extension set is in force again without a call. `get()`
+//     reports who is in control (`levelOfControl`), and nothing it could
+//     answer changes what should be written, so it is not asked.
+//   - The user cannot change a setting this extension controls (Chrome's own
+//     page shows it as managed by the extension), and one this extension has
+//     cleared is the user's to set and is left alone here.
+//   - A write the record did not see makes it wrong, and the unconditional
+//     path makes such writes. So the two never mix. Which path runs is
+//     decided only once the flag has been read (`_applyPrivacySettingsNow`
+//     waits for it: a settings change that starts the worker used to be
+//     applied before that, the unconditional way, and the next one was then
+//     compared with a record that no longer said what Chrome held). The
+//     unconditional path drops the record before it writes
+//     (`dropPrivacyRecord`). And a record kept while the flag was on is
+//     removed by the first worker start that finds the flag off, before
+//     anything is applied ("Records kept for a flag"): after on, off, on, the
+//     worker starts from no record and writes all three.
+//
+// The record says what was asked for, not that it was asked: settings that
+// changed without an apply (a worker stopped between the two) differ from it
+// and are written.
+const PRIVACY_APPLIED_KEY = 'nullify:privacyApplied';
+// control -> 'set' | 'clear', as last accepted by Chrome in this browser
+// session. Null until the record has been read in this worker life.
+let privacyApplied = null;
+// Does this worker life have reason to think storage.session holds a record:
+// it read one, wrote one, or failed to remove one.
+let privacyRecordStored = false;
 
-  // Update header stripping rules
-  await applyHeaderRules(settings.stripTrackingHeaders !== false, plan);
+/**
+ * The unconditional path is about to write the controls. Whatever the
+ * on-change path had on record is void from here: in memory at once, and in
+ * storage.session where a record may be. With the flag never switched on
+ * there is none, and this is two assignments and no call.
+ */
+async function dropPrivacyRecord() {
+  privacyApplied = null;
+  recordVoid.privacyApplyOnChange = true;
+  if (!privacyRecordStored) return;
+  try {
+    await chrome.storage.session.remove(PRIVACY_APPLIED_KEY);
+    privacyRecordStored = false;
+  } catch { /* still there: tried again before the next unconditional write */ }
+}
 
-  // Upgrade insecure requests where possible.
-  await applyUpgradeSchemeRules(settings.upgradeInsecureRequests !== false, plan);
+/**
+ * What each control should be asked, in the order they are written:
+ * `[control, 'set' | 'clear', write, mayFail]`. The same decisions as
+ * `applyBrowserControls`; tests/sw-harness/sw-privacy-on-change.test.mjs
+ * compares the calls of the two for every combination of the settings.
+ */
+function browserControlsFor(settings) {
+  const controls = [];
+  const webRtc = chrome.privacy?.network?.webRTCIPHandlingPolicy;
+  if (webRtc) {
+    controls.push(settings.blockWebRTC !== false
+      ? ['webRTC', 'set', () => webRtc.set({ value: 'disable_non_proxied_udp' }), false]
+      : ['webRTC', 'clear', () => webRtc.clear({}), false]);
+  }
+  const auditing = chrome.privacy?.websites?.hyperlinkAuditingEnabled;
+  if (auditing) {
+    controls.push(settings.blockHyperlinkAuditing !== false
+      ? ['hyperlinkAuditing', 'set', () => auditing.set({ value: false }), false]
+      : ['hyperlinkAuditing', 'clear', () => auditing.clear({}), false]);
+  }
+  // Callback form, as above (thirdPartyCookiesAllowed went away in Chrome
+  // 112). A failure here never stopped the apply and does not now; it is only
+  // no longer invisible to the record.
+  const cookies = chrome.privacy?.websites?.thirdPartyCookiesAllowed;
+  if (cookies) {
+    const ask = (method, details) => new Promise((resolve, reject) => {
+      cookies[method](details, () => {
+        const err = chrome.runtime.lastError;
+        if (err) reject(new Error(err.message || 'thirdPartyCookiesAllowed refused'));
+        else resolve();
+      });
+    });
+    if (settings.blockThirdPartyCookies === true) {
+      controls.push(['thirdPartyCookies', 'set', () => ask('set', { value: false }), true]);
+    } else if (typeof cookies.clear === 'function') {
+      controls.push(['thirdPartyCookies', 'clear', () => ask('clear', {}), true]);
+    }
+  }
+  return controls;
+}
 
-  // Update stealth rules (CSP stripping)
-  await applyStealthRules(plan);
-
-  // Update persona rules
-  await applyPersonaRules(settings.stealthPersona || 'default', plan);
-
-  // Update cache protection rules
-  await applyCacheProtectionRules(settings.cacheProtection !== false, plan);
-
-  // Update referrer control rules
-  await applyReferrerControlRules(settings.referrerControl !== false, plan);
-
-  if (plan) await commitPrivacyRulePlan(plan);
+async function applyBrowserControlsOnChange(settings) {
+  if (!privacyApplied) {
+    // A record this worker life does not believe is not asked for: it starts
+    // from nothing, writes every control and puts that on record.
+    const stored = recordVoid.privacyApplyOnChange ? null : (await readSessionNotes())?.[PRIVACY_APPLIED_KEY];
+    const believed = Boolean(stored) && typeof stored === 'object' && !Array.isArray(stored);
+    // Still unset: nothing else assigns it, and privacy ops run one at a time.
+    privacyApplied = believed ? { ...stored } : {};
+    if (believed) privacyRecordStored = true;
+  }
+  let moved = false;
+  try {
+    for (const [control, wanted, write, mayFail] of browserControlsFor(settings)) {
+      if (privacyApplied[control] === wanted) continue;
+      // Not known to hold either value while the write is out, or if it fails.
+      delete privacyApplied[control];
+      moved = true;
+      try {
+        await write();
+      } catch (err) {
+        if (!mayFail) throw err;
+        continue;
+      }
+      privacyApplied[control] = wanted;
+    }
+  } finally {
+    // Also after a write that threw: what was accepted before it is on
+    // record, and the control that failed is not.
+    if (moved) {
+      try {
+        await chrome.storage.session.set({ [PRIVACY_APPLIED_KEY]: { ...privacyApplied } });
+        privacyRecordStored = true;
+      } catch { /* not recorded: the next worker writes the controls again */ }
+    }
+  }
 }
 
 /**
@@ -3926,7 +4099,7 @@ function readSessionNotes() {
   if (!_sessionNotesPromise) {
     _sessionNotesPromise = (async () => {
       try {
-        const data = await chrome.storage.session.get([LOGGER_PAGES_KEY]);
+        const data = await chrome.storage.session.get([LOGGER_PAGES_KEY, PRIVACY_APPLIED_KEY]);
         return data && typeof data === 'object' ? data : null;
       } catch {
         return null;
@@ -3959,9 +4132,15 @@ function readSessionNotes() {
 // believed in this worker life, and the note is left for a start that can
 // read it. A flag whose value changes within a worker life (a later refresh
 // of the memory cache reads it differently) is dealt with the same way.
-const RECORD_KEYS = { quietStats: LOGGER_PAGES_KEY };
+// `privacyApplyOnChange` keeps one as well: what the browser's privacy
+// controls were last told. A worker with that flag off writes the controls
+// without looking at the record or touching it, so the same holds.
+const RECORD_KEYS = { quietStats: LOGGER_PAGES_KEY, privacyApplyOnChange: PRIVACY_APPLIED_KEY };
 // flag -> what this worker life forgets with the record.
-const RECORD_RESETS = { quietStats: () => resetLoggerRecord() };
+const RECORD_RESETS = {
+  quietStats: () => resetLoggerRecord(),
+  privacyApplyOnChange: () => { privacyApplied = null; privacyRecordStored = false; },
+};
 // flag -> true once this worker life has stopped believing what
 // storage.session holds for it: it starts from nothing and writes its own.
 const recordVoid = {};
@@ -4029,6 +4208,9 @@ async function settleRecordFlags(seenStored, read) {
     await chrome.storage.session.remove(changed.map((flag) => RECORD_KEYS[flag]));
   } catch (err) {
     removed = false;
+    // The privacy record may still be there: the unconditional path tries
+    // again before it writes (`dropPrivacyRecord`).
+    if (changed.includes('privacyApplyOnChange')) privacyRecordStored = true;
     reportError('recordFlags:remove', err);
   }
   // Only a record that is gone may be followed by "this flag is on": with the

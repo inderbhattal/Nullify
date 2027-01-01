@@ -149,13 +149,18 @@ const CALLS_AT_STARTUP = [
   'storage.get ["userFilters","userFiltersApplied","userFiltersAppliedEngine"]',
   'storage.get ["lastUpdateCheck"]',
   'storage.get ["enabledRulesets"]',
-  'privacy.webRTC.set',
-  'privacy.hyperlinkAuditing.set',
-  'privacy.thirdPartyCookies.clear',
+  // Moved with `privacyApplyOnChange`, which adds no call here and takes none
+  // away: the privacy chain now waits, before its first step, for the flags
+  // that decide it to have been read. By then they have, so it waits a few
+  // turns and no call, and its three calls fall between the ruleset chain's
+  // again. They are the same three, in the order they always had.
   'dnr.getEnabledRulesets',
+  'privacy.webRTC.set',
   'dnr.updateEnabledRulesets',
   'storage.get ["filterListsMeta"]',
+  'privacy.hyperlinkAuditing.set',
   'dnr.getEnabledRulesets',
+  'privacy.thirdPartyCookies.clear',
   'alarms.create',
   'alarms.create',
   'dnr.updateDynamicRules',

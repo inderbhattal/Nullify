@@ -256,6 +256,9 @@ const START_APIS = [
 ];
 const START_MODES = {
   'flag-unset': null,
+  // The three `chrome.privacy` writes are made when they differ from the
+  // record, which one read of storage.session fetches.
+  privacyApplyOnChange: { privacyApplyOnChange: true },
 };
 const START_BUDGETS = {
   'flag-unset': {
@@ -268,6 +271,17 @@ const START_BUDGETS = {
     'start.later.privacy-calls': { recorded: 3 },
     'start.later.writes-and-the-rest': { recorded: 0 },
     'start.later.chrome-calls': { recorded: 18 },
+  },
+  privacyApplyOnChange: {
+    'start.later.storage.local.get': { recorded: 9 },
+    'start.later.storage.session.get': { recorded: 3 },
+    'start.later.dnr.getDynamicRules': { recorded: 1 },
+    'start.later.dnr.getEnabledRulesets': { recorded: 1 },
+    'start.later.scripting.getRegisteredContentScripts': { recorded: 1 },
+    'start.later.tabs.query': { recorded: 1 },
+    'start.later.privacy-calls': { recorded: 0 },
+    'start.later.writes-and-the-rest': { recorded: 0 },
+    'start.later.chrome-calls': { recorded: 16 },
   },
 };
 
@@ -627,7 +641,7 @@ const NEEDS_DIST = HAVE_DIST ? false : 'dist/ has not been built (npm run build:
 // the worker-flags series (`quietStats` and the four after it), so that the
 // margin stays room for what comes next and is not spent on what is known.
 const BUNDLE_BUDGETS = {
-  'service-worker.js': { recorded: 215216, margin: 8192 },
+  'service-worker.js': { recorded: 216781, margin: 8192 },
   'content.js': { recorded: 55216, margin: 4096 },
   'popup.js': { recorded: 5896, margin: 1024 },
   'options.js': { recorded: 23835, margin: 2048 },

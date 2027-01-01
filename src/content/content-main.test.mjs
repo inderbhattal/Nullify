@@ -54,7 +54,7 @@ class FakeEngine {
     this.rules = null;
     FakeEngine.instances.push(this);
   }
-  init(rules) { this.rules = rules; this.calls.push('init'); }
+  init(...args) { this.rules = args[0]; this.initArgs = args; this.calls.push('init'); }
   _applyAllProcedural() { this.calls.push('_applyAllProcedural'); }
   _scheduleProceduralRun() { this.calls.push('_scheduleProceduralRun'); }
   stopObserver() { this.calls.push('stopObserver'); }
@@ -416,6 +416,32 @@ test('a page with no procedural rules still short-circuits (§5.20 didn\'t re-br
   });
   await run(env);
   assert.equal(FakeEngine.instances.length, 0);
+});
+
+test('a page with exceptions and nothing procedural constructs no engine', async () => {
+  // An engine was constructed for exceptions alone, from the time it injected
+  // a sheet of `revert` rules for them. That sheet is gone. All an engine does
+  // with an exception is spare an element one of its own rules would hide,
+  // and here it has no rule: it sat in the page with its timers for nothing.
+  const env = makeEnv({
+    hostname: 'example.test',
+    initRes: { isAllowed: false, rules: { generic: [], domainSpecific: [], exceptions: ['.keep'] } },
+  });
+  await run(env);
+  // Prior code: one engine.
+  assert.equal(FakeEngine.instances.length, 0);
+  assert.equal(env.state.docListeners.has('DOMContentLoaded'), false);
+  assert.equal(env.state.winListeners.has('pagehide'), false);
+});
+
+test('exceptions still reach an engine that has rules to apply them to (didn\'t re-break)', async () => {
+  const rules = { generic: [], domainSpecific: ['div:has-text(Ad)'], exceptions: ['.keep'] };
+  const env = makeEnv({ hostname: 'example.test', initRes: { isAllowed: false, rules } });
+  await run(env);
+  assert.equal(FakeEngine.instances.length, 1);
+  assert.equal(FakeEngine.instances[0].rules.exceptions.length, 1);
+  // The engine is handed the rules and nothing else: it has no second mode.
+  assert.equal(FakeEngine.instances[0].initArgs.length, 1);
 });
 
 // ---------------------------------------------------------------------------

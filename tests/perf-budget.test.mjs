@@ -509,7 +509,7 @@ const COSMETIC_MODES = {
 /** What src/content/content-main.js asks of a reply before it constructs the engine. */
 const isProceduralRule = (rule) => typeof rule === 'object' || (typeof rule === 'string' && PROC_OP_REGEX.test(rule));
 function needsEngine(rules) {
-  return rules.generic.some(isProceduralRule) || rules.domainSpecific.some(isProceduralRule) || rules.exceptions.length > 0;
+  return rules.generic.some(isProceduralRule) || rules.domainSpecific.some(isProceduralRule);
 }
 
 /** A stored page bundle's size: its text as JSON, and its binary rule copies by their length. */
@@ -849,12 +849,13 @@ test('budget, shipped index: the sheets of a page with eight frames', { skip: NE
 const ENGINE_BUDGETS = {
   // Every one of them, by definition: 2,766 scopes in the vendored snapshots.
   'flags-unset': { 'scopes-with-procedural-rules.engine-constructed': { recorded: 2766, margin: 140 } },
-  // 1,381 still have a rule that needs the engine. The other 101 have none
-  // left and construct it for their exceptions, which it has no use for.
-  'style-rules': { 'scopes-with-procedural-rules.engine-constructed': { recorded: 1482, margin: 75 } },
+  // The scopes that still have a rule which needs the engine. (101 more had
+  // none left and constructed it for their exceptions alone, until the
+  // content script stopped doing that.)
+  'style-rules': { 'scopes-with-procedural-rules.engine-constructed': { recorded: 1381, margin: 70 } },
   // How an element is hidden does not decide whether the engine is needed.
   'attribute-hides': { 'scopes-with-procedural-rules.engine-constructed': { recorded: 2766, margin: 140 } },
-  'style-rules+attribute-hides': { 'scopes-with-procedural-rules.engine-constructed': { recorded: 1482, margin: 75 } },
+  'style-rules+attribute-hides': { 'scopes-with-procedural-rules.engine-constructed': { recorded: 1381, margin: 70 } },
 };
 
 for (const [mode, flags] of Object.entries(COSMETIC_MODES)) {
@@ -996,7 +997,7 @@ const NEEDS_DIST = HAVE_DIST ? false : 'dist/ has not been built (npm run build:
 // margin stays room for what comes next and is not spent on what is known.
 const BUNDLE_BUDGETS = {
   'service-worker.js': { recorded: 226539, margin: 8192 },
-  'content.js': { recorded: 56365, margin: 4096 },
+  'content.js': { recorded: 55381, margin: 4096 },
   'popup.js': { recorded: 5896, margin: 1024 },
   'options.js': { recorded: 23835, margin: 2048 },
   'youtube-shield.js': { recorded: 11145, margin: 1024 },

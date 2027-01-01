@@ -1,10 +1,13 @@
 /**
  * cosmetic-engine.js
  *
- * Handles element hiding (cosmetic filtering) for the content script.
+ * Handles procedural element hiding for the content script: the cosmetic
+ * rules a style sheet cannot express. Plain selectors are not this file's
+ * business. The service worker inserts those as a user-origin sheet
+ * (`performEarlyInjection`), and the engine adds no <style> element of its
+ * own to any page.
  *
  * Capabilities:
- *  - Generic + domain-specific CSS injection at document_start
  *  - Exception rules (#@#) — prevents hiding user-allowed elements
  *  - MutationObserver to hide dynamically injected ad elements
  *  - Full procedural filter support:
@@ -35,14 +38,6 @@ import { PROC_OPS, PROC_OP_ALIASES, isProceduralSelector } from '../shared/proc-
 // sheet and must keep the same declarations off the same three elements.
 import { isPageBlankingDeclaration } from '../shared/style-declarations.js';
 
-// Per-document random tokens, not fixed names (§5.10, 2026-09): the ids were
-// `__adblock_cosmetic_styles__` / `__adblock_exception_styles__` on every page,
-// which made `document.getElementById(…)` a one-line blocker probe. Rolled once
-// per document and held in module scope so a re-injection keeps the same ids;
-// the `n` keeps an id from starting with a digit.
-const randomStyleId = () => 'n' + Math.random().toString(36).slice(2, 10);
-const STYLE_ID = randomStyleId();
-const EXCEPTION_STYLE_ID = randomStyleId();
 // Hidden elements carry no fixed marker attribute (§5.10, 2026-09). They used
 // to be stamped `__adblock_hidden__="1"`, and `_hideElement` read the stamp back
 // as a second dedupe: `document.querySelector('[__adblock_hidden__]')` detected
@@ -382,11 +377,8 @@ export class CosmeticEngine {
     // hidden again only if a rule still matches, and within the allowance.
     this._released = new WeakSet();
     this._stopped = false;
-    this._styleEl = null;
-    this._exceptionStyleEl = null;
     this._observer = null;
     this._attrObserver = null;
-    this._cssSelectors = [];        // selectors safe for a single CSS block
     this._proceduralRules = [];     // selectors requiring JS evaluation
     this._watchAttrRules = [];      // { baseSelector, attrs, rule }
     this._exceptions = new Set();   // selectors from #@# rules
@@ -424,9 +416,8 @@ export class CosmeticEngine {
   /**
    * Initialize with rules from the background service worker.
    * @param {{ generic: (string|object)[], domainSpecific: (string|object)[], exceptions?: string[] }} rules
-   * @param {boolean} proceduralOnly If true, skip injecting static CSS (handled by SW)
    */
-  init(rules, proceduralOnly = false) {
+  init(rules) {
     const exceptions = new Set(rules.exceptions || []);
 
     // Ingest all selectors (now mostly domain-specific + user rules)
@@ -435,7 +426,6 @@ export class CosmeticEngine {
       ...(rules.domainSpecific || []),
     ];
 
-    const cssSelectors = [];
     for (const rule of allRules) {
       if (!rule) continue;
       
@@ -466,10 +456,9 @@ export class CosmeticEngine {
       // The previous hand-kept literal here omitted `semantic` (§5.20) and
       // every operator the engine had not implemented yet, which sent
       // `div:others(.x)` to CSS instead of failing it closed (§3.2).
-      if (!isProceduralSelector(selector)) {
-        cssSelectors.push(selector);
-        continue;
-      }
+      // A plain selector is passed over: hiding by CSS is the service worker's
+      // sheet, and the worker does not send one here.
+      if (!isProceduralSelector(selector)) continue;
 
       const plan = parseProceduralPlan(selector);
       if (!plan || plan.length === 0) {
@@ -481,15 +470,10 @@ export class CosmeticEngine {
       this._proceduralRules.push({ selector, plan });
     }
 
-    this._cssSelectors = cssSelectors;
     this._exceptions = exceptions;
 
     // Only pay for characterData observation when a rule can read text (§5.28).
     this._hasTextRules = this._proceduralRules.some((rule) => planReadsText(rule.plan));
-
-    // Only inject extra CSS if we have site-specific or user rules AND not in procedural mode.
-    if (!proceduralOnly && cssSelectors.length > 0) this._injectCSS(cssSelectors);
-    if (!proceduralOnly && exceptions.size > 0) this._injectExceptionCSS([...exceptions]);
 
     this._detectWatchAttrRules();
     // The observer must be live *before* the first scan: mutations landing
@@ -499,49 +483,6 @@ export class CosmeticEngine {
     this._startObserver();
     if (this._proceduralRules.length > 0) this._applyAllProcedural();
     this._startCacheSweep();
-  }
-
-  // ---------------------------------------------------------------------------
-  // CSS injection
-  // ---------------------------------------------------------------------------
-
-  _injectCSS(selectors) {
-    this._styleEl?.remove();
-
-    const css = selectors
-      .map((s) =>
-        `${s}{display:none!important;visibility:hidden!important;` +
-        `opacity:0!important;height:0!important;overflow:hidden!important}`
-      )
-      .join('\n');
-
-    const style = document.createElement('style');
-    style.id = STYLE_ID;
-    style.textContent = css;
-    (document.head || document.documentElement).prepend(style);
-    this._styleEl = style;
-  }
-
-  /**
-   * Inject a stylesheet that un-hides excepted selectors.
-   * Appended AFTER the hide stylesheet so it wins the specificity war.
-   */
-  _injectExceptionCSS(selectors) {
-    this._exceptionStyleEl?.remove();
-
-    const css = selectors
-      .map((s) =>
-        `${s}{display:revert!important;visibility:revert!important;` +
-        `opacity:revert!important;height:revert!important;overflow:revert!important}`
-      )
-      .join('\n');
-
-    const style = document.createElement('style');
-    style.id = EXCEPTION_STYLE_ID;
-    style.textContent = css;
-    // Append — must come after STYLE_ID to override it
-    (document.head || document.documentElement).appendChild(style);
-    this._exceptionStyleEl = style;
   }
 
   // ---------------------------------------------------------------------------

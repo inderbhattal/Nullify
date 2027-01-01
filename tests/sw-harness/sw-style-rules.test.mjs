@@ -91,8 +91,7 @@ async function load(worker, url = PAGE) {
 
 /** What content-main.js asks before it constructs the engine (pinned to its source in the test that relies on it). */
 const isProceduralRule = (rule) => typeof rule === 'object' || (typeof rule === 'string' && PROC_OP_REGEX.test(rule));
-const needsEngine = (rules) => rules.generic.some(isProceduralRule) || rules.domainSpecific.some(isProceduralRule)
-  || rules.exceptions.length > 0;
+const needsEngine = (rules) => rules.generic.some(isProceduralRule) || rules.domainSpecific.some(isProceduralRule);
 const CONTENT_MAIN = readFileSync(fileURLToPath(new URL('../../src/content/content-main.js', import.meta.url)), 'utf8');
 const selectorsOf = (rules) => rules.domainSpecific.map((rule) => (typeof rule === 'string' ? rule : rule.selector));
 
@@ -286,7 +285,7 @@ test('flag on: a host whose only procedural rules are :style() rules is sent non
   // `needsEngine` above is that file's own question, word for word.
   assert.match(CONTENT_MAIN, /const isProceduralRule = \(r\) => typeof r === 'object' \|\| \(typeof r === 'string' && PROC_OP_REGEX\.test\(r\)\);/);
   assert.match(CONTENT_MAIN, /const hasProcedural = finalRules\?\.generic\?\.some\(isProceduralRule\) \|\|\s+finalRules\?\.domainSpecific\?\.some\(isProceduralRule\);/);
-  const bailsOut = CONTENT_MAIN.indexOf('if (!hasProcedural && !hasExceptions) return;');
+  const bailsOut = CONTENT_MAIN.indexOf('if (!hasProcedural) return;');
   assert.notEqual(bailsOut, -1, 'content-main.js no longer asks the question this test copies');
   assert.equal(CONTENT_MAIN.indexOf('new CosmeticEngine('), CONTENT_MAIN.lastIndexOf('new CosmeticEngine('), 'one place constructs the engine');
   assert.ok(bailsOut < CONTENT_MAIN.indexOf('new CosmeticEngine('), 'and it comes after the question');

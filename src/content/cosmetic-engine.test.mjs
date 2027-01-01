@@ -405,12 +405,12 @@ test('characterData observation is enabled iff a text-matching rule exists (§5.
   installDom();
 
   const textEngine = engine();
-  textEngine.init({ generic: ['div:has-text(Promoted)'], domainSpecific: [] }, true);
+  textEngine.init({ generic: ['div:has-text(Promoted)'], domainSpecific: [] });
   assert.equal(StubMutationObserver.lastInstance.options.characterData, true);
   textEngine.stopObserver();
 
   const attrEngine = engine();
-  attrEngine.init({ generic: ['div:matches-attr(data-x=1)'], domainSpecific: [] }, true);
+  attrEngine.init({ generic: ['div:matches-attr(data-x=1)'], domainSpecific: [] });
   assert.equal(StubMutationObserver.lastInstance.options.characterData, false);
   attrEngine.stopObserver();
 });
@@ -536,7 +536,7 @@ test('init() starts the observer before the first procedural scan (§3.3)', () =
   installDom({ queryResults: { div: [el] } });
 
   e = engine();
-  e.init({ generic: ['div:has-text(Ad)'], domainSpecific: [] }, true);
+  e.init({ generic: ['div:has-text(Ad)'], domainSpecific: [] });
 
   // Prior code scanned first, so any mutation racing that scan was never
   // recorded as a dirty root and its stale verdict stuck.
@@ -614,7 +614,7 @@ test(':STYLE() in capitals restyles and does not hide, as :style() does', () => 
   const p = domEl({ tagName: 'P', style: { setProperty: (prop, value) => { written[prop] = value; } } });
   installDom({ queryResults: { p: [p] } });
   const e = engine();
-  e.init({ generic: [], domainSpecific: ['p:STYLE(color: red)', 'p:Style(margin: 0)'], exceptions: [] }, true);
+  e.init({ generic: [], domainSpecific: ['p:STYLE(color: red)', 'p:Style(margin: 0)'], exceptions: [] });
 
   assert.deepEqual(written, { color: 'red', margin: '0' }, 'precondition: the operator is read whatever its case');
   // Prior code: whether a rule had ended in a restyle was asked of its text,
@@ -627,7 +627,7 @@ test(':STYLE() in capitals restyles and does not hide, as :style() does', () => 
   const ad = domEl({ textContent: 'Ad' });
   installDom({ queryResults: { div: [ad] } });
   const hides = engine();
-  hides.init({ generic: [], domainSpecific: ['div:has-text(Ad)'], exceptions: [] }, true);
+  hides.init({ generic: [], domainSpecific: ['div:has-text(Ad)'], exceptions: [] });
   assert.equal(hides._hideQueue.has(ad), true);
   hides.stopObserver();
 });
@@ -752,7 +752,7 @@ test('a text operator nested in :has() still enables characterData (§5.18)', ()
   const e = engine();
   // Prior code checked only top-level `step.op`, so this very common uBO shape
   // reported `_hasTextRules === false` and the §5.28 fix never applied to it.
-  e.init({ generic: ['div:has(span:has-text(Ad))'], domainSpecific: [] }, true);
+  e.init({ generic: ['div:has(span:has-text(Ad))'], domainSpecific: [] });
   assert.equal(e._hasTextRules, true);
   assert.equal(StubMutationObserver.lastInstance.options.characterData, true);
   e.stopObserver();
@@ -809,7 +809,7 @@ test('a malformed procedural rule is dropped at ingestion, not half-applied (§5
   globalThis.MutationObserver = StubMutationObserver;
   installDom();
   const e = engine();
-  e.init({ generic: ['div:has-text(Ad', 'div:has-text(Ad)'], domainSpecific: [] }, true);
+  e.init({ generic: ['div:has-text(Ad', 'div:has-text(Ad)'], domainSpecific: [] });
 
   assert.equal(e._proceduralRules.length, 1);
   assert.equal(e._proceduralRules[0].selector, 'div:has-text(Ad)');
@@ -848,12 +848,12 @@ test('3.2: :matches-media()/:shadow()/:matches-prop()/:others()/:remove-*() are 
     'div:remove-class(cls)',
   ];
   // `div:semantic(x)` in string form rode the same hand-kept literal (§5.20).
-  e.init({ generic: rules, domainSpecific: ['div:semantic(x)'] }, true);
+  e.init({ generic: rules, domainSpecific: ['div:semantic(x)'] });
 
   // Prior code: none of these was a known operator, so `div:shadow(.x)` and
-  // its siblings were pushed to `_cssSelectors` — and, on the SW/WASM path,
-  // comma-joined into a declaration the browser then discarded whole.
-  assert.deepEqual(e._cssSelectors, []);
+  // its siblings were taken for CSS — and, on the SW/WASM path, comma-joined
+  // into a declaration the browser then discarded whole. Every one of them
+  // is a rule of the engine's: none was passed over as a plain selector.
   assert.deepEqual(e._proceduralRules.map((r) => r.selector), [...rules, 'div:semantic(x)']);
   assert.deepEqual(e._proceduralRules.map((r) => r.plan[1].op), [...UNIMPLEMENTED_OPS, 'semantic']);
 
@@ -912,9 +912,12 @@ test('3.2 (didn\'t re-break): native pseudo-classes stay CSS and known operators
   e.init({
     generic: ['.plain-ad', 'div:has(.x)', 'div:not(:is(.a, .b))', 'li:nth-child(2n+1)'],
     domainSpecific: ['div:has-text(Ad)', 'div:upward(2)', 'div:if-not(.keep)', 'div:matches-css(width: 1px)'],
-  }, true);
+  });
 
-  assert.deepEqual(e._cssSelectors, ['.plain-ad', 'div:has(.x)', 'div:not(:is(.a, .b))', 'li:nth-child(2n+1)']);
+  // The four with nothing but native pseudo-classes are CSS, which is not the
+  // engine's to apply: they became no rule of its own.
+  assert.deepEqual(e._proceduralRules.map((r) => r.selector),
+    ['div:has-text(Ad)', 'div:upward(2)', 'div:if-not(.keep)', 'div:matches-css(width: 1px)']);
   assert.deepEqual(e._proceduralRules.map((r) => r.plan[1].op), ['has-text', 'upward', 'if-not', 'matches-css']);
   e.stopObserver();
 });
@@ -982,7 +985,7 @@ test('3.2: :remove-attr() strips the named attribute and hides nothing', () => {
   const el = treeEl('div', { attrs: { 'data-ad': '1', 'data-track-id': 'x', role: 'x' } });
   installDom({ queryResults: { div: [el] } });
   const e = engine();
-  e.init({ generic: ['div:remove-attr(data-ad)'], domainSpecific: [] }, true);
+  e.init({ generic: ['div:remove-attr(data-ad)'], domainSpecific: [] });
 
   // Prior code: `remove-attr` fell through to the fail-closed default.
   assert.equal(el.hasAttribute('data-ad'), false);
@@ -1002,7 +1005,7 @@ test('3.2: :remove-class() strips one class and hides nothing', () => {
   const html = treeEl('html', { className: 'show-intro-popup other' });
   installDom({ queryResults: { 'html.show-intro-popup': [html] } });
   const e = engine();
-  e.init({ generic: ['html.show-intro-popup:remove-class(show-intro-popup)'], domainSpecific: [] }, true);
+  e.init({ generic: ['html.show-intro-popup:remove-class(show-intro-popup)'], domainSpecific: [] });
 
   assert.equal(html.classList.contains('show-intro-popup'), false);
   assert.equal(html.classList.contains('other'), true);
@@ -1032,7 +1035,7 @@ test('3.2: :others() keeps every subject of a selector-list base and their paths
   const t = othersFixture();
   installTree(t, { 'p.s1, p.s2': [t.s1, t.s2] });
   const e = engine();
-  e.init({ generic: [], domainSpecific: ['p.s1, p.s2:others()'] }, true);
+  e.init({ generic: [], domainSpecific: ['p.s1, p.s2:others()'] });
 
   // A per-element complement would have hidden p.s2 (and div.c) while
   // evaluating p.s1, and vice versa — the set-level reading keeps both.
@@ -1050,7 +1053,7 @@ test('3.2: :others() never touches the document scaffolding', () => {
   const t = othersFixture();
   installTree(t, { 'p.s2': [t.s2] });
   const e = engine();
-  e.init({ generic: ['p.s2:others()'], domainSpecific: [] }, true);
+  e.init({ generic: ['p.s2:others()'], domainSpecific: [] });
 
   for (const root of [t.html, t.head, t.body]) {
     assert.equal(e._hideQueue.has(root), false, root.tagName);
@@ -1075,7 +1078,7 @@ test('3.2: :others() skips and reports once above the element budget', () => {
   console.warn = (msg) => warnings.push(String(msg));
   try {
     const e = engine();
-    e.init({ generic: ['p.s2:others()'], domainSpecific: [] }, true);
+    e.init({ generic: ['p.s2:others()'], domainSpecific: [] });
     e._applyAllProcedural();
     e._applyAllProcedural();
     assert.equal(e._hideQueue.size, 0);
@@ -1102,7 +1105,7 @@ test('3.2: a trailing step after an action operator is rejected at ingestion', (
   globalThis.MutationObserver = StubMutationObserver;
   installDom();
   const e = engine();
-  e.init({ generic: ['div:remove-attr(x):upward(1)', 'div:others() span'], domainSpecific: [] }, true);
+  e.init({ generic: ['div:remove-attr(x):upward(1)', 'div:others() span'], domainSpecific: [] });
   assert.equal(e._proceduralRules.length, 0);
   e.stopObserver();
 });
@@ -1205,56 +1208,36 @@ test('5.10: a marker the page stamps itself does not switch hiding off', () => {
   assert.equal(e._hiddenCount, 1);
 });
 
-test('5.10: injected style ids are not fixed strings', async () => {
-  const rules = { generic: ['.plain-ad'], domainSpecific: [], exceptions: ['.keep'] };
+test('the engine adds no style element to a page, whatever it is handed', () => {
+  // The engine once carried two sheets of its own, a hide sheet and a sheet of
+  // `revert` rules for exceptions, injected as <style> elements when `init()`
+  // was called without its second argument. The content script has passed
+  // that argument on every page since the service worker took the CSS over
+  // (its user-origin sheet is in no list a page can read), so the two sheets
+  // were reachable from tests only. They are gone, and so is the argument:
+  // a plain selector handed to the engine is not the engine's business.
   const mounted = installStyleSink(installDom());
   const e = engine();
-  e.init(rules); // `proceduralOnly` off: the engine injects its own sheets
-  assert.equal(mounted.length, 2);
-  const [hide, exception] = mounted;
-
-  // Prior code: the same two names on every page, so
-  // `document.getElementById('__adblock_cosmetic_styles__')` both detected the
-  // blocker and handed the page the sheet to remove.
-  assert.notEqual(hide.id, '__adblock_cosmetic_styles__');
-  assert.notEqual(exception.id, '__adblock_exception_styles__');
-
-  // One token per document: a second module instance is what a second
-  // document's content script gets, and it rolls its own.
-  const other = await import('./cosmetic-engine.js?a-second-document');
-  const otherMounted = installStyleSink(installDom());
-  const otherEngine = new other.CosmeticEngine();
-  otherEngine.init(rules);
-  assert.equal(otherMounted.length, 2);
-  for (const node of otherMounted) {
-    assert.equal(mounted.some((m) => m.id === node.id), false, `"${node.id}" is the same in every document`);
-  }
-
-  for (const { id } of [...mounted, ...otherMounted]) {
-    assert.doesNotMatch(id, /adblock|nullify/i);
-    // Still a usable id: non-empty, and never starting with a digit.
-    assert.match(id, /^[a-z][0-9a-z]*$/);
-  }
+  // Prior code, called like this: two <style> elements in <head>.
+  e.init({ generic: ['.plain-ad'], domainSpecific: ['.site-ad'], exceptions: ['.keep'] });
+  assert.equal(mounted.length, 0);
+  assert.equal(e._proceduralRules.length, 0, 'and a plain selector is no procedural rule either');
+  assert.equal('_injectCSS' in e, false);
+  assert.equal('_injectExceptionCSS' in e, false);
   e.stopObserver();
-  otherEngine.stopObserver();
 });
 
-test('5.10 (didn\'t re-break): re-injection replaces the engine\'s own sheets and keeps their order', () => {
-  const mounted = installStyleSink(installDom());
+test('the engine still honors the exceptions it is handed (didn\'t re-break)', () => {
+  const excepted = domEl({ className: 'keep', matches: (sel) => sel === '.keep', textContent: 'Ad' });
+  const plain = domEl({ textContent: 'Ad' });
+  installDom({ queryResults: { div: [excepted, plain] } });
   const e = engine();
-  e._injectCSS(['.a']);
-  e._injectExceptionCSS(['.keep']);
-  const ids = mounted.map((node) => node.id);
-
-  // The tokens are rolled once and held in module scope, so a re-injection
-  // lands under the same ids instead of stacking a second pair of sheets.
-  e._injectCSS(['.b']);
-  e._injectExceptionCSS(['.keep-too']);
-  assert.equal(mounted.length, 2);
-  assert.deepEqual(mounted.map((node) => node.id), ids);
-  // The hide sheet stays first and the exception sheet last, so it still wins.
-  assert.match(mounted[0].textContent, /^\.b\{display:none!important/);
-  assert.match(mounted[1].textContent, /^\.keep-too\{display:revert!important/);
+  e.init({ generic: [], domainSpecific: ['div:has-text(Ad)', 'span:has-text(Ad)'], exceptions: ['.keep', 'span:has-text(Ad)'] });
+  // An exception that names a rule drops the rule; one that matches an element spares the element.
+  assert.deepEqual(e._proceduralRules.map((rule) => rule.selector), ['div:has-text(Ad)']);
+  assert.equal(e._hideQueue.has(plain), true);
+  assert.equal(e._hideQueue.has(excepted), false);
+  e.stopObserver();
 });
 
 // ---------------------------------------------------------------------------
@@ -1416,7 +1399,7 @@ test('attributeHides: an element the page takes the token off is asked of the ru
   const observers = installObservers();
   const flush = installFlushableRaf();
   const e = new CosmeticEngine({ hideToken: TOKEN });
-  e.init({ generic: [], domainSpecific: ['div:has-text(Sponsored)'], exceptions: [] }, true);
+  e.init({ generic: [], domainSpecific: ['div:has-text(Sponsored)'], exceptions: [] });
   flush();
   assert.equal(node.hasAttribute(TOKEN), true, 'precondition: hidden by the token');
   const [observer] = watchingToken(observers);
@@ -1458,7 +1441,7 @@ test('attributeHides: an ad the page strips the token off is hidden again at the
   const observers = installObservers();
   const flush = installFlushableRaf();
   const e = new CosmeticEngine({ hideToken: TOKEN });
-  e.init({ generic: [], domainSpecific: ['div:has-text(Sponsored)'], exceptions: [] }, true);
+  e.init({ generic: [], domainSpecific: ['div:has-text(Sponsored)'], exceptions: [] });
   flush();
   const [observer] = watchingToken(observers);
   /** The page takes the token off; the rules are asked; the frame is drawn. */
@@ -1532,7 +1515,7 @@ test('attributeHides: the token is not a reason for the engine\'s other observer
   const observers = installObservers();
   const flush = installFlushableRaf();
   const e = new CosmeticEngine({ hideToken: TOKEN });
-  e.init({ generic: [], domainSpecific: ['div:has-text(Ad)', '[data-state]:watch-attr(data-state):has-text(x)'], exceptions: [] }, true);
+  e.init({ generic: [], domainSpecific: ['div:has-text(Ad)', '[data-state]:watch-attr(data-state):has-text(x)'], exceptions: [] });
   flush();
   assert.equal(ad.hasAttribute(TOKEN), true, 'precondition: the rule hid the element by the token');
 

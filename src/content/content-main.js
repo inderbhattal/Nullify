@@ -168,16 +168,18 @@ async function main() {
   const isProceduralRule = (r) => typeof r === 'object' || (typeof r === 'string' && PROC_OP_REGEX.test(r));
   const hasProcedural = finalRules?.generic?.some(isProceduralRule) ||
                        finalRules?.domainSpecific?.some(isProceduralRule);
-  const hasExceptions = finalRules?.exceptions?.length > 0;
-  
-  if (!hasProcedural && !hasExceptions) return;
+
+  // Exceptions alone need no engine. It once injected a sheet for them; all it
+  // does with one now is spare an element that one of its own rules would
+  // hide, and a page without procedural rules has no such rule.
+  if (!hasProcedural) return;
 
   // `attributeHides` — the worker names the attribute whose hide rule it has
   // inserted into this document, and names it only when Chrome has fulfilled
   // that insertion. Without a name the engine hides with an inline style, as
   // before.
   engine = new CosmeticEngine({ hideToken });
-  engine.init(finalRules, true);
+  engine.init(finalRules);
 
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', () => {

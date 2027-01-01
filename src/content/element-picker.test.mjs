@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { NATIVE_FUNCTIONAL_PSEUDO_CLASSES, isProceduralSelector } from '../shared/proc-ops.js';
+import { isPublicSuffix } from '../shared/psl.js';
 
 // element-picker.js reads DOM globals at call time only (its module top level
 // just defines constants), so stubs installed here are in place before any
@@ -96,8 +97,14 @@ globalThis.window.top = globalThis.window; // top frame by default
 const {
   generateSelectors, isShadowOnlySelector, savePickerRule, activatePicker, deactivatePicker,
   generateNetworkCandidates, urlToNetworkPattern, compilerKeepsSelector, compilerKeepsAsCss, looksHashed, selectorScore,
-  candidateLine, escapeHasTextArg,
+  candidateLine, escapeHasTextArg, pickerSuffixes,
 } = await import('./element-picker.js');
+
+// The picker does not carry the public-suffix table: it asks the service
+// worker and keeps the answers (element-picker-suffixes.test.mjs is about the
+// asking, and about the time before an answer). Everything in this file is
+// about what the picker does once it knows, so it is given the table itself.
+pickerSuffixes().answerFrom(isPublicSuffix);
 
 /** Dispatch to whatever the picker registered on `document` for `type`. */
 function fireDocEvent(type, event) {

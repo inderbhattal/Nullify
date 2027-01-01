@@ -1014,7 +1014,7 @@ test('the worker registers the pair and the table runtime under the file names w
 
 test('the worker and the content script know scriptlets by name only', async () => {
   // Importing the registry would put every scriptlet implementation into a
-  // bundle that never runs one — the worker's, or the 136 KB one in every frame.
+  // bundle that never runs one — the worker's, or the one every frame loads.
   for (const entry of ['src/background/service-worker.js', 'src/content/content-main.js']) {
     const files = (await importGraph(entry)).map(({ file }) => file);
     assert.deepEqual(files.filter((file) => file.startsWith('src/scriptlets/')), [], entry);

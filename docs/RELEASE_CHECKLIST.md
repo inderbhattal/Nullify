@@ -703,15 +703,40 @@ node scripts/serve-detectors.mjs   # loopback only; prints each page load's resu
 
 - [ ] `chrome://extensions` inspector shows zero unhandled errors over
       5 minutes of normal browsing.
-- [ ] From the service-worker console, `chrome.runtime.sendMessage(
-      {type:'GET_ERROR_REPORT'})` returns `criticalCount === 0` on a
-      clean install, and `scriptlets.unknown` is empty or small.
+- [ ] From the DevTools console of the options page, `await
+      chrome.runtime.sendMessage({type:'GET_ERROR_REPORT'})` returns
+      `criticalCount === 0` on a clean install, and `scriptlets.unknown` is
+      empty or small. (Not from the service worker's own console: a message
+      is never delivered to the context that sent it, and the worker answers
+      this one to extension pages only.)
 
       There is no options-page diagnostic surface, so this step is
       console-only. `GET_ERROR_REPORT` now aggregates the unknown-scriptlet
       counter and the refused-untrusted-scriptlet counter, neither of which
       any UI displays — worth building a view for, since a coverage
       regression is only observable if somebody looks.
+- [ ] **Early sheet against page reply.** In the same console run
+      `(await chrome.runtime.sendMessage({type:'GET_ERROR_REPORT'})).earlyCss`.
+      Load twenty ordinary pages with iframes in other tabs and run it again
+      within thirty seconds of the last load (the counters start at zero
+      whenever the worker restarts). What the five numbers mean:
+  - `applied` / `notApplied`: how many page replies said the style sheet
+    injected at commit was already in the page, and how many had to carry
+    the sheet themselves. `applied` should far outnumber `notApplied`.
+  - `waited`: replies held because that injection was still out. `gaveUp`:
+    how many of those hit the 250 ms bound. It should be 0; the bound is a
+    guess that no browser run has tested, so write down any other number.
+  - `notHeld`: replies that carried scriptlets and so went out without
+    waiting. Expected only with `docStartScriptlets` on.
+  - A high `notApplied` with a low `notHeld` means replies still beat the
+    commit, and those frames are sent the sheet twice.
+- [ ] **First start after the update.** Update over an installed copy (reload
+      the unpacked extension). The worker rebuilds its cosmetic index once,
+      because the packaged lists' version is now taken from
+      `rules/filter-sources.version.json` and the stored stamp was computed the
+      old way. Restart the worker (chrome://extensions → service worker → stop,
+      then open a page): no second rebuild, and `GET_ERROR_REPORT` shows no
+      new entry.
 
 ## Incognito (separate storage)
 

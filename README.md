@@ -229,6 +229,14 @@ A release carries two compiled things: the **static DNR rulesets** under
 list's cosmetic and scriptlet rules, stamped with the time it was built. Both
 are compiled from the vendored snapshots, so both are as old as the release.
 
+Beside the snapshot the build writes `rules/filter-sources.version.json`, the
+SHA-256 and size of the snapshot. The service worker reads that small record
+to learn whether the packaged lists changed, and so does not have to parse and
+hash 7 MB on every start. The two files must come from the same build (a test
+checks it, locally and in the build workflow): run `npm run build:rules`, never
+copy one of them alone. A package without the record still works; it hashes
+the snapshot as before.
+
 After install the service worker refreshes the nine lists in
 `REMOTE_FILTER_LISTS` over the network and stores the result in IndexedDB.
 **Only the cosmetic and scriptlet halves travel that path.** Network rules are
@@ -333,6 +341,12 @@ git push origin main --follow-tags
 | `npm run build:ext` | Webpack bundle only |
 | `npm run build:wasm` | Build the Rust core with `wasm-pack` into `src/shared/wasm/` |
 | `npm run dev` | Rust core + sample rules, then webpack watch mode |
+| `npm run perf:baseline` | Measure what the extension costs: bundle bytes, Chrome calls and storage reads per frame and per worker start, reply sizes (see `scripts/perf/README.md`) |
+| `npm run perf:diff` | Compare two such runs and print what moved beyond noise |
+
+Counts and bytes from the harness are exact and `tests/perf-budget.test.mjs`
+puts ceilings on them in `npm test`. Its timings are Node timings against test
+stubs: they rank costs, they are not what Chrome pays.
 
 ## Filter Syntax Support
 

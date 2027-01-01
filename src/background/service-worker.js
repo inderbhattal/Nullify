@@ -67,7 +67,7 @@ import {
   getStorageBulk,
   getStorageBulkOrEmpty,
   getStorageOrDefault,
-  setStorage,
+  setStorage as writeStorage,
   StorageKeys,
   StorageReadError,
 } from '../shared/storage.js';
@@ -226,6 +226,101 @@ const trackerKeywordsCsv = [
 
 // ---- Memory Cache (High Performance) ----
 let cachedSettings = null;
+
+// ── The worker's own copy of three storage keys ──────────────────────────
+// GET_INIT_DATA read `settings` and the user's scriptlet rules from
+// chrome.storage.local for every frame of every page, and the user's cosmetic
+// rules for every first visit: storage round-trips each reply waited for, to
+// fetch values nothing but this worker writes. `storedOrDefault` answers from
+// the copy kept here instead.
+//
+// A copy is right for as long as every write replaces it, and that is not left
+// to each call site: `setStorage` below is the only way this file writes
+// storage, and no other file writes it at all
+// (tests/sw-harness/sw-stored-copies.test.mjs fails when that stops being
+// true). There is deliberately no `chrome.storage.onChanged` listener doing
+// this job: it would be handed the old and the new value of every write the
+// worker makes, the per-page statistics and the 200 KB filter among them.
+const MEMORY_BACKED_KEYS = new Set([
+  StorageKeys.SETTINGS,
+  StorageKeys.USER_SCRIPTLET_RULES,
+  StorageKeys.USER_COSMETIC_RULES,
+]);
+// key -> the value as storage holds it (null when the key is not stored). A
+// key that is missing here is one the worker does not know the value of.
+const storedCopies = new Map();
+
+/**
+ * Write one key to chrome.storage.local, and replace the worker's copy of it.
+ * Every storage write in this file goes through here.
+ *
+ * The copy is taken before the write goes out and put in place once it has
+ * landed. Taken before, because storage takes the value when it is handed
+ * over: a caller that changes its object while the write is out changes
+ * neither. Put in place after, because a write that is refused (quota) leaves
+ * storage as it was, and then the copy as well.
+ */
+function setStorage(key, value) {
+  // A key without a copy goes straight to the writer: the writer's own
+  // promise, settled when it always was. An async function around every write
+  // puts one more step between each write and whatever its caller does next,
+  // and that is enough to swap two Chrome calls whose order is pinned.
+  if (!MEMORY_BACKED_KEYS.has(key)) return writeStorage(key, value);
+  return writeAndKeepCopy(key, value);
+}
+
+async function writeAndKeepCopy(key, value) {
+  const copy = storableCopy(value);
+  await writeStorage(key, value);
+  if (copy) storedCopies.set(key, copy.value);
+  else storedCopies.delete(key);
+}
+
+/**
+ * What storage will hold for `value`, as `{ value }`: what a read would
+ * return, not the caller's object. Null when that cannot be said here, which
+ * is `undefined` (storage does not write it at all) and anything JSON cannot
+ * carry. The worker then has no copy, and asks storage.
+ */
+function storableCopy(value) {
+  try {
+    return { value: JSON.parse(JSON.stringify(value)) };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Take a value that a storage read returned for a copy the worker does not
+ * have yet. A copy it has is never replaced by a read: the worker is the only
+ * writer, so its copy is the latest write, and a read can be answered after a
+ * write that was made later than it.
+ */
+function noteStoredValueRead(key, value) {
+  if (MEMORY_BACKED_KEYS.has(key) && !storedCopies.has(key)) storedCopies.set(key, value ?? null);
+}
+
+/**
+ * `getStorageOrDefault(key, fallback)` for a key in MEMORY_BACKED_KEYS,
+ * answered from the worker's copy.
+ *
+ * Without a copy (the start-up read failed, or a caller got here before it was
+ * answered) storage is asked, as it always was. That read is lenient for the
+ * caller, which gets `fallback` when it fails, and strict for the copy: only a
+ * value storage actually returned is kept, so a failed read is asked again.
+ *
+ * What is returned is the copy itself. Callers read it; none may change it.
+ */
+async function storedOrDefault(key, fallback = null) {
+  if (storedCopies.has(key)) return storedCopies.get(key) ?? fallback;
+  try {
+    noteStoredValueRead(key, await getStorage(key));
+  } catch (err) {
+    if (err instanceof StorageReadError) return fallback;
+    throw err;
+  }
+  return storedCopies.get(key) ?? fallback;
+}
 let cachedAllowlist = new Set();
 let cachedGenericCss = null;
 let cachedGenericProceduralRules = [];
@@ -2298,6 +2393,10 @@ async function refreshMemoryCache() {
       // never enabled `docStartScriptlets` learns "nothing is registered"
       // without a Chrome call of its own.
       StorageKeys.DOC_START_REGISTERED,
+      // The user's rules, which the page path answers from memory
+      // (`storedOrDefault`): two more keys here, and no read per frame.
+      StorageKeys.USER_SCRIPTLET_RULES,
+      StorageKeys.USER_COSMETIC_RULES,
     ]);
   } catch (err) {
     if (!(err instanceof StorageReadError)) throw err;
@@ -2314,6 +2413,7 @@ async function refreshMemoryCache() {
   }
 
   cachedSettings = data[StorageKeys.SETTINGS];
+  for (const key of MEMORY_BACKED_KEYS) noteStoredValueRead(key, data[key]);
   // Lenient by construction: an absent or malformed value is the defaults,
   // and the failed-read branch above leaves the previous cache in place.
   cachedFeatureFlags = normalizeFeatureFlags(data[StorageKeys.FEATURE_FLAGS]);
@@ -5720,7 +5820,7 @@ async function handleMessage(message, sender) {
       const hostname = resolveRequestHostname(sender, payload?.hostname);
       const [isAllowed, settings, cosmeticBundle, scriptletRules] = await Promise.all([
         isHostnameAllowedCached(hostname),
-        getStorageOrDefault(StorageKeys.SETTINGS, {}),
+        storedOrDefault(StorageKeys.SETTINGS, {}),
         getCosmeticBundleForPage(hostname),
         getScriptletRulesForPage(hostname),
       ]);
@@ -6042,7 +6142,7 @@ async function handleMessage(message, sender) {
       const hostname = resolveRequestHostname(sender, payload?.hostname);
       const [isAllowed, settings, scriptletRules] = await Promise.all([
         isHostnameAllowedCached(hostname),
-        getStorageOrDefault(StorageKeys.SETTINGS, {}),
+        storedOrDefault(StorageKeys.SETTINGS, {}),
         getScriptletRulesForPage(hostname),
       ]);
       if (isAllowed) return { ok: false };
@@ -6229,7 +6329,7 @@ async function getCosmeticBundleForPage(hostname) {
       }
     }
 
-    const userRules = await getStorageOrDefault(StorageKeys.USER_COSMETIC_RULES, {});
+    const userRules = await storedOrDefault(StorageKeys.USER_COSMETIC_RULES, {});
     const userGeneric = userRules.generic || [];
     const userExceptions = new Set([...(userRules.genericExceptions || []), ...domainExceptions]);
     const userDomainSelectors = [];
@@ -6390,7 +6490,7 @@ function filterHoldsScriptletKeyFor(hostname) {
 }
 
 async function getScriptletRulesForPage(hostname) {
-  const userScriptlets = await getStorageOrDefault(StorageKeys.USER_SCRIPTLET_RULES, []);
+  const userScriptlets = await storedOrDefault(StorageKeys.USER_SCRIPTLET_RULES, []);
   // §5.25 — the trust gate runs here, before a single spec can be handed to
   // `injectScriptlets`. User filters can never invoke a trust-gated scriptlet,
   // whichever path wrote them (the options textarea or the element picker's
@@ -6652,6 +6752,9 @@ export const __testHooks = {
   disallowSite,
   addAllowlistDomains,
   refreshMemoryCache,
+  setStorage,
+  storedOrDefault,
+  storedCopies,
   isAllowlistCacheTrusted: () => allowlistCacheTrusted,
   isHostnameAllowedCached,
   allowlistCoversHostname,

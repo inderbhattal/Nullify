@@ -115,7 +115,10 @@ const CALLS_AT_STARTUP = [
   // carries one more key, `docStartRegistered`, so that a worker learns
   // "nothing of ours is registered" without a call of its own. Same call,
   // same position; no call was added.
-  'storage.get ["settings","allowlist","genericCss","genericProceduralRules","genericExceptionProne","genericCosmeticExcludedDomains","featureFlags","docStartRegistered"]',
+  // Moved again, on purpose, with the worker's own copies of storage: the same
+  // read carries `userScriptletRules` and `userCosmeticRules` as well, which
+  // is what takes the three reads out of every page load below.
+  'storage.get ["settings","allowlist","genericCss","genericProceduralRules","genericExceptionProne","genericCosmeticExcludedDomains","featureFlags","docStartRegistered","userScriptletRules","userCosmeticRules"]',
   'dnr.getDynamicRules',
   'scripting.getRegisteredContentScripts ["nullify-youtube-shield"]',
   'scripting.registerContentScripts ["nullify-youtube-shield"]',
@@ -141,11 +144,14 @@ const CALLS_AT_STARTUP = [
   'dnr.getDynamicRules',
   'dnr.updateDynamicRules',
 ];
+// Re-recorded on purpose. Three reads stood here, between the message and the
+// first injection: `storage.get ["settings"]`, `storage.get
+// ["userScriptletRules"]` and, for a hostname's first page,
+// `storage.get ["userCosmeticRules"]`. The worker answers all three from its
+// own copy now (tests/sw-harness/sw-stored-copies.test.mjs); nothing was added
+// and no other call moved.
 const CALLS_FOR_ONE_PAGE = [
   'runtime.sendMessage',
-  'storage.get ["settings"]',
-  'storage.get ["userScriptletRules"]',
-  'storage.get ["userCosmeticRules"]',
   'scripting.executeScript func',
   'scripting.executeScript func',
   'scripting.executeScript files:scriptlets-world.js',

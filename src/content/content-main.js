@@ -186,9 +186,11 @@ main().catch((err) => {
   // Report and keep going — the page must never break because of us.
   console.error('[Nullify] content script init failed:', err);
   try {
-    chrome.runtime.sendMessage({
+    // The promise needs a handler of its own: a worker that cannot be reached
+    // rejects it after this `try` has returned.
+    Promise.resolve(chrome.runtime.sendMessage({
       type: 'REPORT_CONTENT_ERROR',
       payload: { hostname, message: err?.message || String(err) },
-    });
-  } catch { /* SW asleep or context invalidated */ }
+    })).catch(() => { /* SW asleep */ });
+  } catch { /* context invalidated: thrown at the call */ }
 });

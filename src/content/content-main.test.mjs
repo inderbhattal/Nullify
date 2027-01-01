@@ -209,6 +209,60 @@ test('a healthy init response is not mistaken for an error (§4.11 didn\'t re-br
 });
 
 // ---------------------------------------------------------------------------
+// The error report itself can fail, in two ways.
+// ---------------------------------------------------------------------------
+
+/** Run `body` and return every promise rejection nothing handled meanwhile. */
+async function unhandledRejectionsDuring(body) {
+  const seen = [];
+  const onUnhandled = (reason) => { seen.push(reason); };
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    await body();
+    // An unhandled rejection is announced after the microtask queue drains.
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+  }
+  return seen.map((reason) => reason?.message ?? String(reason));
+}
+
+test('a report the worker never receives is not left as an unhandled rejection', async () => {
+  // `chrome.runtime.sendMessage` returns a promise. The `try` around the
+  // report catches only a throw at the call; a worker that cannot be reached
+  // rejects after that `try` has returned, and nothing was holding the promise.
+  const unhandled = await unhandledRejectionsDuring(async () => {
+    const env = makeEnv({
+      hostname: 'example.test',
+      sendMessage: (msg) => (msg.type === 'GET_INIT_DATA'
+        ? Promise.resolve({ error: 'init failed' })
+        : Promise.reject(new Error('Could not establish connection. Receiving end does not exist.'))),
+    });
+    await run(env);
+  });
+  assert.deepEqual(unhandled, []);
+});
+
+test('a report that throws at the call is still swallowed (didn\'t re-break)', async () => {
+  // An invalidated extension context throws synchronously.
+  let reports = 0;
+  const unhandled = await unhandledRejectionsDuring(async () => {
+    const env = makeEnv({
+      hostname: 'example.test',
+      sendMessage: (msg) => {
+        if (msg.type === 'GET_INIT_DATA') return Promise.resolve({ error: 'init failed' });
+        reports += 1;
+        throw new Error('Extension context invalidated.');
+      },
+    });
+    await run(env);
+  });
+  assert.equal(reports, 1, 'the report was attempted');
+  assert.deepEqual(unhandled, []);
+});
+
+// ---------------------------------------------------------------------------
 // §4.13 — the WASM URL attribute publishes the extension ID.
 // ---------------------------------------------------------------------------
 

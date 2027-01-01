@@ -88,6 +88,23 @@ nullify/
 └── dist/                           # Webpack output (bundled JS/CSS)
 ```
 
+**Who carries the public-suffix table.** `src/shared/psl.js` (84 KB of source)
+is built into the service worker's bundle only. The content script, the popup
+and the options page name hosts with `src/shared/hostname-core.js`, which
+needs no table, and ask the worker for the table's answers with one
+`ARE_PUBLIC_SUFFIXES` message (`src/shared/suffix-answers.js`): at most 1,000
+hosts a message, and a name over 253 characters is never asked about.
+`dist/content.js`, loaded in every frame of every site, is 55 KB instead of
+138 KB; the popup is 6 KB instead of 90 KB. Importing `src/shared/hostname.js`
+into any of the three brings the table back whole, and
+`tests/bundle-contents.test.mjs` fails when that happens. The element picker
+asks as it is opened and as an element is picked. If the worker has not
+answered within 250 ms the dialog opens on the narrower rule (the `www.` label
+stays in the scope) and is drawn again when the answer arrives; the worker
+still decides what is saved. The picker itself is still part of the content
+script (32 KB of the 55); loading it only when it is opened is not in this
+release.
+
 ## How It Works
 
 ### Network Blocking (declarativeNetRequest)

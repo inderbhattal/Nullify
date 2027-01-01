@@ -750,6 +750,28 @@ node scripts/serve-detectors.mjs   # loopback only; prints each page load's resu
       as `example.com##.ad`, or a page URL) imports nothing and lists that
       line; `example.com` is never added from it.
 
+- [ ] **Site names without the table in the page.** Popup on
+      `https://www.wikipedia.org/`: the site bar shows `wikipedia.org`, never
+      stays on "Loading...", and Pause/Resume works. On `https://www.gov.uk/`
+      it shows `www.gov.uk` (`gov.uk` is a public suffix).
+- [ ] Options → Allowlist: `www.example.com` is listed as `example.com`;
+      `www.gov.uk` as `www.gov.uk`; `co.uk` is refused with a reason. An
+      import file with those three lines gives the same, with the right
+      "added" count.
+- [ ] **A pick after the worker has gone idle.** Stop the worker at
+      `chrome://serviceworker-internals` (or wait 40 s), open the picker from
+      the popup and click an element at once. The dialog opens within a
+      quarter of a second. On a `www.` site the preview may read
+      `www.example.com##…` for a moment and then `example.com##…`; the row
+      that was ticked and anything typed stay. Create saves the line that is
+      showing. Note how often the longer name is seen: it says how long a
+      worker start takes here.
+- [ ] The same on an image served from `s3.amazonaws.com`: once the answer is
+      in, no `||s3.amazonaws.com…` row is offered, and Create is never a
+      dead button.
+- [ ] `dist/content.js` is about 55 KB, and searching it for `hokkaido`
+      finds nothing.
+
 ## Diagnostics
 
 - [ ] `chrome://extensions` inspector shows zero unhandled errors over

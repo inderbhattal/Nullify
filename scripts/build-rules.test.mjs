@@ -1224,6 +1224,51 @@ test('files are cut so that a joined redirect stays with its block', () => {
   assert.deepEqual(orderRulesForSharding([blockRule, redirectRule, allow, lastBlock]), [allow, blockRule, redirectRule, lastBlock]);
 });
 
+test('files are cut so that everything one filter compiles to stays together', () => {
+  // A `$redirect=` filter can be several rules: one per target, a block for
+  // a navigation, and a block for each site an exception withholds the
+  // stand-in on. Cut between them, and a file that ships alone — the first
+  // shard of a large list, or as many as the rule budget allows — serves the
+  // stand-in on the very site the lists said it breaks.
+  const filters = parseFilterList([
+    '||a.example^',
+    '||b.example^',
+    '||cdn.example/trace$xhr,redirect=noop.txt',
+    '||c.example^',
+    '||d.example^',
+  ].join('\n'));
+  const unbreak = parseFilterList('@@||cdn.example/trace$xhr,redirect-rule,domain=site.example');
+  const redirectExceptions = resolveRedirectExceptions([filters, unbreak]);
+  const { dnrRules, tied } = buildDNRRules(filters.networkRules, { redirectExceptions });
+  assert.deepEqual(dnrRules.map((r) => [r.action.type, r.priority]), [
+    ['block', DNR_PRIORITY.BLOCK], ['block', DNR_PRIORITY.BLOCK],
+    ['redirect', DNR_PRIORITY.REDIRECT], ['block', DNR_PRIORITY.REDIRECT],
+    ['block', DNR_PRIORITY.BLOCK], ['block', DNR_PRIORITY.BLOCK],
+  ]);
+  assert.deepEqual(dnrRules.map((r) => tied.has(r)), [false, false, false, true, false, false],
+    'the block that withholds the stand-in is tied to the redirect before it');
+
+  // Three to a file would end the first file on the redirect.
+  const { shards } = sliceIntoShards(orderRulesForSharding(dnrRules), 2, 3, tied);
+  assert.deepEqual(shards.map((shard) => shard.map((r) => r.action.type)), [
+    ['block', 'block'],
+    ['redirect', 'block', 'block'],
+  ]);
+  assert.deepEqual(shards[1][1].condition.initiatorDomains, ['site.example']);
+
+  // The same for a filter that is one rule per target, and one that also blocks a navigation.
+  const twoTargets = buildDNRRules([parseLine('||cdn.example/lib.js$script,xhr,redirect=noopjs')]);
+  assert.deepEqual(twoTargets.dnrRules.map((r) => twoTargets.tied.has(r)), [false, true]);
+  const withNavigation = buildDNRRules([parseLine('||cdn.example^$doc,frame,redirect=noop.html')]);
+  assert.deepEqual(withNavigation.dnrRules.map((r) => withNavigation.tied.has(r)), [false, true]);
+
+  // A filter that is one rule ties nothing, and a duplicate that was dropped
+  // is not what the next rule is tied to.
+  const plain = buildDNRRules([parseLine('||a.example^'), parseLine('||a.example^'), parseLine('||b.example^')]);
+  assert.equal(plain.dnrRules.length, 2);
+  assert.equal(plain.tied.size, 0);
+});
+
 test('the vendored lists: every joined redirect-rule sits in one file with a block that covers it', () => {
   const shipped = FILTER_LISTS.map((list) => ({
     id: list.id,
@@ -1241,7 +1286,10 @@ test('the vendored lists: every joined redirect-rule sits in one file with a blo
   join.skipped, 'and every skipped one is in its list\'s log');
 
   const subsetOf = (inner, outer) => !outer || (inner ?? []).length > 0 && inner.every((x) => outer.includes(x));
+  const plainBlock = (rule) => rule.action.type === 'block'
+    && (rule.priority === DNR_PRIORITY.BLOCK || rule.priority === DNR_PRIORITY.IMPORTANT_BLOCK);
   let tiedRules = 0;
+  let ownRules = 0;
   for (const entry of shipped) {
     const config = LIST_CONFIG[entry.id] || { parts: 1 };
     const { dnrRules, tied } = buildDNRRules(entry.networkRules, { joinedRedirects: join.joined });
@@ -1250,9 +1298,17 @@ test('the vendored lists: every joined redirect-rule sits in one file with a blo
       let anchor = null;
       for (const rule of shard) {
         if (!tied.has(rule)) { anchor = rule; continue; }
-        tiedRules += 1;
         const where = `${entry.id}: ${rule.condition.urlFilter}`;
-        assert.ok(anchor, `${where} opens a file, cut off from its block`);
+        assert.ok(anchor, `${where} opens a file, cut off from the rule it belongs with`);
+        if (!plainBlock(anchor)) {
+          // The rest of one `$redirect=` filter's own rules: another target
+          // at the same priority, or a block (see the test above).
+          ownRules += 1;
+          assert.equal(anchor.action.type, 'redirect', `${where} is tied to neither a block nor its own filter`);
+          assert.ok(rule.action.type === 'block' || rule.priority === anchor.priority, where);
+          continue;
+        }
+        tiedRules += 1;
         // Enabled together, one band apart, and never wider than the block.
         assert.equal(anchor.action.type, 'block', where);
         assert.equal(rule.action.type, 'redirect', where);
@@ -1278,6 +1334,7 @@ test('the vendored lists: every joined redirect-rule sits in one file with a blo
   assert.ok(totals.emitted >= 30, `emitted ${totals.emitted} of ${candidates}`);
   assert.ok(candidates - totals.emitted >= 20, `left skipped: ${candidates - totals.emitted} of ${candidates}`);
   assert.ok(tiedRules >= totals.emitted, 'each emitted filter added at least one rule');
+  assert.ok(ownRules >= 50, `rules kept with the first rule of their own filter: ${ownRules}`);
 
   // The site-wide form is untouched by this: still skipped at parse time.
   const siteWide = shipped.flatMap((entry) => entry.parsed.skippedRecords)

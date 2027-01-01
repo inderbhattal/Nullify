@@ -2401,11 +2401,16 @@ function orderRulesForSharding(dnrRules) {
  * Convert parsed network rules to DNR rules, deduplicate, and return.
  * Populates `droppedRecords` with every rejection + dedup drop.
  *
+ * Returned with them is `tied`: the rules that must stay in the same file as
+ * the rule before them (`sliceIntoShards`). One filter can be several rules
+ * — a `$redirect=` has one per target, and a block wherever an exception
+ * withholds it — and every one after the first is tied, because a file that
+ * ships without the others would apply half a filter.
+ *
  * `conversionOptions.joinedRedirects` (see `resolveRedirectRuleCandidates`)
  * maps a parsed block rule to the `$redirect-rule=` filters that stand on
  * it. Their rules are emitted directly after the block's own — and only if
- * the block did become a rule here — and are returned in `tied`: rules that
- * must stay in the same file as the rule before them (`sliceIntoShards`).
+ * the block did become a rule here — and are tied as well.
  * A tied rule is deduplicated against the others behind the same block and
  * against nothing else: a look-alike elsewhere in the list may end up in a
  * different file, and each has to be present where its own file is enabled.
@@ -2465,6 +2470,10 @@ function buildDNRRules(networkRules, conversionOptions = {}) {
   try {
     for (const parsed of networkRules) {
       const own = emit(parsed).kept;
+      // Whatever else one filter compiled to stays in the file of its first
+      // rule: the second target of a `$redirect=`, and above all the blocks
+      // that withhold it where a `@@…$redirect-rule` exception applies.
+      for (let i = 1; i < own.length; i++) tied.add(own[i]);
       const standingOn = joinedRedirects?.get(parsed);
       // A block that was dropped, or was a duplicate of one emitted earlier
       // (possibly into an earlier file), is not here to stand on. The twin

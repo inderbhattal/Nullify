@@ -286,7 +286,8 @@ test('a first mutation between the table and the relay costs the early run, neve
 
 test('a prepared window, even one the page hides from its own world: everything runs once, through the worker', async () => {
   // The opener is same-origin. In the page's own world `opener` has been
-  // overwritten, so the boot there sees a clean top window; the relay and the
+  // redefined as a property (which is not a disowning: see the last test of
+  // this file), so the boot there sees a clean top window; the relay and the
   // tables live in worlds the page cannot write to and see the opener as it is.
   // A listener the opener left on the fixed name cancels whatever is said.
   const around = ({ main, user, isolated, page }) => {
@@ -339,5 +340,40 @@ test('a frame: no party says a word, and the worker runs everything once', async
       assert.equal(page.dispatched.length, 0, `something was said in a frame: ${where}`);
       assert.deepEqual(page.listenedTypes(), [], where);
     }
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Not an invariant: the limit of the design, stated
+// ---------------------------------------------------------------------------
+
+test('the limit: an opener that prepared the window and then disowned it is seen by nobody, and can take the delivery', async () => {
+  // `opener = null` is a real disowning: it reads null in every world. If the
+  // browser kept the prepared Window, a listener the opener left on the fixed
+  // name is first on the document, and nothing tells the parties so
+  // (src/shared/left-to-worker.js). This test does not defend that outcome. It
+  // pins what happens, so that the day the path can tell such a window apart,
+  // the change shows here.
+  const around = ({ main, user, isolated, page }) => {
+    for (const world of [main, user, isolated]) {
+      world.top = world;
+      world.parent = world;
+      world.opener = null;
+    }
+    EventTarget.prototype.addEventListener.call(page.doc, GREETING, (event) => {
+      const said = String(event.detail);
+      if (said.startsWith('b:')) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      EventTarget.prototype.addEventListener.call(page.doc, said.slice(2), (delivery) => {
+        delivery.preventDefault();
+        delivery.stopImmediatePropagation();
+      });
+    });
+  };
+  const { counts, taken } = await play({ order: ['B', 'R'], around });
+  assert.equal(taken, true, 'the relay is told its delivery was taken, and asks for no fallback');
+  for (const spec of FULL) {
+    assert.equal(counts.get(label(spec)) || 0, 0, `${label(spec)} ran, so the limit is not what it was`);
   }
 });

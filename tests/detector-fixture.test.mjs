@@ -58,6 +58,9 @@ import {
   probeHandoverAnswer,
   probeWindowReuse,
   REUSE_FRAME,
+  runPopupReuse,
+  POPUP_PAGE,
+  POPUP_KEY,
   probeOpenerReach,
   REACH_WATCHER,
   REACH_MARKS,
@@ -837,6 +840,126 @@ test('window-reuse: skipped where the page\'s policy refuses the frame, or there
 
   const none = await probeWindowReuse(fakePage({ blocker: false }));
   assert.equal(none.status, 'skipped', 'the stand-in page of this suite has no frames');
+});
+
+// ---------------------------------------------------------------------------
+// window-reuse, the pop-up variant: prepared, disowned, then loaded
+// ---------------------------------------------------------------------------
+
+/**
+ * A window as `window.open('')` hands it to the page that opened it: a handle
+ * that stays the same object while the document behind it changes. A browser
+ * that `keepsWindow` loads the next document into the same Window; another
+ * gives it a fresh one. The loaded document runs popup.html's own script.
+ */
+function fakePopup({ keepsWindow, loads = true, disowns = true }) {
+  const fresh = (opener) => ({ Array: { prototype: {} }, opener, listeners: [], closed: false });
+  let inner = fresh({ location: { href: 'http://detectors.localhost:8787/' } });
+  const navigations = [];
+  const handle = new Proxy({}, {
+    get(_, key) {
+      if (key === 'addEventListener') return (type, fn) => { inner.listeners.push([type, fn]); };
+      if (key === 'close') return () => { inner.closed = true; };
+      if (key === 'navigations') return navigations;
+      if (key === 'isClosed') return inner.closed;
+      return inner[key];
+    },
+    set(_, key, value) {
+      if (key === 'opener') {
+        inner.opener = value === null && disowns ? null : inner.opener;
+        return true;
+      }
+      if (key !== 'location') {
+        inner[key] = value;
+        return true;
+      }
+      navigations.push(String(value));
+      if (!loads) return true;
+      if (!keepsWindow) inner = fresh(inner.opener);
+      // popup.html, as its first script:
+      const report = {
+        windowProperty: inner.__probePopupReuse === 1,
+        intrinsic: inner.Array.prototype.__probePopupReuse === 1,
+        openerNull: inner.opener === null,
+      };
+      for (const [type, fn] of inner.listeners) if (type === 'probe-popup-reuse') fn();
+      inner.__probePopupReport = report;
+      return true;
+    },
+  });
+  return handle;
+}
+const quick = () => Promise.resolve();
+
+test('window-reuse, pop-up: a browser that keeps a disowned pop-up\'s Window is found out', async () => {
+  const popup = fakePopup({ keepsWindow: true });
+  const opened = [];
+  const outcome = await runPopupReuse({ win: { open: (...args) => { opened.push(args); return popup; } }, sleep: quick });
+  assert.deepEqual(outcome, { kept: { windowProperty: true, intrinsic: true, listener: true }, openerNull: true });
+  assert.equal(opened[0][0], '', 'an empty window: its first document is the opener\'s to write to');
+  assert.ok(popup.navigations[0].startsWith(POPUP_PAGE + '?probe='), 'then a same-origin document of the fixture\'s own');
+  assert.equal(popup.isClosed, true, 'the window is closed again');
+});
+
+test('window-reuse, pop-up: a fresh Window, a disown that did not take, a blocked pop-up and a silent one are each told apart', async () => {
+  const fresh = await runPopupReuse({ win: { open: () => fakePopup({ keepsWindow: false }) }, sleep: quick });
+  assert.deepEqual(fresh, { kept: { windowProperty: false, intrinsic: false, listener: false }, openerNull: true });
+
+  const stillOwned = await runPopupReuse({ win: { open: () => fakePopup({ keepsWindow: true, disowns: false }) }, sleep: quick });
+  assert.equal(stillOwned.openerNull, false);
+
+  assert.match((await runPopupReuse({ win: { open: () => null }, sleep: quick })).error, /blocked/);
+  assert.match((await runPopupReuse({ win: { open: () => fakePopup({ keepsWindow: true, loads: false }) }, sleep: quick })).error, /did not load/);
+});
+
+/** The frame variant skipped (this stand-in has no frames), and whatever the click left behind. */
+async function reuseAfterClick(outcome) {
+  const page = fakePage({ blocker: false });
+  const removed = [];
+  page.win.sessionStorage = {
+    getItem: (key) => (key === POPUP_KEY && outcome !== undefined ? JSON.stringify(outcome) : null),
+    removeItem: (key) => { removed.push(key); },
+  };
+  return { probe: await probeWindowReuse(page), removed };
+}
+
+test('window-reuse: the pop-up variant\'s outcome is part of the line, once', async () => {
+  const kept = await reuseAfterClick({ kept: { windowProperty: true, intrinsic: true, listener: false }, openerNull: true });
+  assert.equal(kept.probe.status, 'info', 'a fact about the browser, even where the frame variant could not run');
+  assert.match(kept.probe.summary, /disowned pop-up kept its Window.*windowProperty, intrinsic survived/);
+  assert.match(kept.probe.summary, /opener reads null/);
+  assert.deepEqual(kept.probe.details.popup, { kept: { windowProperty: true, intrinsic: true, listener: false }, openerNull: true });
+  assert.deepEqual(kept.removed, [POPUP_KEY], 'shown for the one load after the click');
+
+  const fresh = await reuseAfterClick({ kept: { windowProperty: false, intrinsic: false, listener: false }, openerNull: true });
+  assert.equal(fresh.probe.status, 'info');
+  assert.match(fresh.probe.summary, /pop-up.*fresh Window/);
+
+  const visible = await reuseAfterClick({ kept: { windowProperty: true, intrinsic: false, listener: false }, openerNull: false });
+  assert.match(visible.probe.summary, /opener can still be read/);
+
+  const failed = await reuseAfterClick({ error: 'the pop-up was blocked: allow it and click again' });
+  assert.equal(failed.probe.status, 'skipped');
+  assert.match(failed.probe.summary, /blocked/);
+
+  const notAsked = await reuseAfterClick(undefined);
+  assert.equal(notAsked.probe.status, 'skipped');
+  assert.match(notAsked.probe.summary, /Prepare a pop-up/);
+  assert.equal(notAsked.probe.details.popup, null);
+});
+
+test('window-reuse, pop-up: the document it loads is served, loads nothing, and shares every name with the page', () => {
+  const popup = read(POPUP_PAGE);
+  assert.deepEqual(resolveRequestPath('/' + POPUP_PAGE), { variant: 'plain', rel: POPUP_PAGE, needsSlash: false });
+  assert.doesNotMatch(popup, /\bfetch\(|XMLHttpRequest|\bimport\b|src=|=>|\bconst\b|\blet\b/, 'plain ES5, and nothing but its own script');
+  const probes = read('probes.mjs');
+  for (const name of ['__probePopupReuse', 'probe-popup-reuse', '__probePopupReport']) {
+    assert.ok(popup.includes(name), `the pop-up document never uses ${name}`);
+    assert.ok(probes.includes(name), `probes.mjs never uses ${name}`);
+  }
+  assert.match(popup, /window\.opener === null/, 'it says whether it was disowned, as its own world sees it');
+  assert.match(read('index.html'), /<button id="prepare-popup" type="button">/);
+  assert.ok(read('main.mjs').includes('runPopupReuse'), 'the button runs the variant');
 });
 
 // ---------------------------------------------------------------------------

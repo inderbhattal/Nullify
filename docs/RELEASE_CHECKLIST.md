@@ -266,7 +266,13 @@ node scripts/serve-detectors.mjs   # loopback only; prints each page load's resu
         path whatever the line says (next step). It is evidence for the
         release that looks at frames again: if anything "survived", a
         page can prepare a same-origin frame before a `document_start`
-        script runs in it.
+        script runs in it. The line has a second half that is about this
+        release: click "Prepare a pop-up" on `/` (allow the pop-up). The
+        page opens an empty window, writes to it, sets its `opener` to
+        null and loads a document into it; after the reload the line says
+        whether that pop-up kept what was written and whether its opener
+        read null. Record it. The step "A pop-up that was prepared and
+        disowned" below says what each outcome means for the flag.
       - `opener-reach` — not about Nullify either, and not automatic:
         on `/`, click "Watch a reload" and allow the pop-up. A second
         window reloads the page and watches the new document arrive; the
@@ -299,32 +305,58 @@ node scripts/serve-detectors.mjs   # loopback only; prints each page load's resu
         The key is there too. DevTools → Sources → Page shows no
         `scriptlets-main.js` and no `scriptlet-relay.js` under either
         frame: no relay, no boot and no table runs in a frame at all.
-  - [ ] A window that was opened, with the page hiding its opener. A
-        top-level window whose opener is of its own origin could have been
-        prepared by it, so it is left to the worker as a frame is. The relay
-        (isolated world) and the tables (user-script world) are the ones
-        that decide; the boot's own check in the page's world is a second
-        line. That rests on a claim nothing here has run: that a page's
-        assignment to `opener` lands in its own world only, so those two
-        worlds still see `top` and `opener` as the browser made them. If
-        it is false, an opener can hide itself from all three, answer the
-        relay's greeting in the boot's place and take the delivery: the
-        window then runs no scriptlet at all, and no fallback is asked for.
-        Check it: in the fixture's page console (allow the pop-up),
-        `const w = window.open(''); w.opener = null; w.location = location.href;`
-        The window is prepared before it loads and says it has no opener.
-        It must still be served by the worker: `'__nullifyBootKey' in window`
-        is `true` in its console and every trap is named. If the key is
-        missing there, the relay took the page's word for where it sits:
-        that is a release blocker for the flag. The window is not served
-        later than without the flag either: its content script tells the
-        worker in its first message that no relay will take a hand-over
-        there, so the worker injects at once. Compare the worst "+N ms" of
-        its `head-script-race` with the flag-off figure for the same
-        window: it should not be the larger one. Then
+  - [ ] A window that was opened. A top-level window whose opener is of
+        its own origin could have been prepared by it, so it is left to the
+        worker as a frame is. The relay (isolated world) and the tables
+        (user-script world) are the ones that decide; the bundle's own
+        check in the page's world is a second line. In the fixture's page
+        console (allow the pop-up): `window.open(location.href)`. In the
+        new window's console `'__nullifyBootKey' in window` is `true` and
+        every trap is named. It is not served later than without the flag
+        either: its content script tells the worker in its first message
+        that no relay will take a hand-over there, so the worker injects
+        at once. Compare the worst "+N ms" of its `head-script-race` with
+        the flag-off figure for the same window: it should not be the
+        larger one. Then
         `window.open(location.href, '_blank', 'noopener')`: that window has
         no opener, is served through the channel, and its `new-globals` is
         `pass`.
+  - [ ] A pop-up that was prepared and disowned: the other side of the
+        limit in the step "A window that only holds a handle", and like
+        it not a check that can fail. `opener` is all a top-level window
+        has to show that another window made it, and the window that made
+        it can erase that: `const w = window.open(''); w.opener = null;`
+        is a real disowning, and `opener` then reads null in every world,
+        the relay's included. (An earlier version of this checklist
+        expected the relay to see through it. It cannot.) What matters is
+        what Chrome does with the Window the opener wrote to before it
+        loaded a page into it. The probe's pop-up reads its own `opener` in
+        the page's world only, so check the other world by hand once: in
+        the fixture's page console run
+        `const w = window.open(''); w.opener = null; w.location = location.href;`
+        and in the new window's console switch the context from "top" to
+        Nullify's content script: `window.opener` is `null` there as well.
+        If it is not, the relay still sees the opener and this limit does
+        not arise; note the version. Then read the second half of the
+        `window-reuse` line:
+      - "started with a fresh Window": what an opener writes to an empty
+        pop-up does not survive the load. A disowned pop-up is then an
+        ordinary fresh window, and serving it through the channel is
+        right. Nothing follows for the flag.
+      - "kept its Window … and its opener reads null": a page can hand the
+        relay, the tables and the boot a window whose natives it has
+        already replaced, with nothing to tell it from a fresh one. It can
+        then answer in the boot's place and take the delivery, and that
+        window runs no scriptlet and asks for no fallback. The flag does
+        not go on by default until this path can tell such a window apart;
+        no sign of it is known today that a `document_start` script can
+        read and the opener cannot erase.
+      - "its opener can still be read after being set to null": the
+        disowning did not take in this Chrome, the window is left to the
+        worker like any opened window, and this limit does not arise.
+        Note the version.
+      - "did not run", or "not asked for": the pop-up was blocked, or the
+        button was not clicked.
   - [ ] A prepared window sees nothing of the document-start bundle. In a
         window that is left to the worker, `scriptlets-main.js` asks where
         it is and evaluates nothing else of itself: it hands no scriptlet

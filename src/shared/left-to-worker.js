@@ -82,7 +82,9 @@ export function leftToWorker(env) {
  * `top`, `parent` and `opener` are what the browser made them. In the
  * page's own world `parent` and `opener` are ordinary properties the
  * preparing window may have overwritten, so the boot's answer there is a
- * second line, not the first.
+ * second line, not the first. (One write does reach every world, because the
+ * browser itself acts on it: setting `opener` to null. See the second limit
+ * below.)
  *
  * The answer is yes when any window other than this one can be read:
  *   - `parent` or `opener`;
@@ -109,6 +111,28 @@ export function leftToWorker(env) {
  * case this function misses: it is written down here and in the release
  * checklist, and the `opener-reach` probe of the detector fixture says
  * whether a given browser lets such a window in that early.
+ *
+ * The same limit seen from the other side: an opener can erase itself. For a
+ * top-level window `opener` is all this function has to go by, and the window
+ * that opened another can set that one's `opener` to null before it loads
+ * anything into it (`const w = window.open(''); …; w.opener = null;
+ * w.location = …`). That is a real disowning, which the browser records, so
+ * `opener` then reads null in every world, this one included. If the browser
+ * keeps the Window of the pop-up's first, empty document for the same-origin
+ * document loaded next, whatever the opener wrote there first (a replaced
+ * `EventTarget.prototype.addEventListener`, a listener on the fixed name) is
+ * there when our scripts run, and nothing says so: the relay, the tables and
+ * the bundle's gate all serve a window whose natives are the page's. Nothing
+ * in the protocol closes that either, and no sign of it is known that a
+ * `document_start` script could read and the opener could not erase: the
+ * window's name, its referrer, its copy of the session storage and its
+ * history are all the opener's to set or to clear, and which tab opened a tab
+ * is known to the worker only, after the fact, and is true of every tab a
+ * link opened. It is the same limit of the design, written down in the same
+ * places. The pop-up variant of the `window-reuse` probe says whether a
+ * given browser keeps such a Window, and the release checklist what follows
+ * for the flag: it does not go on by default while a disowned pop-up keeps a
+ * prepared Window and this path cannot tell such a window apart.
  *
  * Only what a cross-origin window lets anyone read is touched on another
  * window: `location` (whose `href` throws across origins, which is the

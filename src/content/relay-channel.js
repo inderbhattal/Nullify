@@ -44,8 +44,10 @@ export function startRelay(env) {
   // all. There is no relay here: nothing is said, nothing is listened for and
   // no hook is left. No table reaches a boot here either (they ask the same
   // question), so nothing can have run early, and the worker injects such a
-  // document itself. This world is the one to ask: the page cannot rewrite
-  // `top`, `parent` or `opener` in it. It is asked once for the document:
+  // document itself. This world is the one to ask: the page cannot redefine
+  // `top`, `parent` or `opener` in it. (An opener can disown the window,
+  // and then `opener` is null here as everywhere: that is a limit of the
+  // design, stated in left-to-worker.js.) It is asked once for the document:
   // the content script, which tells the worker, gets the very same answer.
   if (leftToWorkerOnce(env)) return null;
   const doc = env.document;

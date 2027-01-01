@@ -27,7 +27,7 @@
  *   sleep     a timer the probes may use that no rule on the page can match
  */
 
-export const FIXTURE_VERSION = 6;
+export const FIXTURE_VERSION = 7;
 
 /** Marker strings the user filters in user-filters.txt key on. */
 export const MARKERS = Object.freeze({
@@ -569,8 +569,108 @@ const REUSE_EVENT = 'probe-window-reuse';
  * its realm, a capturing listener on the Window — loads an empty same-origin
  * document into it, and looks for each afterwards. `info` either way: this is
  * a fact about the browser, not a tell.
+ *
+ * The same question for a pop-up is asked from a click ("Prepare a pop-up",
+ * `runPopupReuse` below), and its answer is part of this probe's line on the
+ * load that follows.
  */
-export async function probeWindowReuse({ win, doc, sleep }) {
+export async function probeWindowReuse(ctx) {
+  const frame = await frameReuse(ctx);
+  const popup = takePopupOutcome(ctx.win);
+  const details = { ...frame.details, popup };
+  if (popup === null) {
+    return result(frame.id, frame.title, frame.status,
+      `${frame.summary}. The pop-up variant was not asked for: "Prepare a pop-up" runs it`, details);
+  }
+  if (typeof popup.error === 'string') {
+    return result(frame.id, frame.title, frame.status, `${frame.summary}. The pop-up variant did not run: ${popup.error}`, details);
+  }
+  const kept = popup.kept && typeof popup.kept === 'object' ? popup.kept : {};
+  const survived = Object.keys(kept).filter((key) => kept[key] === true);
+  const opener = popup.openerNull === true
+    ? 'its opener reads null: nothing in that window says another one prepared it'
+    : 'its opener can still be read after being set to null';
+  const line = survived.length === 0
+    ? `A pop-up that was written to, disowned and then loaded started with a fresh Window (${opener})`
+    : `A disowned pop-up kept its Window across its first same-origin load: ${survived.join(', ')} survived, and ${opener}`;
+  // A fact about the browser whether or not this page could make a frame.
+  return result(frame.id, frame.title, 'info', `${frame.summary}. ${line}`, details);
+}
+
+/** The document the pop-up variant of `window-reuse` loads into the window it prepared. */
+export const POPUP_PAGE = 'popup.html';
+/** Where the page keeps that variant's outcome across the reload that shows it. */
+export const POPUP_KEY = 'probe-popup-reuse';
+const POPUP_MARK = '__probePopupReuse';
+const POPUP_EVENT = 'probe-popup-reuse';
+const POPUP_REPORT = '__probePopupReport';
+
+/**
+ * The pop-up variant of `window-reuse`. It needs a click: a pop-up is not
+ * opened without one.
+ *
+ * A window opened empty shows an initial about:blank that belongs to the page
+ * that opened it. That page writes to it (a property on the Window, a change
+ * to an intrinsic of its realm, a capturing listener), sets its `opener` to
+ * null, which is a real disowning and not an assignment the new window could
+ * look behind, and only then loads a same-origin document into it. That
+ * document (popup.html) reports at its first script whether what was written
+ * is still there and whether it has an opener. If both, a window can be
+ * handed to a blocker's `document_start` scripts with its natives already the
+ * page's and nothing to show for it.
+ *
+ * @returns {Promise<{kept: {windowProperty: boolean, intrinsic: boolean, listener: boolean}, openerNull: boolean}|{error: string}>}
+ */
+export async function runPopupReuse({ win, sleep }) {
+  let popup = null;
+  try {
+    popup = win.open('', 'probe-popup', 'popup,width=480,height=220');
+  } catch { /* treated as blocked */ }
+  if (!popup) return { error: 'the pop-up was blocked: allow it and click again' };
+
+  let heard = 0;
+  try {
+    popup[POPUP_MARK] = 1;
+    popup.Array.prototype[POPUP_MARK] = 1;
+    popup.addEventListener(POPUP_EVENT, () => { heard += 1; }, true);
+    popup.opener = null;
+    popup.location = `${POPUP_PAGE}?probe=${Date.now()}`;
+  } catch (err) {
+    try { popup.close(); } catch { /* not ours to close */ }
+    return { error: `the new window could not be written to: ${err && err.message}` };
+  }
+
+  let report = null;
+  for (let waited = 0; waited < 5000 && !report; waited += 50) {
+    await sleep(50);
+    try {
+      report = popup[POPUP_REPORT] || null;
+    } catch { /* not readable yet */ }
+  }
+  try { popup.close(); } catch { /* left for the user to close */ }
+  if (!report) return { error: 'the pop-up did not load the test document' };
+  return {
+    kept: { windowProperty: report.windowProperty === true, intrinsic: report.intrinsic === true, listener: heard > 0 },
+    openerNull: report.openerNull === true,
+  };
+}
+
+/** What a click on "Prepare a pop-up" left for this load, read once. */
+function takePopupOutcome(win) {
+  try {
+    const store = win.sessionStorage;
+    const text = store ? store.getItem(POPUP_KEY) : null;
+    if (!text) return null;
+    store.removeItem(POPUP_KEY);
+    const outcome = JSON.parse(text);
+    return outcome && typeof outcome === 'object' ? outcome : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The frame variant of `window-reuse`: the whole probe, before a pop-up was asked the same. */
+async function frameReuse({ win, doc, sleep }) {
   const id = 'window-reuse';
   const title = 'A frame prepared before it loads';
   const skip = (why) => result(id, title, 'skipped', why, {});

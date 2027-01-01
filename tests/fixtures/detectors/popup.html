@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>A prepared pop-up (detector fixture)</title>
+</head>
+<body>
+<p>The fixture page opened this window empty, wrote to it, disowned it and then loaded this document into it. It closes again.</p>
+<pre id="out"></pre>
+<script>
+/*
+ * The document of the `window-reuse` probe's pop-up variant (probes.mjs).
+ *
+ * Before this document existed, the page that opened the window wrote a
+ * property on it and on an intrinsic of its realm, listened on it, and set
+ * its `opener` to null. Here, at this document's first script: is what was
+ * written still there, and does the window say it has no opener? A browser
+ * that keeps the Window of a pop-up's first, empty document for the document
+ * loaded next hands a page a prepared window that nothing can tell from a
+ * fresh one.
+ *
+ * Plain ES5, and nothing is loaded.
+ */
+(function () {
+  'use strict';
+  var report = {
+    windowProperty: window.__probePopupReuse === 1,
+    intrinsic: Array.prototype.__probePopupReuse === 1,
+    openerNull: window.opener === null
+  };
+  // A listener the opening page left on this window, if the window is the
+  // same one, hears this; the page counts it.
+  try { document.dispatchEvent(new Event('probe-popup-reuse')); } catch (e) { /* nothing listening */ }
+  window.__probePopupReport = report;
+  document.getElementById('out').textContent = JSON.stringify(report, null, 1);
+})();
+</script>
+</body>
+</html>

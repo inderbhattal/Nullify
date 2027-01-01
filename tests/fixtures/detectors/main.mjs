@@ -5,7 +5,7 @@
  * script has long since recorded what the page looked like at its first
  * instant. Everything here is the "now" side of that comparison.
  */
-import { runAll, parseExtensionIds, REACH_WATCHER } from './probes.mjs';
+import { runAll, parseExtensionIds, REACH_WATCHER, POPUP_KEY, runPopupReuse } from './probes.mjs';
 
 const FIXTURE_HOSTNAME = 'detectors.localhost';
 const STATUS_ORDER = ['detected', 'pass', 'skipped', 'info'];
@@ -103,6 +103,17 @@ function wireControls() {
   $('watch-reload').addEventListener('click', () => {
     const watcher = window.open(REACH_WATCHER, 'probe-watcher', 'popup,width=480,height=200');
     if (!watcher) $('watch-reload').textContent = 'The pop-up was blocked: allow it and click again';
+  });
+  // `window-reuse`, the pop-up variant: open an empty window, write to it,
+  // disown it, load a document into it and hear what that document found. The
+  // outcome is kept for the reload that shows it in the probe's line.
+  $('prepare-popup').addEventListener('click', () => {
+    void runPopupReuse({ win: window, sleep }).then((outcome) => {
+      try {
+        sessionStorage.setItem(POPUP_KEY, JSON.stringify(outcome));
+      } catch { /* the line will say the variant was not asked for */ }
+      location.reload();
+    });
   });
   $('copy-json').addEventListener('click', async () => {
     try {

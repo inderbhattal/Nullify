@@ -304,5 +304,9 @@ test('the manifest asks for userScripts, and for nothing else it did not have', 
   ]);
   assert.equal(manifest.optional_permissions, undefined);
   assert.deepEqual(manifest.host_permissions, ['<all_urls>']);
-  assert.equal(manifest.minimum_chrome_version, '120', 'chrome.userScripts exists from 120');
+  // 130, not the 120 that `chrome.userScripts` alone would need: it is the
+  // first Chrome that honors `use_dynamic_url`, so the `$redirect=` stand-ins
+  // are never served at the extension's own id, and it is past the 128 that
+  // `$header=` conditions need.
+  assert.equal(manifest.minimum_chrome_version, '130');
 });

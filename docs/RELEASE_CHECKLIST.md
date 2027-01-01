@@ -179,8 +179,9 @@ node scripts/serve-detectors.mjs   # loopback only; prints each page load's resu
         skipped probe proves nothing. The `$redirect=` stand-ins are among
         the files it asks for: they are web-accessible, but declared
         `use_dynamic_url`, so at the extension's own id they must not
-        answer. If one does, that key is not honoured by this Chrome —
-        expected before Chrome 130, which ignores it; note the version.
+        answer. If one does, that key is not honoured by this Chrome:
+        the manifest's floor is 130, the first version that honours it,
+        so that is a finding. Note the version.
 - [ ] **First run in a browser: record what each says.** These came with
       the `$redirect=` stand-ins (`web_accessible_resources/`), which were
       written and tested without one:

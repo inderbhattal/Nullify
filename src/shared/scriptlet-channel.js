@@ -1,31 +1,46 @@
 /**
- * scriptlet-channel.js — what the two ends of the document-start channel
- * agree on (flag `docStartScriptlets`).
+ * scriptlet-channel.js — what the parties of the document-start channel agree
+ * on (flag `docStartScriptlets`).
  *
- * Two scripts of ours run in every filtered frame at `document_start`: the
- * scriptlet boot in the page's MAIN world (src/scriptlets/boot-channel.js) and
- * a relay in the extension's isolated world (src/content/relay-channel.js).
- * They share the DOM and nothing else, and Chrome documents no order between
- * them, so they meet like this:
+ * Up to three kinds of script of ours run in a filtered frame at
+ * `document_start`, and Chrome documents no order between them:
  *
- *   1. Each side picks a random name, starts listening for GREETING on the
- *      document, and dispatches a cancelable GREETING carrying
- *      `<its role>:<its name>`.
- *   2. Whichever side was already listening takes the other's greeting and
- *      cancels it. The sender sees `dispatchEvent()` return false: it was
- *      heard. Both now hold the one name that crossed, both stop listening for
- *      GREETING, and that name is the channel.
- *   3. The relay later dispatches one cancelable event named after the
- *      channel, its `detail` the page's scriptlet specs as a JSON string. The
- *      boot runs them and cancels the event, which is the relay's receipt.
+ *   boot    the scriptlet dispatcher, MAIN world (src/scriptlets/boot-channel.js)
+ *   relay   the isolated-world script that will carry the worker's reply to it
+ *           (src/content/relay-channel.js)
+ *   table   zero or more MAIN-world user scripts, each holding the specs a
+ *           frame on its hosts needs, so they need not wait for the worker
+ *           (src/scriptlets/table-runtime.js)
  *
- * All of step 1 and 2 happens inside the `document_start` batch, before the
- * page has run a line. A side whose partner never arrives keeps its GREETING
- * listener only until the document's first DOM mutation, which its
- * MutationObserver sees before the parser can run a script.
+ * They share the DOM and nothing else, and meet like this:
  *
- * Only strings cross the world boundary, and nothing here is derived from the
- * extension: this module is bundled into the MAIN-world script, so it names
+ *   1. Every party picks a random name and dispatches a cancelable GREETING on
+ *      the document carrying `<its role>:<its name>`.
+ *   2. The boot listens for greetings. It cancels a relay's or a table's, which
+ *      is how the sender learns it was heard (`dispatchEvent()` returns false),
+ *      and from then on accepts one delivery on an event named after the
+ *      sender's name.
+ *   3. A relay or table that was not heard ran before the boot. It listens for
+ *      the boot's own greeting and, on hearing it, greets again.
+ *   4. A table delivers at once. The relay delivers when the worker has
+ *      answered. A delivery is one cancelable event whose `detail` is the specs
+ *      as a JSON string; the boot cancels it as the receipt.
+ *
+ * Steps 1 to 3 happen inside the `document_start` batch, before the page has
+ * run a line. Nobody listens for GREETING past the document's first DOM
+ * mutation that is not ours: each party's MutationObserver sees it before the
+ * parser can run a script, so a page that dispatches a greeting of its own
+ * reaches no one.
+ *
+ * A spec runs at most once per document, whichever way it arrives. The boot
+ * runs a table's specs only once a relay has been heard: a frame with a relay
+ * that met the boot never falls back to the worker's own injection, and the
+ * relay's later, complete list is deduplicated against the table's by the one
+ * dispatcher. Without a relay the table's specs are dropped unrun, and the
+ * fallback runs the whole list once.
+ *
+ * Only strings cross a world boundary, and nothing here is derived from the
+ * extension: this module is bundled into MAIN-world scripts, so it names
  * neither the product nor what it does.
  */
 
@@ -34,9 +49,17 @@ export const GREETING = 'c7b1e09f';
 
 export const ROLE_BOOT = 'b';
 export const ROLE_RELAY = 'r';
+export const ROLE_TABLE = 't';
 
 /** The isolated-world property the relay leaves for the content script. */
 export const RELAY_HOOK = '__scriptletRelay';
+
+/**
+ * Where a table's data waits, for the length of one injection, for the runtime
+ * that is evaluated right after it. Removed by the runtime before it does
+ * anything else, and by TABLE_CLEANUP_SOURCE if the runtime never ran.
+ */
+export const TABLE_HANDOFF = '__c7b1e09f';
 
 const NAME_LENGTH = 32;
 const HEX = '0123456789abcdef';
@@ -61,7 +84,7 @@ export function randomChannelName(cryptoObject) {
  * `String.prototype` method is the page's to replace.
  *
  * @param {unknown} detail
- * @param {string} role ROLE_BOOT or ROLE_RELAY — the role expected to have sent it
+ * @param {string} role the role expected to have sent it
  * @returns {string|null}
  */
 export function partnerName(detail, role) {
@@ -77,6 +100,18 @@ export function partnerName(detail, role) {
 }
 
 /**
+ * One spec as it travels: `["name",["arg",…]]`. The dispatcher's
+ * double-execution key is built from these two values, so every path that can
+ * deliver a rule has to produce it through this one function.
+ *
+ * @param {{name: string, args?: unknown[]}} spec
+ * @returns {string}
+ */
+export function encodeScriptletSpec(spec) {
+  return JSON.stringify([spec.name, Array.isArray(spec.args) ? spec.args : []]);
+}
+
+/**
  * The delivery payload for a frame: `[[name, args], …]` as JSON, or the empty
  * string when there is nothing to run. Only the two fields a scriptlet needs
  * leave the worker — a stored rule also carries every domain it is scoped to.
@@ -88,7 +123,23 @@ export function encodeScriptletSpecs(specs) {
   const pairs = [];
   for (const spec of Array.isArray(specs) ? specs : []) {
     if (!spec || typeof spec.name !== 'string') continue;
-    pairs.push([spec.name, Array.isArray(spec.args) ? spec.args : []]);
+    pairs.push(encodeScriptletSpec(spec));
   }
-  return pairs.length === 0 ? '' : JSON.stringify(pairs);
+  return pairs.length === 0 ? '' : `[${pairs.join(',')}]`;
 }
+
+/**
+ * The first of a table registration's three sources: park the table (a JSON
+ * text) where the runtime, evaluated next in the same injection, will take it.
+ * Generated code that runs in pages: it names nothing, and cannot throw.
+ *
+ * @param {string} json the table, as JSON text
+ * @returns {string} JavaScript source
+ */
+export function tableDataSource(json) {
+  return `try{Object.defineProperty(self,${JSON.stringify(TABLE_HANDOFF)},`
+    + `{value:${JSON.stringify(json)},configurable:true})}catch(e){}`;
+}
+
+/** The third source: remove the hand-off if the runtime did not. */
+export const TABLE_CLEANUP_SOURCE = `try{delete self[${JSON.stringify(TABLE_HANDOFF)}]}catch(e){}`;

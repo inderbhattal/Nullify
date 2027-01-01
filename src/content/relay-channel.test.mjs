@@ -1,17 +1,18 @@
 /**
- * The document-start channel, both ends (flag `docStartScriptlets`).
+ * The document-start channel, relay and boot (flag `docStartScriptlets`).
  *
  * The boot lives in the page's MAIN world and the relay in the extension's
  * isolated world; they share one document and Chrome documents no order
  * between them. These tests run the real code of both ends over one fake
  * document, in either order, and then play the page: what it can see, forge,
- * or provoke once its scripts are running.
+ * or provoke once its scripts are running. Tables, the third party, join them
+ * in src/scriptlets/channel-invariant.test.mjs.
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { makeDocument, makeWorld, settle } from '../../tests/helpers/fake-worlds.mjs';
-import { GREETING, RELAY_HOOK, ROLE_BOOT, ROLE_RELAY, encodeScriptletSpecs } from '../shared/scriptlet-channel.js';
+import { GREETING, RELAY_HOOK, ROLE_BOOT, ROLE_RELAY, ROLE_TABLE, encodeScriptletSpecs } from '../shared/scriptlet-channel.js';
 import { startBoot } from '../scriptlets/boot-channel.js';
 import { installRelayHook, startRelay } from './relay-channel.js';
 
@@ -29,66 +30,75 @@ function bootIn(page) {
   return ran;
 }
 
+function bothIn(page, order) {
+  if (order === 'boot first') {
+    const ran = bootIn(page);
+    return { ran, relay: startRelay(makeWorld(page)) };
+  }
+  const relay = startRelay(makeWorld(page));
+  return { ran: bootIn(page), relay };
+}
+
+test('the payload is what JSON.stringify would give for the pairs, byte for byte', () => {
+  assert.equal(PAYLOAD, JSON.stringify(AS_RUN));
+  assert.equal(encodeScriptletSpecs([]), '');
+  assert.equal(encodeScriptletSpecs([{ name: 'noeval' }, null, { args: [] }]), '[["noeval",[]]]');
+});
+
 for (const order of ['boot first', 'relay first']) {
-  test(`${order}: the two meet inside document_start and the specs cross once`, () => {
+  test(`${order}: the two meet inside document_start and the specs cross once`, async () => {
     const page = makeDocument();
-    let ran;
-    let relay;
-    if (order === 'boot first') {
-      ran = bootIn(page);
-      relay = startRelay(makeWorld(page));
-    } else {
-      relay = startRelay(makeWorld(page));
-      ran = bootIn(page);
+    const { ran, relay } = bothIn(page, order);
+
+    // The meeting is over before either script returns to the parser. The
+    // relay has stopped listening; the boot listens on for tables, but only
+    // until the parser touches the document.
+    assert.equal(page.listenerCount(GREETING), 1, 'the boot\'s, still open to the rest of the batch');
+    assert.equal(page.observerCount(), 1, 'and bounded by the boot\'s observer alone');
+    const channel = page.listenedTypes().find((type) => type !== GREETING);
+    assert.match(channel, /^[0-9a-f]{32}$/, 'the relay\'s random name');
+    for (const event of page.dispatched) {
+      assert.equal(event.type, GREETING, 'greetings only: there is no answer event');
+      assert.equal(typeof event.detail, 'string', 'only strings cross the world boundary');
     }
+    assert.ok(page.dispatched.some((event) => event.detail === `${ROLE_RELAY}:${channel}`),
+      'the channel is the name the relay announced');
 
-    // The meeting is over before either script returns to the parser.
-    assert.equal(page.listenerCount(GREETING), 0, 'neither side is still listening on the fixed name');
-    assert.equal(page.observerCount(), 0, 'and neither is still waiting on the DOM');
-    const [channel, ...others] = page.listenedTypes();
-    assert.match(channel, /^[0-9a-f]{32}$/, 'the only listener left is on the random name');
-    assert.deepEqual(others, []);
+    page.mutate(); // the parser inserts <head>
+    await settle();
+    assert.deepEqual(page.listenedTypes(), [channel], 'before the page\'s first script only the random name is left');
+    assert.equal(page.observerCount(), 0);
 
-    const greetings = page.dispatched.filter((event) => event.type === GREETING);
-    assert.equal(greetings.length, 2, 'one greeting each, and no answer event');
-    for (const event of greetings) assert.equal(typeof event.detail, 'string', 'only strings cross the world boundary');
-    assert.equal(page.dispatched.length, 2);
-
+    const before = page.dispatched.length;
     assert.equal(relay.deliver(PAYLOAD), true, 'the boot took the delivery');
     assert.deepEqual(ran, AS_RUN);
-    const sent = page.dispatched[2];
-    assert.equal(sent.type, channel);
-    assert.equal(sent.detail, PAYLOAD);
+    assert.deepEqual(page.dispatched.slice(before), [{ type: channel, detail: PAYLOAD, cancelable: true }]);
     assert.deepEqual(page.listenedTypes(), [], 'after the one delivery nothing of ours is attached to the document');
   });
 
-  test(`${order}: a page cannot forge a delivery, read one, or get an answer`, () => {
+  test(`${order}: a page cannot forge a delivery, read one, or get an answer`, async () => {
     const page = makeDocument();
-    let ran;
-    let relay;
-    if (order === 'boot first') {
-      ran = bootIn(page);
-      relay = startRelay(makeWorld(page));
-    } else {
-      relay = startRelay(makeWorld(page));
-      ran = bootIn(page);
-    }
+    const { ran, relay } = bothIn(page, order);
+    page.mutate();
+    await settle();
     const [channel] = page.listenedTypes();
 
-    // The page's scripts are running. It knows GREETING and both roles; it
+    // The page's scripts are running. It knows GREETING and every role; it
     // does not know the channel.
     const overheard = [];
     EventTarget.prototype.addEventListener.call(page.doc, GREETING, (event) => overheard.push(event.detail));
     EventTarget.prototype.addEventListener.call(page.doc, FORGED, (event) => overheard.push(event.detail));
 
-    assert.equal(rawDispatch(page.doc, greeting(ROLE_RELAY, FORGED)), true, 'a forged relay greeting is not answered');
-    assert.equal(rawDispatch(page.doc, greeting(ROLE_BOOT, FORGED)), true, 'nor a forged boot greeting');
+    for (const role of [ROLE_RELAY, ROLE_BOOT, ROLE_TABLE]) {
+      assert.equal(rawDispatch(page.doc, greeting(role, FORGED)), true, `a forged greeting as "${role}" is not answered`);
+    }
     assert.equal(rawDispatch(page.doc, new CustomEvent(FORGED, { detail: PAYLOAD, cancelable: true })), true,
       'and a delivery on a name the page chose runs nothing');
     assert.equal(rawDispatch(page.doc, new CustomEvent(GREETING, { detail: PAYLOAD, cancelable: true })), true);
     assert.deepEqual(ran, []);
-    assert.deepEqual(page.listenedTypes().filter((type) => type !== FORGED && type !== GREETING), [channel],
-      'the channel did not move');
+    assert.deepEqual(page.listenedTypes(), [channel], 'the channel did not move, and nothing new is listening');
+    assert.deepEqual(overheard.filter((detail) => /^[brt]:/.test(String(detail)) && !String(detail).endsWith(FORGED)), [],
+      'the forged greetings provoked no greeting of ours');
 
     const heardBefore = overheard.length;
     assert.equal(relay.deliver(PAYLOAD), true, 'the real delivery still arrives');
@@ -96,6 +106,21 @@ for (const order of ['boot first', 'relay first']) {
     assert.equal(overheard.length, heardBefore, 'and the page, listening on every name it knows, did not see it');
   });
 }
+
+test('the relay greets again only for a boot, and stops once a boot has heard it', () => {
+  const page = makeDocument();
+  startRelay(makeWorld(page));
+  const greetings = () => page.dispatched.filter((event) => event.detail?.startsWith?.(`${ROLE_RELAY}:`)).length;
+  assert.equal(greetings(), 1, 'once at load');
+
+  rawDispatch(page.doc, greeting(ROLE_TABLE, FORGED));
+  rawDispatch(page.doc, greeting(ROLE_RELAY, FORGED));
+  assert.equal(greetings(), 1, 'a table or another relay is not its business');
+
+  bootIn(page);
+  assert.equal(greetings(), 2, 'the boot greeted; the relay said who it is again');
+  assert.equal(page.listenerCount(GREETING), 1, 'heard, so only the boot is still listening');
+});
 
 test('no boot in the frame: the relay reports the specs undelivered and dispatches nothing', async () => {
   const page = makeDocument();
@@ -109,10 +134,11 @@ test('no boot in the frame: the relay reports the specs undelivered and dispatch
   assert.equal(page.observerCount(), 0);
 
   // The page's first script pretends to be a boot.
-  assert.equal(rawDispatch(page.doc, greeting(ROLE_BOOT, FORGED)), true, 'not answered');
   const before = page.dispatched.length;
+  assert.equal(rawDispatch(page.doc, greeting(ROLE_BOOT, FORGED)), true, 'not answered');
+  assert.equal(page.dispatched.length, before, 'and not greeted back: nothing of ours was dispatched');
   assert.equal(relay.deliver(PAYLOAD), false, 'the content script falls back to the worker');
-  assert.equal(page.dispatched.length, before, 'with no channel nothing is dispatched at all');
+  assert.equal(page.dispatched.length, before, 'with no boot nothing is dispatched at all');
 });
 
 test('no boot and no mutation yet: handing over ends the wait on its own', () => {
@@ -121,7 +147,9 @@ test('no boot and no mutation yet: handing over ends the wait on its own', () =>
   assert.equal(relay.deliver(PAYLOAD), false);
   assert.deepEqual(page.listenedTypes(), []);
   assert.equal(page.observerCount(), 0);
-  assert.equal(rawDispatch(page.doc, greeting(ROLE_BOOT, FORGED)), true);
+  const before = page.dispatched.length;
+  rawDispatch(page.doc, greeting(ROLE_BOOT, FORGED));
+  assert.equal(page.dispatched.length, before, 'a boot that shows up now is not greeted');
 });
 
 test('no MutationObserver: the relay does not wait at all', () => {
@@ -133,13 +161,19 @@ test('no MutationObserver: the relay does not wait at all', () => {
   assert.equal(relay.deliver(PAYLOAD), false);
 });
 
-test('before the first mutation the first well-formed greeting wins: the bounded window', () => {
-  // The relay's half of the window boot-channel.test.mjs pins: no page script
-  // exists yet, and the wait ends at the first mutation.
+test('before the first mutation a forged boot greeting is answered with a greeting: the bounded window', () => {
+  // The relay's half of the window boot-channel.test.mjs pins. No page script
+  // exists yet, and the wait ends at the first mutation. What the forger gets
+  // is the relay's name; only cancelling the relay's greeting as well makes
+  // the relay believe it.
   const page = makeDocument();
-  startRelay(makeWorld(page));
-  assert.equal(rawDispatch(page.doc, greeting(ROLE_BOOT, FORGED)), false);
-  assert.deepEqual(page.listenedTypes(), [], 'and it stops listening at once: one partner per document');
+  const relay = startRelay(makeWorld(page));
+  const before = page.dispatched.length;
+  rawDispatch(page.doc, greeting(ROLE_BOOT, FORGED));
+  assert.equal(page.dispatched.length, before + 1, 'the relay greeted again in reply');
+  assert.match(page.dispatched.at(-1).detail, /^r:[0-9a-f]{32}$/);
+  assert.deepEqual(page.listenedTypes(), [GREETING], 'nobody cancelled it, so the relay is still waiting');
+  assert.equal(relay.deliver(PAYLOAD), false, 'and still has nobody to deliver to');
 });
 
 test('a boot that cannot read the delivery leaves it unacknowledged', () => {
@@ -154,21 +188,16 @@ test('one delivery per document, and only a string is ever sent', () => {
   const page = makeDocument();
   const ran = bootIn(page);
   const relay = startRelay(makeWorld(page));
+  const before = page.dispatched.length;
 
   assert.equal(relay.deliver(SPECS), false, 'an object is refused, not cloned across the boundary');
   assert.equal(relay.deliver(''), false);
-  assert.equal(page.dispatched.length, 2, 'neither reached the document');
+  assert.equal(page.dispatched.length, before, 'neither reached the document');
 
-  const second = startRelay(makeWorld(makeDocument()));
-  assert.equal(second.deliver(PAYLOAD), false);
-
-  const third = makeDocument();
-  const ranThird = bootIn(third);
-  const relayThird = startRelay(makeWorld(third));
-  assert.equal(relayThird.deliver(PAYLOAD), true);
-  assert.equal(relayThird.deliver(PAYLOAD), false, 'the channel is spent');
-  assert.deepEqual(ranThird, AS_RUN);
-  assert.deepEqual(ran, []);
+  assert.equal(relay.deliver(PAYLOAD), true);
+  assert.equal(relay.deliver(PAYLOAD), false, 'the channel is spent');
+  assert.equal(page.dispatched.length, before + 1);
+  assert.deepEqual(ran, AS_RUN);
 });
 
 test('the relay leaves one hook in its own world, and the hook is spent on first use', () => {

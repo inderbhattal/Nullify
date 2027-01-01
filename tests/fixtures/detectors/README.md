@@ -55,7 +55,7 @@ allowlisted — and every rule-driven probe below it is skipped.
 | `cross-realm-tostring` | The same, stringified with `Function.prototype.toString` borrowed from that iframe — which no same-realm mask can answer for. A Proxy over a native prints `function () { [native code] }`. |
 | `timer-id` | `typeof setTimeout(fn)` for a callback a rule suppresses. A browser returns a number. |
 | `new-globals` | Names on `window` (non-enumerable ones included) that were not there at the first script, or that a clean realm does not have; attributes added to `<html>`. |
-| `handover-answer` | Nullify's scriptlet boot and its relay meet on one fixed event name before the page runs (flag `docStartScriptlets`). Does anything still answer a page that dispatches that greeting, as either side, or a delivery on the name it sent? The one probe here that knows a blocker's own protocol. |
+| `handover-answer` | Nullify's scriptlet boot, its relay and its scriptlet tables meet on one fixed event name before the page runs (flag `docStartScriptlets`). Does anything still answer a page that dispatches that greeting as any of the three, by cancelling it or by greeting back, or take a delivery on the name it sent? The one probe here that knows a blocker's own protocol. |
 | `stack-trace-url` | Does an error thrown from inside a hook carry a `chrome-extension://<id>/…` frame? |
 | `web-accessible-files` | With that id (or `?ext=<id>`), can the page fetch anything out of the extension's package? The `$redirect=` stand-ins are asked for too: they have to be web-accessible, but only at a per-session id. |
 | `bait-elements` | The classic bait `<div class="adsbox ad-banner …">`: is it hidden, and is the hiding itself readable (an injected `<style>`, an inline style)? |

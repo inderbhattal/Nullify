@@ -69,7 +69,7 @@ import {
   watchCalls,
 } from './fixtures/detectors/probes.mjs';
 import { REDIRECT_RESOURCE_DIR, redirectResourceFiles, resolveRedirectResource } from '../src/shared/redirect-resources.js';
-import { GREETING, ROLE_BOOT, ROLE_RELAY } from '../src/shared/scriptlet-channel.js';
+import { GREETING, ROLE_BOOT, ROLE_RELAY, ROLE_TABLE } from '../src/shared/scriptlet-channel.js';
 import { loadServiceWorker } from './sw-harness/sw-loader.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -1013,45 +1013,64 @@ test('the globals probe reports what arrived after the first script, and what is
 
 test('the hand-over probe speaks the protocol the extension speaks', () => {
   assert.equal(HANDOVER.greeting, GREETING, 'probes.mjs carries its own copy: it is served to a page, not bundled');
-  assert.deepEqual([...HANDOVER.roles].sort(), [ROLE_BOOT, ROLE_RELAY].sort());
+  assert.deepEqual([...HANDOVER.roles].sort(), [ROLE_BOOT, ROLE_RELAY, ROLE_TABLE].sort());
 });
 
 test('the hand-over probe: a cancelled greeting or delivery is an answer, silence is a pass', () => {
   const sent = [];
-  const page = (answer) => ({
-    win: { CustomEvent },
-    doc: { dispatchEvent(event) { sent.push(event); return !answer(event); } },
-  });
+  // A document whose only other listener is `answer`: it may cancel the
+  // event, or dispatch one of its own in reply.
+  const page = (answer) => {
+    const doc = new EventTarget();
+    const send = doc.dispatchEvent.bind(doc);
+    doc.dispatchEvent = (event) => {
+      sent.push(event);
+      const cancelled = answer(event, send) === true;
+      return send(event) && !cancelled;
+    };
+    return { win: { CustomEvent }, doc };
+  };
 
   const quiet = probeHandoverAnswer(page(() => false));
   assert.equal(quiet.status, 'pass');
-  assert.deepEqual(quiet.details.rolesTried, ['b', 'r']);
-  assert.equal(sent.length, 4, 'a greeting and a delivery per role');
+  assert.deepEqual(quiet.details.rolesTried, ['b', 'r', 't']);
+  assert.equal(sent.length, 6, 'a greeting and a delivery per role');
   for (const event of sent) assert.equal(event.cancelable, true, 'the answer is read off dispatchEvent\'s return');
   const greetings = sent.filter((event) => event.type === GREETING);
-  assert.deepEqual(greetings.map((event) => event.detail.slice(0, 2)), ['b:', 'r:']);
-  for (const event of greetings) assert.match(event.detail, /^[br]:[0-9a-f]{32}$/, 'well-formed, or a listener would ignore it');
+  assert.deepEqual(greetings.map((event) => event.detail.slice(0, 2)), ['b:', 'r:', 't:']);
+  for (const event of greetings) assert.match(event.detail, /^[brt]:[0-9a-f]{32}$/, 'well-formed, or a listener would ignore it');
   const deliveries = sent.filter((event) => event.type !== GREETING);
   assert.deepEqual(deliveries.map((event) => event.type), greetings.map((event) => event.detail.slice(2)),
     'each delivery goes to the name its greeting announced');
-  assert.deepEqual(deliveries.map((event) => event.detail), ['[]', '[]'], 'and asks for nothing to be run');
+  assert.deepEqual(deliveries.map((event) => event.detail), ['[]', '[]', '[]'], 'and asks for nothing to be run');
 
-  // A relay still waiting for its boot takes a greeting sent as the boot.
-  const waitingRelay = probeHandoverAnswer(page((event) => event.type === GREETING && event.detail.startsWith('b:')));
-  assert.equal(waitingRelay.status, 'detected');
-  assert.deepEqual(waitingRelay.details.answers, ['a greeting sent as "b" was taken']);
-
-  // A boot still waiting takes one sent as the relay, then accepts a delivery on that name.
-  let adopted = null;
-  const waitingBoot = probeHandoverAnswer(page((event) => {
-    if (event.type === GREETING && event.detail.startsWith('r:')) { adopted = event.detail.slice(2); return true; }
-    return event.type === adopted;
+  // A relay or a table still waiting for its boot answers a boot's greeting
+  // with a greeting of its own: nothing is cancelled, and the page still knows.
+  const greetsBack = probeHandoverAnswer(page((event, send) => {
+    if (event.type === GREETING && event.detail.startsWith('b:')) {
+      send(new CustomEvent(GREETING, { detail: `r:${'ab'.repeat(16)}`, cancelable: true }));
+    }
+    return false;
   }));
-  assert.equal(waitingBoot.status, 'detected');
-  assert.deepEqual(waitingBoot.details.answers,
-    ['a greeting sent as "r" was taken', 'a delivery on the name sent as "r" was taken']);
+  assert.equal(greetsBack.status, 'detected');
+  assert.deepEqual(greetsBack.details.answers, ['a greeting sent as "b" was answered with one']);
+
+  // A boot still listening takes one sent as a relay or as a table, then
+  // accepts a delivery on that name.
+  for (const role of ['r', 't']) {
+    let adopted = null;
+    const listeningBoot = probeHandoverAnswer(page((event) => {
+      if (event.type === GREETING && event.detail.startsWith(`${role}:`)) { adopted = event.detail.slice(2); return true; }
+      return event.type === adopted;
+    }));
+    assert.equal(listeningBoot.status, 'detected');
+    assert.deepEqual(listeningBoot.details.answers,
+      [`a greeting sent as "${role}" was taken`, `a delivery on the name sent as "${role}" was taken`]);
+  }
 
   assert.equal(probeHandoverAnswer({ win: {}, doc: {} }).status, 'skipped');
+  // A page that can dispatch but not listen still reads the cancellations.
+  assert.equal(probeHandoverAnswer({ win: { CustomEvent }, doc: { dispatchEvent: () => false } }).status, 'detected');
 });
 
 test('extension ids are recovered from stack traces and from ?ext=', () => {

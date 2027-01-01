@@ -1006,3 +1006,34 @@ test('the release checklist can switch docStartScriptlets on and off, and says w
     assert.ok(checklist.includes(id), `the checklist must say what getRegisteredContentScripts() shows: ${id}`);
   }
 });
+
+test('the table runtime is a bundle of its own: the lookup, the channel, and no scriptlet', async () => {
+  for (const [mode, config] of await webpackConfigs()) {
+    assert.equal(config.entry['scriptlet-table'], './src/scriptlets/table-entry.js', mode);
+  }
+  const graph = await importGraph('src/scriptlets/table-entry.js');
+  assert.deepEqual(graph.map(({ file }) => file).sort(), [
+    'src/scriptlets/table-entry.js',
+    'src/scriptlets/table-runtime.js',
+    'src/shared/scriptlet-channel.js',
+  ], 'it is evaluated in every frame of every host that has a rule: nothing else belongs in it');
+
+  const BRAND = /nullify|adblock|ublock|\bubo\b/i;
+  const found = [];
+  for (const { file, ast } of graph) {
+    for (const [kind, text] of survivingText(ast)) {
+      if (BRAND.test(text)) found.push(`${file}: ${kind} ${JSON.stringify(text.slice(0, 80))}`);
+    }
+  }
+  assert.deepEqual(found, [], 'this bundle runs in the page\'s world; nothing it keeps may name the blocker');
+});
+
+test('the table compiler is part of the worker, and brings no scriptlet with it', async () => {
+  const files = (await importGraph('src/background/scriptlet-tables.js')).map(({ file }) => file).sort();
+  assert.deepEqual(files, [
+    'src/background/scriptlet-tables.js',
+    'src/shared/psl.js',
+    'src/shared/scriptlet-channel.js',
+    'src/shared/scriptlet-names.js',
+  ]);
+});

@@ -30,12 +30,13 @@
  * document that loaded before the pair existed already got its scriptlets
  * through the fallback.
  *
- * `matchOriginAsFallback` is deliberately not set here. The relay's specs come
- * from the content script's GET_INIT_DATA, and the manifest content script
- * does not run in about:blank or srcdoc frames, so on this path such a frame
- * would get a boot with nothing to run. It belongs with the `chrome.userScripts`
- * tables, which need no message; those registrations will live in this module
- * too.
+ * `matchOriginAsFallback` is not set, here or on the tables, and is not part
+ * of this release. Everything the channel promises rests on our scripts
+ * meeting before any page script has run. In an about:blank or srcdoc frame
+ * that does not hold: the page that created the frame has a script on the
+ * stack at that moment, and can reach a listener that is still waiting for its
+ * partner. Covering those frames needs a design that has been run in a browser
+ * first.
  */
 
 export const SCRIPTLET_BOOT_SCRIPT_ID = 'nullify-scriptlet-boot';

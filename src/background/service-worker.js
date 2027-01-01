@@ -4808,15 +4808,20 @@ function isTrustedScriptletSource(rule, origin) {
   return TRUSTED_FILTER_LIST_IDS.has(listId);
 }
 
+/**
+ * The trust gate as one question: may a rule from `origin` run at all? Asked
+ * here for every page lookup, and by the scriptlet-table compiler for every
+ * rule it is about to put where no lookup will see it (`docStartScriptlets`).
+ */
+function mayRunScriptlet(rule, origin) {
+  return !TRUSTED_ONLY_SCRIPTLETS.has(rule?.name) || isTrustedScriptletSource(rule, origin);
+}
+
 /** Drop specs naming a trust-gated scriptlet that `origin` may not invoke. */
 function filterTrustedScriptlets(rules, origin) {
   const allowed = [];
   for (const rule of rules) {
-    if (!TRUSTED_ONLY_SCRIPTLETS.has(rule?.name)) {
-      allowed.push(rule);
-      continue;
-    }
-    if (isTrustedScriptletSource(rule, origin)) {
+    if (mayRunScriptlet(rule, origin)) {
       allowed.push(rule);
       continue;
     }
@@ -6203,6 +6208,7 @@ export const __testHooks = {
   injectScriptlets,
   getScriptletRulesForPage,
   filterTrustedScriptlets,
+  mayRunScriptlet,
   TRUSTED_ONLY_SCRIPTLETS,
   TRUSTED_FILTER_LIST_IDS,
   SCRIPTLET_REGISTRY_KEY,

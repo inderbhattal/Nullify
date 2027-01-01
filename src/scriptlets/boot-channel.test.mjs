@@ -1,24 +1,27 @@
 /**
- * boot-channel.js — the MAIN-world end of the document-start channel (flag
+ * boot-channel.js — the MAIN-world hub of the document-start channel (flag
  * `docStartScriptlets`).
  *
  * The boot runs in the page's own world before any page script. These tests
- * drive it alone, against a scripted partner: what it leaves behind, how long
- * it waits for a relay that never comes, and what a page can do to it once the
- * page's scripts are running. The real relay is exercised against it in
- * src/content/relay-channel.test.mjs.
+ * drive it alone, against scripted partners: what it leaves behind, how long
+ * it listens, when it runs what a table hands it, and what a page can do to it
+ * once the page's scripts are running. The real relay and the real table
+ * runtime are run against it in src/content/relay-channel.test.mjs and
+ * src/scriptlets/channel-invariant.test.mjs.
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { makeDocument, makeWorld, settle } from '../../tests/helpers/fake-worlds.mjs';
-import { GREETING, ROLE_BOOT, ROLE_RELAY, partnerName } from '../shared/scriptlet-channel.js';
+import { GREETING, ROLE_BOOT, ROLE_RELAY, ROLE_TABLE, partnerName } from '../shared/scriptlet-channel.js';
 import { startBoot } from './boot-channel.js';
 
 globalThis.window = globalThis;
 
-const HEX_NAME = 'a1'.repeat(16);
-const OTHER_NAME = 'b2'.repeat(16);
+const RELAY = 'a1'.repeat(16);
+const TABLE = 'b2'.repeat(16);
+const TABLE_2 = 'c3'.repeat(16);
+const FORGED = 'f0'.repeat(16);
 
 // What a page (or a scripted partner) does is done with the platform's own
 // methods, so the document's bookkeeping only ever counts the boot's listeners.
@@ -27,6 +30,8 @@ const rawDispatch = (doc, event) => EventTarget.prototype.dispatchEvent.call(doc
 const greeting = (role, name) => new CustomEvent(GREETING, { detail: `${role}:${name}`, cancelable: true });
 const delivery = (name, detail) => new CustomEvent(name, { detail, cancelable: true });
 const payload = (...specs) => JSON.stringify(specs);
+const greet = (page, role, name) => rawDispatch(page.doc, greeting(role, name)) === false;
+const deliver = (page, name, ...specs) => rawDispatch(page.doc, delivery(name, payload(...specs))) === false;
 
 function boot(page, world = makeWorld(page)) {
   const ran = [];
@@ -34,17 +39,19 @@ function boot(page, world = makeWorld(page)) {
   return { world, ran };
 }
 
-/** A relay that ran first: it is listening, and takes the boot's greeting. */
-function relayAlreadyListening(page) {
-  const heard = [];
+/** A party that loaded before the boot: it waits for the boot's greeting, then greets again. */
+function waitingParty(page, role, name) {
+  const answers = [];
   rawListen(page.doc, GREETING, (event) => {
-    const name = partnerName(event.detail, ROLE_BOOT);
-    if (name === null) return;
-    heard.push(name);
-    event.preventDefault();
+    if (partnerName(event.detail, ROLE_BOOT) === null) return;
+    answers.push(greet(page, role, name));
   });
-  return heard;
+  return answers;
 }
+
+// ---------------------------------------------------------------------------
+// What it leaves in the page
+// ---------------------------------------------------------------------------
 
 test('the boot greets once at load and adds nothing to the global', () => {
   const page = makeDocument();
@@ -58,7 +65,7 @@ test('the boot greets once at load and adds nothing to the global', () => {
   const [sent] = page.dispatched;
   assert.equal(sent.type, GREETING);
   assert.match(sent.detail, /^b:[0-9a-f]{32}$/, 'a string, and nothing but a role and a random name');
-  assert.equal(sent.cancelable, true, 'the partner answers by cancelling it');
+  assert.equal(sent.cancelable, true);
 });
 
 test('at load the boot changes nothing another document_start script could see', () => {
@@ -95,11 +102,15 @@ test('two documents never share a name', () => {
   assert.equal(names.size, 20);
 });
 
-test('relay absent: the boot stops listening at the first DOM mutation, before any page script', async () => {
+// ---------------------------------------------------------------------------
+// How long it listens
+// ---------------------------------------------------------------------------
+
+test('alone: the boot stops listening at the first DOM mutation, before any page script', async () => {
   const page = makeDocument();
   const { ran } = boot(page);
 
-  assert.deepEqual(page.listenedTypes(), [GREETING], 'waiting for a relay that may still run in this batch');
+  assert.deepEqual(page.listenedTypes(), [GREETING], 'listening for parties that may still load in this batch');
   assert.equal(page.observerCount(), 1);
 
   // The parser inserts <head>. The observer callback is a microtask: it runs
@@ -110,75 +121,70 @@ test('relay absent: the boot stops listening at the first DOM mutation, before a
   assert.deepEqual(page.listenedTypes(), [], 'nothing of the boot\'s is attached any more');
   assert.equal(page.observerCount(), 0, 'and the observer is disconnected');
 
-  // The page's first script now tries both roles.
-  assert.equal(rawDispatch(page.doc, greeting(ROLE_RELAY, HEX_NAME)), true, 'a forged relay greeting is not answered');
-  assert.equal(rawDispatch(page.doc, greeting(ROLE_BOOT, HEX_NAME)), true);
-  assert.equal(rawDispatch(page.doc, delivery(HEX_NAME, payload(['set-constant', ['x', '1']]))), true,
-    'and a delivery on the forged name is not taken');
+  // The page's first script now tries every role.
+  for (const role of [ROLE_RELAY, ROLE_TABLE, ROLE_BOOT]) {
+    assert.equal(greet(page, role, FORGED), false, `a forged greeting as "${role}" is not answered`);
+  }
+  assert.equal(deliver(page, FORGED, ['set-constant', ['x', '1']]), false, 'and a delivery on the forged name is not taken');
   assert.deepEqual(ran, []);
 });
 
-test('relay absent: without a MutationObserver the boot does not wait at all', () => {
+test('the boot keeps listening after it has heard a relay: a table may still load', async () => {
+  const page = makeDocument();
+  boot(page);
+
+  assert.equal(greet(page, ROLE_RELAY, RELAY), true, 'cancelled: the relay knows it was heard');
+  assert.deepEqual(page.listenedTypes(), [GREETING, RELAY], 'one channel, and still open to the rest of the batch');
+  assert.equal(greet(page, ROLE_TABLE, TABLE), true);
+  assert.equal(greet(page, ROLE_TABLE, TABLE_2), true);
+  assert.deepEqual(page.listenedTypes(), [GREETING, RELAY, TABLE, TABLE_2], 'each party has a name of its own');
+
+  page.mutate();
+  await settle();
+  assert.deepEqual(page.listenedTypes(), [RELAY, TABLE, TABLE_2],
+    'after the first mutation only the random names are left');
+  assert.equal(greet(page, ROLE_TABLE, FORGED), false);
+});
+
+test('parties that loaded first are waiting for the boot, and are heard while it greets', () => {
+  const page = makeDocument();
+  const relayAnswers = waitingParty(page, ROLE_RELAY, RELAY);
+  const tableAnswers = waitingParty(page, ROLE_TABLE, TABLE);
+
+  boot(page);
+
+  assert.deepEqual(relayAnswers, [true], 'the relay greeted again and was heard');
+  assert.deepEqual(tableAnswers, [true]);
+  assert.deepEqual(page.listenedTypes(), [GREETING, RELAY, TABLE]);
+});
+
+test('without a MutationObserver the boot hears who is already there and does not wait', () => {
   const page = makeDocument();
   const world = makeWorld(page);
   world.MutationObserver = undefined;
+  const relayAnswers = waitingParty(page, ROLE_RELAY, RELAY);
 
-  boot(page, world);
+  const { ran } = boot(page, world);
 
-  assert.deepEqual(page.listenedTypes(), [], 'a wait it cannot bound is a wait it must not start');
-});
-
-test('relay first: the boot learns it was heard and listens on its own name only', () => {
-  const page = makeDocument();
-  const heard = relayAlreadyListening(page);
-
-  const { ran } = boot(page);
-
-  assert.equal(heard.length, 1);
-  const own = heard[0];
-  assert.deepEqual(page.listenedTypes(), [own], 'the fixed name is released the moment the two have met');
-  assert.equal(page.observerCount(), 0);
-
-  assert.equal(rawDispatch(page.doc, delivery(own, payload(['set-constant', ['x', '1']], ['noeval', []]))), false,
-    'the delivery is acknowledged by cancelling it');
-  assert.deepEqual(ran, [['set-constant', ['x', '1']], ['noeval', []]]);
-  assert.deepEqual(page.listenedTypes(), [], 'one delivery per document: the name is released too');
-});
-
-test('relay second: the boot takes the relay\'s greeting and listens on the relay\'s name', () => {
-  const page = makeDocument();
-  const { ran } = boot(page);
-
-  assert.equal(rawDispatch(page.doc, greeting(ROLE_RELAY, HEX_NAME)), false, 'cancelled: the relay knows it was heard');
-  assert.deepEqual(page.listenedTypes(), [HEX_NAME]);
-  assert.equal(page.observerCount(), 0, 'nothing left to bound');
-
-  assert.equal(rawDispatch(page.doc, delivery(HEX_NAME, payload(['aopr', ['_sp_']]))), false);
-  assert.deepEqual(ran, [['aopr', ['_sp_']]]);
-});
-
-test('once the two have met, a second greeting is ignored', () => {
-  const page = makeDocument();
-  const { ran } = boot(page);
-  rawDispatch(page.doc, greeting(ROLE_RELAY, HEX_NAME));
-
-  assert.equal(rawDispatch(page.doc, greeting(ROLE_RELAY, OTHER_NAME)), true, 'not cancelled');
-  assert.deepEqual(page.listenedTypes(), [HEX_NAME], 'and the channel did not move');
-  assert.equal(rawDispatch(page.doc, delivery(OTHER_NAME, payload(['noeval', []]))), true);
-  assert.deepEqual(ran, []);
+  assert.deepEqual(relayAnswers, [true]);
+  assert.deepEqual(page.listenedTypes(), [RELAY], 'a wait it cannot bound is a wait it must not start');
+  assert.equal(greet(page, ROLE_TABLE, TABLE), false, 'a party that loads later is not heard');
+  assert.equal(deliver(page, RELAY, ['noeval', []]), true);
+  assert.deepEqual(ran, [['noeval', []]]);
 });
 
 test('a greeting that is not exactly a role and a 32-hex name is ignored', () => {
   const page = makeDocument();
   boot(page);
   const shapes = [
-    `${ROLE_BOOT}:${HEX_NAME}`,            // its own role
-    `${ROLE_RELAY}:${HEX_NAME.slice(1)}`,  // short
-    `${ROLE_RELAY}:${HEX_NAME}0`,          // long
-    `${ROLE_RELAY}:${'G'.repeat(32)}`,     // not hex
-    `${ROLE_RELAY}:${HEX_NAME.toUpperCase()}`,
-    `${ROLE_RELAY}${HEX_NAME}:`,
-    '', 7, null, { role: ROLE_RELAY, name: HEX_NAME },
+    `${ROLE_BOOT}:${RELAY}`,             // its own role
+    `${ROLE_RELAY}:${RELAY.slice(1)}`,   // short
+    `${ROLE_RELAY}:${RELAY}0`,           // long
+    `${ROLE_RELAY}:${'G'.repeat(32)}`,   // not hex
+    `${ROLE_TABLE}:${RELAY.toUpperCase()}`,
+    `x:${RELAY}`,
+    `${ROLE_RELAY}${RELAY}:`,
+    '', 7, null, { role: ROLE_RELAY, name: RELAY },
   ];
   for (const detail of shapes) {
     assert.equal(rawDispatch(page.doc, new CustomEvent(GREETING, { detail, cancelable: true })), true,
@@ -186,78 +192,192 @@ test('a greeting that is not exactly a role and a 32-hex name is ignored', () =>
   }
   // Not a CustomEvent at all: reading `detail` off it throws in a browser.
   assert.equal(rawDispatch(page.doc, new Event(GREETING, { cancelable: true })), true);
-  assert.deepEqual(page.listenedTypes(), [GREETING], 'still waiting for a real one');
+  assert.deepEqual(page.listenedTypes(), [GREETING], 'still listening for a real one');
 });
 
-test('before the first mutation the first well-formed greeting wins: the bounded window', () => {
+test('before the first mutation a well-formed greeting is taken, whoever sent it: the bounded window', () => {
   // No page script exists in this window in a parsed document; what can reach
   // it is another same-origin window's script. Pinned so the bound stays a
-  // decision: the wait ends at the first mutation and not one event later.
+  // decision: the listening ends at the first mutation and not one event later.
   const page = makeDocument();
   boot(page);
-  assert.equal(rawDispatch(page.doc, greeting(ROLE_RELAY, HEX_NAME)), false);
+  assert.equal(greet(page, ROLE_RELAY, FORGED), true);
+});
+
+// ---------------------------------------------------------------------------
+// The relay's delivery
+// ---------------------------------------------------------------------------
+
+test('the relay\'s delivery is run, acknowledged by cancelling it, and its name released', async () => {
+  const page = makeDocument();
+  const { ran } = boot(page);
+  greet(page, ROLE_RELAY, RELAY);
+  page.mutate();
+  await settle();
+
+  assert.equal(deliver(page, RELAY, ['set-constant', ['x', '1']], ['noeval', []]), true);
+  assert.deepEqual(ran, [['set-constant', ['x', '1']], ['noeval', []]]);
+  assert.deepEqual(page.listenedTypes(), [], 'one delivery per party: nothing of ours is attached to the document');
+  assert.equal(deliver(page, RELAY, ['aopr', ['x']]), false, 'a second one is neither run nor acknowledged');
+  assert.deepEqual(ran.length, 2);
 });
 
 test('a delivery that cannot be read is not acknowledged, and a good one still gets through', () => {
   const page = makeDocument();
   const { ran } = boot(page);
-  rawDispatch(page.doc, greeting(ROLE_RELAY, HEX_NAME));
+  greet(page, ROLE_RELAY, RELAY);
 
   for (const detail of [7, null, { a: 1 }, 'not json', '{"a":1}', '"text"']) {
-    assert.equal(rawDispatch(page.doc, delivery(HEX_NAME, detail)), true,
+    assert.equal(rawDispatch(page.doc, delivery(RELAY, detail)), true,
       `not acknowledged, so the relay reports it undelivered: ${JSON.stringify(detail)}`);
   }
-  assert.equal(rawDispatch(page.doc, new Event(HEX_NAME, { cancelable: true })), true);
+  assert.equal(rawDispatch(page.doc, new Event(RELAY, { cancelable: true })), true);
   assert.deepEqual(ran, []);
 
-  assert.equal(rawDispatch(page.doc, delivery(HEX_NAME, payload(['noeval', []]))), false);
+  assert.equal(deliver(page, RELAY, ['noeval', []]), true);
   assert.deepEqual(ran, [['noeval', []]]);
 });
 
 test('entries that are not [name, args] are skipped; the rest still run', () => {
   const page = makeDocument();
   const { ran } = boot(page);
-  rawDispatch(page.doc, greeting(ROLE_RELAY, HEX_NAME));
+  greet(page, ROLE_RELAY, RELAY);
 
   const mixed = JSON.stringify([
     ['noeval', []], 'noeval', [7, []], ['aopr'], ['aopr', 'x'], null, { name: 'aopr', args: [] }, ['aopw', ['y']],
   ]);
-  assert.equal(rawDispatch(page.doc, delivery(HEX_NAME, mixed)), false);
+  assert.equal(rawDispatch(page.doc, delivery(RELAY, mixed)), false);
   assert.deepEqual(ran, [['noeval', []], ['aopw', ['y']]]);
 });
 
-test('one delivery per document: a second one is neither run nor acknowledged', () => {
+// ---------------------------------------------------------------------------
+// Tables: at most once
+// ---------------------------------------------------------------------------
+
+test('with a relay heard, a table\'s specs run the moment they are delivered', () => {
   const page = makeDocument();
   const { ran } = boot(page);
-  rawDispatch(page.doc, greeting(ROLE_RELAY, HEX_NAME));
-  rawDispatch(page.doc, delivery(HEX_NAME, payload(['noeval', []])));
+  greet(page, ROLE_RELAY, RELAY);
 
-  assert.equal(rawDispatch(page.doc, delivery(HEX_NAME, payload(['aopr', ['x']]))), true);
+  assert.equal(greet(page, ROLE_TABLE, TABLE), true);
+  assert.equal(deliver(page, TABLE, ['aopr', ['_sp_']]), true);
+  assert.deepEqual(ran, [['aopr', ['_sp_']]], 'at document_start, ahead of the worker\'s reply');
+});
+
+test('a table that delivers before any relay is held, and runs when the relay is heard', () => {
+  const page = makeDocument();
+  const { ran } = boot(page);
+
+  greet(page, ROLE_TABLE, TABLE);
+  assert.equal(deliver(page, TABLE, ['aopr', ['_sp_']]), true, 'taken, so the table is done');
+  greet(page, ROLE_TABLE, TABLE_2);
+  deliver(page, TABLE_2, ['noeval', []]);
+  assert.deepEqual(ran, [], 'nothing runs until a relay vouches for the frame');
+
+  greet(page, ROLE_RELAY, RELAY);
+  assert.deepEqual(ran, [['aopr', ['_sp_']], ['noeval', []]], 'in the order the tables delivered');
+});
+
+test('held specs are dropped, unrun, when the listening ends without a relay', async () => {
+  const page = makeDocument();
+  const { ran } = boot(page);
+  greet(page, ROLE_TABLE, TABLE);
+  deliver(page, TABLE, ['aopr', ['_sp_']]);
+
+  page.mutate();
+  await settle();
+
+  // No relay can be heard now, so the content script will report the specs
+  // undelivered and the worker's own injection will run the whole list. What
+  // the table brought must never have run here.
+  assert.equal(greet(page, ROLE_RELAY, RELAY), false);
+  assert.deepEqual(ran, []);
+  assert.deepEqual(page.listenedTypes(), []);
+});
+
+test('a scriptlet that touches the DOM as it runs does not end the wait for the rest of the batch', async () => {
+  const page = makeDocument();
+  const world = makeWorld(page);
+  const ran = [];
+  startBoot(world, (name, args) => {
+    ran.push([name, args]);
+    if (name === 'spoof-css') page.mutate(); // inserts a <style>, say
+  });
+  greet(page, ROLE_RELAY, RELAY);
+  greet(page, ROLE_TABLE, TABLE);
+  deliver(page, TABLE, ['spoof-css', ['.ad']]);
+
+  // The table's script ends; the microtask checkpoint before the next one.
+  await settle();
+
+  assert.deepEqual(page.listenedTypes(), [GREETING, RELAY], 'our own mutation was taken back, not counted');
+  assert.equal(greet(page, ROLE_TABLE, TABLE_2), true, 'the next table in the batch is still heard');
+
+  page.mutate(); // the parser's, this time
+  await settle();
+  assert.deepEqual(page.listenedTypes(), [RELAY, TABLE_2]);
+});
+
+test('an unreadable relay delivery: refused while nothing has run here, taken once something has', () => {
+  // Refused means the worker runs the whole list through its own injection,
+  // with its own double-execution guard. That may only happen while this
+  // boot has run nothing.
+  const untouched = makeDocument();
+  const first = boot(untouched);
+  greet(untouched, ROLE_RELAY, RELAY);
+  assert.equal(rawDispatch(untouched.doc, delivery(RELAY, 'not json')), true, 'refused: the fallback runs everything, once');
+  assert.deepEqual(first.ran, []);
+
+  const touched = makeDocument();
+  const second = boot(touched);
+  greet(touched, ROLE_RELAY, RELAY);
+  greet(touched, ROLE_TABLE, TABLE);
+  deliver(touched, TABLE, ['aopr', ['_sp_']]);
+  assert.equal(rawDispatch(touched.doc, delivery(RELAY, 'not json')), false,
+    'taken: a fallback now would run the table\'s spec a second time');
+  assert.deepEqual(second.ran, [['aopr', ['_sp_']]]);
+});
+
+test('an unreadable table delivery is ignored, and a table\'s second delivery too', () => {
+  const page = makeDocument();
+  const { ran } = boot(page);
+  greet(page, ROLE_RELAY, RELAY);
+  greet(page, ROLE_TABLE, TABLE);
+
+  assert.equal(rawDispatch(page.doc, delivery(TABLE, 'not json')), true);
+  assert.equal(deliver(page, TABLE, ['noeval', []]), true);
+  assert.equal(deliver(page, TABLE, ['aopr', ['x']]), false);
   assert.deepEqual(ran, [['noeval', []]]);
 });
 
-test('a spec named twice in one delivery runs once, through the registry\'s own dedupe', async () => {
+test('a spec that arrives from a table and again from the relay runs once', async () => {
   const { createDispatcher, REGISTRY } = await import('./registry.js');
   const calls = [];
   REGISTRY.set('__test-once', (...args) => { calls.push(args); });
   try {
     const page = makeDocument();
     startBoot(makeWorld(page), createDispatcher().run);
-    rawDispatch(page.doc, greeting(ROLE_RELAY, HEX_NAME));
-    rawDispatch(page.doc, delivery(HEX_NAME, payload(
-      ['__test-once', ['1']], ['__test-once', ['1']], ['__test-once', ['2']],
-    )));
+    greet(page, ROLE_RELAY, RELAY);
+    greet(page, ROLE_TABLE, TABLE);
+    deliver(page, TABLE, ['__test-once', ['1']], ['__test-once', ['1']]);
+    deliver(page, RELAY, ['__test-once', ['1']], ['__test-once', ['2']]);
   } finally {
     REGISTRY.delete('__test-once');
   }
   assert.deepEqual(calls, [['1'], ['2']]);
 });
 
-test('natives the page replaces after load cannot stop, forge or watch a delivery', () => {
+// ---------------------------------------------------------------------------
+// A hostile page
+// ---------------------------------------------------------------------------
+
+test('natives the page replaces after load cannot stop, forge or watch a delivery', async () => {
   const page = makeDocument();
   const world = makeWorld(page);
   const { ran } = boot(page, world);
-  rawDispatch(page.doc, greeting(ROLE_RELAY, HEX_NAME));
+  greet(page, ROLE_RELAY, RELAY);
+  page.mutate();
+  await settle();
 
   // The page's scripts are running now, and it replaces everything it can.
   const seen = [];
@@ -271,6 +391,7 @@ test('natives the page replaces after load cannot stop, forge or watch a deliver
   world.Event.prototype.preventDefault = spy('preventDefault');
   Object.defineProperty(world.CustomEvent.prototype, 'detail', { get: spy('detail') });
   world.CustomEvent = spy('CustomEvent');
+  world.MutationObserver.prototype.takeRecords = spy('takeRecords');
   world.MutationObserver = spy('MutationObserver');
 
   const real = { parse: JSON.parse, isArray: Array.isArray, apply: Reflect.apply };
@@ -279,7 +400,7 @@ test('natives the page replaces after load cannot stop, forge or watch a deliver
   Array.isArray = spy('Array.isArray');
   Reflect.apply = spy('Reflect.apply');
   try {
-    acknowledged = rawDispatch(page.doc, delivery(HEX_NAME, payload(['aopr', ['_sp_']]))) === false;
+    acknowledged = rawDispatch(page.doc, delivery(RELAY, payload(['aopr', ['_sp_']]))) === false;
   } finally {
     JSON.parse = real.parse;
     Array.isArray = real.isArray;

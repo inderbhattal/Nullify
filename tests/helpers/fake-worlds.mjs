@@ -18,6 +18,17 @@
  * node: observers are told in a microtask, which is when a real
  * MutationObserver callback runs — after the current script, before the next.
  */
+// The bookkeeping reads an event the way the platform would, not through a
+// world's own `detail` accessor, which a test may have replaced.
+const readPlatformDetail = Object.getOwnPropertyDescriptor(CustomEvent.prototype, 'detail').get;
+function platformDetail(event) {
+  try {
+    return readPlatformDetail.call(event);
+  } catch {
+    return undefined; // not a CustomEvent
+  }
+}
+
 export function makeDocument() {
   const listeners = new Map(); // type -> Set<listener>
   const observers = new Set();
@@ -36,7 +47,7 @@ export function makeDocument() {
     }
 
     dispatchEvent(event) {
-      dispatched.push({ type: event.type, detail: event.detail, cancelable: event.cancelable });
+      dispatched.push({ type: event.type, detail: platformDetail(event), cancelable: event.cancelable });
       return super.dispatchEvent(event);
     }
   }

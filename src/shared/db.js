@@ -166,6 +166,26 @@ export class RulesDB {
     });
   }
 
+  /**
+   * Every scriptlet rule in the active index, in index order. What the
+   * scriptlet tables are compiled from (`docStartScriptlets`): a generic rule
+   * comes back with the `domains: []` it was given, not the `['']` it is
+   * indexed under.
+   */
+  async getAllScriptletRules() {
+    const db = await this.open();
+    return new Promise((resolve, reject) => {
+      const transaction = db.transaction([STORE_SCRIPTLET], 'readonly');
+      rejectOnAbortOrError(transaction, reject);
+      const request = transaction.objectStore(STORE_SCRIPTLET).getAll();
+      request.onsuccess = (event) => {
+        const rules = event.target.result || [];
+        resolve(rules.map((rule) =>
+          (rule.domains?.length === 1 && rule.domains[0] === '' ? { ...rule, domains: [] } : rule)));
+      };
+    });
+  }
+
   /** Get scriptlets matching a domain. */
   async getScriptletRules(hostname) {
     const db = await this.open();

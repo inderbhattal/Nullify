@@ -31,6 +31,8 @@ export default (_env = {}, argv = {}) => ({
     'scriptlets-main': './src/scriptlets/main-boot.js',
     // Its isolated-world partner: hands the page's specs to that boot.
     'scriptlet-relay': './src/content/scriptlet-relay.js',
+    // What a scriptlet table runs in the page: the lookup, and no scriptlet.
+    'scriptlet-table': './src/scriptlets/table-entry.js',
   },
 
   output: {

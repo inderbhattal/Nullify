@@ -4,14 +4,15 @@
  * The protocol is described in src/shared/scriptlet-channel.js. This end runs
  * in the extension's isolated world, where no page script can reach a
  * prototype or a variable; what a page CAN do is dispatch events at the
- * document, so everything arriving that way is validated and nothing is ever
- * answered on a name the page could know:
+ * document, so everything arriving that way is validated:
  *
- *   - the greeting is answered by cancelling it, never with an event;
- *   - the fixed-name listener is released the moment the two sides meet, at
- *     the first DOM mutation if no boot comes (before the parser can run a
- *     page script), and in any case when the specs are handed over;
- *   - the delivery is one event on a 128-bit random name, carrying one string.
+ *   - it greets when it loads, and once more each time it hears a boot greet,
+ *     until a boot has cancelled one of its greetings;
+ *   - it listens on the fixed name only until then, or until the first DOM
+ *     mutation if no boot comes (before the parser can run a page script), and
+ *     in any case no longer than the moment the specs are handed over;
+ *   - the delivery is one event on its own 128-bit random name, carrying one
+ *     string.
  *
  * `deliver()` reports whether a boot took the specs. When it did not — no
  * boot in this frame, or one that could not read them — the content script
@@ -31,7 +32,8 @@ export function startRelay(env) {
   const own = randomChannelName(env.crypto);
   const CustomEventCtor = env.CustomEvent;
 
-  let channel = null;
+  let heard = false;
+  let spent = false;
   let listening = false;
   let observer = null;
 
@@ -45,24 +47,28 @@ export function startRelay(env) {
     }
   };
 
+  const greet = () => {
+    const cancelled = doc.dispatchEvent(
+      new CustomEventCtor(GREETING, { detail: `${ROLE_RELAY}:${own}`, cancelable: true })
+    ) === false;
+    if (cancelled) {
+      // A boot took our name: it will accept the delivery on it.
+      heard = true;
+      stopListening();
+    }
+  };
+
   function onGreeting(event) {
-    const name = partnerName(event.detail, ROLE_BOOT);
-    if (name === null) return; // our own greeting, or not one at all
-    event.preventDefault(); // the boot reads this as "heard"
-    channel = name;
-    stopListening();
+    // Ours, a table's, or not a greeting at all: only a boot is answered.
+    if (partnerName(event.detail, ROLE_BOOT) === null) return;
+    // A boot has just loaded and is listening now. Say who we are again.
+    greet();
   }
 
   listening = true;
   doc.addEventListener(GREETING, onGreeting);
-  const heard = doc.dispatchEvent(
-    new CustomEventCtor(GREETING, { detail: `${ROLE_RELAY}:${own}`, cancelable: true })
-  ) === false;
-  if (heard) {
-    // A boot was already listening and took our name.
-    channel = own;
-    stopListening();
-  } else if (listening) {
+  greet();
+  if (listening) {
     if (typeof env.MutationObserver !== 'function') {
       stopListening(); // a wait that cannot be bounded is not started
     } else {
@@ -80,10 +86,9 @@ export function startRelay(env) {
     deliver(payload) {
       // Whatever happens next, nothing can meet us any more.
       stopListening();
-      if (typeof payload !== 'string' || payload === '' || channel === null) return false;
-      const name = channel;
-      channel = null;
-      return doc.dispatchEvent(new CustomEventCtor(name, { detail: payload, cancelable: true })) === false;
+      if (typeof payload !== 'string' || payload === '' || !heard || spent) return false;
+      spent = true;
+      return doc.dispatchEvent(new CustomEventCtor(own, { detail: payload, cancelable: true })) === false;
     },
   };
 }

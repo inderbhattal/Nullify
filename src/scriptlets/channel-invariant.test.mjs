@@ -1,0 +1,210 @@
+/**
+ * The document-start channel with all three parties: at most once, and never
+ * zero times (flag `docStartScriptlets`).
+ *
+ * A frame's scriptlets can arrive three ways: from a table, at
+ * `document_start`; from the relay, when the worker has answered; and, when no
+ * boot took the relay's delivery, from the worker's own injection into the
+ * boot-key bundle, which has a double-execution guard of its own. A spec that
+ * ran from a table and then again from that injection has run twice — two
+ * clicks, a timer adjusted twice.
+ *
+ * The rule that prevents it lives in the boot: a table's specs run only once a
+ * relay has been heard. This file plays every order in which the boot, the
+ * relay and up to two tables can load, with each of them absent, with the
+ * document's first mutation falling before, between or after them, and with
+ * the worker's reply arriving at the end or straight after the relay; and
+ * checks, every time, that each spec the worker lists for the frame ran
+ * exactly once, and that nothing of ours is left listening on the fixed name.
+ *
+ * Real code throughout: boot-channel.js, relay-channel.js, table-runtime.js
+ * and two dispatchers from registry.js, one per bundle.
+ */
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import { makeDocument, makeWorld, settle } from '../../tests/helpers/fake-worlds.mjs';
+import { GREETING, TABLE_HANDOFF, encodeScriptletSpec, encodeScriptletSpecs } from '../shared/scriptlet-channel.js';
+import { startRelay } from '../content/relay-channel.js';
+import { startBoot } from './boot-channel.js';
+import { startTable } from './table-runtime.js';
+
+globalThis.window = globalThis;
+const { createDispatcher, REGISTRY } = await import('./registry.js');
+
+// ---------------------------------------------------------------------------
+// The frame
+// ---------------------------------------------------------------------------
+
+const HOST = 'news.example';
+const A = { name: '__inv-a', args: ['1'] };
+const TOUCH = { name: '__inv-touch', args: [] }; // touches the DOM as it runs
+const B = { name: '__inv-b', args: ['2'] };
+const LATE = { name: '__inv-late', args: [] }; // in no table: an entity-scoped rule, say
+const FULL = [A, TOUCH, B, LATE]; // what the worker lists for this frame
+const PAYLOAD = encodeScriptletSpecs(FULL);
+const TABLES = { T1: [A, TOUCH], T2: [B, A] }; // they overlap on A
+
+const label = (spec) => `${spec.name}(${spec.args.join(',')})`;
+let current = null;
+for (const spec of FULL) {
+  REGISTRY.set(spec.name, (...args) => {
+    const key = `${spec.name}(${args.join(',')})`;
+    current.counts.set(key, (current.counts.get(key) || 0) + 1);
+    if (spec === TOUCH) current.page.mutate();
+  });
+}
+
+const tableJson = (specs) => JSON.stringify({
+  s: specs.map(encodeScriptletSpec),
+  h: { [HOST]: specs.map((_, index) => index) },
+});
+
+/**
+ * Load the parties in `order`. `mutateBefore` is the index of the party the
+ * document's first foreign mutation precedes (order.length: after them all;
+ * null: not until the page gets going). `replyAfterRelay` delivers the
+ * worker's reply as soon as the relay has loaded instead of at the end.
+ */
+async function play({ order, mutateBefore = null, replyAfterRelay = false }) {
+  const page = makeDocument();
+  current = { page, counts: new Map() };
+  const main = { ...makeWorld(page), location: { hostname: HOST } }; // the boot's world, and the tables'
+  const bootRun = createDispatcher().run;
+  const fallbackRun = createDispatcher().run; // the boot-key bundle has its own guard
+  let relay = null;
+  let taken = null;
+
+  // content-main.js, when the worker has answered.
+  const handOver = () => {
+    taken = relay !== null && relay.deliver(PAYLOAD) === true;
+    if (!taken) for (const spec of FULL) fallbackRun(spec.name, spec.args);
+  };
+
+  for (let i = 0; i < order.length; i++) {
+    if (mutateBefore === i) page.mutate();
+    await settle(); // the microtask checkpoint between two scripts
+    const party = order[i];
+    if (party === 'B') {
+      startBoot(main, bootRun);
+    } else if (party === 'R') {
+      relay = startRelay(makeWorld(page));
+      if (replyAfterRelay) {
+        await settle();
+        handOver();
+      }
+    } else {
+      Object.defineProperty(main, TABLE_HANDOFF, { value: tableJson(TABLES[party]), configurable: true });
+      startTable(main);
+      assert.equal(TABLE_HANDOFF in main, false, 'the hand-off is gone before the table\'s script returns');
+    }
+  }
+  if (mutateBefore === order.length) page.mutate();
+  await settle();
+  const early = new Map(current.counts);
+  if (taken === null) handOver();
+
+  page.mutate(); // the page gets going
+  await settle();
+  return { page, counts: current.counts, early, taken };
+}
+
+function* permutations(items) {
+  if (items.length <= 1) {
+    yield items;
+    return;
+  }
+  for (let i = 0; i < items.length; i++) {
+    for (const rest of permutations([...items.slice(0, i), ...items.slice(i + 1)])) yield [items[i], ...rest];
+  }
+}
+
+function* subsets(items) {
+  for (let mask = 0; mask < 1 << items.length; mask++) {
+    yield items.filter((_, index) => mask & (1 << index));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Every order, every absence, every position of the first mutation
+// ---------------------------------------------------------------------------
+
+test('every spec runs exactly once, whatever loads, in whatever order, wherever the first mutation falls', async () => {
+  let scenarios = 0;
+  let onNewPath = 0;
+  for (const parties of subsets(['B', 'R', 'T1', 'T2'])) {
+    for (const order of permutations(parties)) {
+      const positions = [null, ...order.map((_, index) => index), order.length];
+      for (const mutateBefore of positions) {
+        for (const replyAfterRelay of (order.includes('R') ? [false, true] : [false])) {
+          const where = `${order.join(' ') || '(nothing)'} | first mutation before #${mutateBefore} | reply ${replyAfterRelay ? 'after relay' : 'last'}`;
+          const { page, counts, taken } = await play({ order, mutateBefore, replyAfterRelay });
+          scenarios += 1;
+
+          for (const spec of FULL) {
+            assert.equal(counts.get(label(spec)) || 0, 1, `${label(spec)} ran ${counts.get(label(spec)) || 0} times: ${where}`);
+          }
+          assert.ok(!page.listenedTypes().includes(GREETING), `still listening on the fixed name: ${where}`);
+          assert.equal(page.observerCount(), 0, `an observer is still connected: ${where}`);
+
+          // With a boot and a relay in one uninterrupted batch, the new path
+          // is the one that served the frame.
+          const uninterrupted = mutateBefore === null || mutateBefore === 0 || mutateBefore === order.length;
+          const bootBeforeReply = !replyAfterRelay || order.indexOf('B') < order.indexOf('R');
+          if (order.includes('B') && order.includes('R') && uninterrupted && bootBeforeReply) {
+            assert.equal(taken, true, `the boot should have taken the delivery: ${where}`);
+            onNewPath += 1;
+          }
+          if (!order.includes('B') || !order.includes('R')) {
+            assert.equal(taken, false, `nothing can take a delivery without both: ${where}`);
+          }
+        }
+      }
+    }
+  }
+  assert.ok(scenarios > 500, `played ${scenarios} scenarios`);
+  assert.ok(onNewPath > 100, `${onNewPath} of them were served by the boot`);
+});
+
+test('in an uninterrupted batch a table\'s specs run before the worker has answered, in every order', async () => {
+  for (const order of permutations(['B', 'R', 'T1', 'T2'])) {
+    const { early, counts, taken } = await play({ order });
+    const where = order.join(' ');
+    for (const spec of [A, TOUCH, B]) assert.equal(early.get(label(spec)), 1, `${label(spec)} had not run early: ${where}`);
+    assert.equal(early.get(label(LATE)) || 0, 0, `${label(LATE)} is in no table: ${where}`);
+    assert.equal(counts.get(label(LATE)), 1);
+    assert.equal(taken, true);
+  }
+});
+
+test('a table runs nothing early when no relay is there to vouch for the frame', async () => {
+  for (const order of permutations(['B', 'T1', 'T2'])) {
+    const { early, counts, taken } = await play({ order });
+    assert.equal(early.size, 0, `ran early without a relay: ${order.join(' ')}`);
+    assert.equal(taken, false);
+    for (const spec of FULL) assert.equal(counts.get(label(spec)), 1, 'the fallback ran the whole list, once');
+  }
+});
+
+test('a table that loads after the relay\'s delivery still adds nothing twice', async () => {
+  // The boot has not seen a mutation yet, so it is still listening when the
+  // worker's reply arrives and when the tables finally load.
+  const { counts, taken, early } = await play({ order: ['B', 'R', 'T1', 'T2'], replyAfterRelay: true });
+  assert.equal(taken, true);
+  for (const spec of FULL) assert.equal(counts.get(label(spec)), 1);
+  assert.equal(early.get(label(A)), 1);
+});
+
+test('a relay that gave up before the boot loaded: the fallback runs everything, the tables nothing', async () => {
+  const { counts, taken, early } = await play({ order: ['R', 'B', 'T1'], replyAfterRelay: true });
+  assert.equal(taken, false);
+  for (const spec of FULL) assert.equal(counts.get(label(spec)), 1);
+  assert.equal(early.get(label(A)), 1, 'from the fallback: the worker had already been asked');
+});
+
+test('a first mutation between the table and the relay costs the early run, never a second run', async () => {
+  const { counts, taken, early } = await play({ order: ['B', 'T1', 'R'], mutateBefore: 2 });
+  assert.equal(taken, false, 'the boot had stopped listening when the relay loaded');
+  assert.equal(early.size, 0, 'and had dropped what the table brought');
+  for (const spec of FULL) assert.equal(counts.get(label(spec)), 1);
+});

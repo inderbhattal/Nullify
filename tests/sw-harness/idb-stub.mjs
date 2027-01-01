@@ -55,6 +55,7 @@ export function makeIndexedDBStub() {
           if (storeData.keyPath != null) value = { ...value, [storeData.keyPath]: key };
         }
         storeData.records.set(key, structuredClone(value));
+        storeData.version = (storeData.version || 0) + 1;
         const request = makeRequest();
         fireSuccess(request, key);
         return request;
@@ -75,6 +76,7 @@ export function makeIndexedDBStub() {
       delete(key) {
         if (failure) throw failure;
         storeData.records.delete(key);
+        storeData.version = (storeData.version || 0) + 1;
         const request = makeRequest();
         fireSuccess(request, undefined);
         return request;
@@ -82,6 +84,7 @@ export function makeIndexedDBStub() {
       clear() {
         if (failure) throw failure;
         storeData.records.clear();
+        storeData.version = (storeData.version || 0) + 1;
         const request = makeRequest();
         fireSuccess(request, undefined);
         return request;
@@ -102,14 +105,28 @@ export function makeIndexedDBStub() {
         return {
           getAll(key) {
             if (failure) throw failure;
-            const matches = [];
-            for (const record of storeData.records.values()) {
-              const indexed = record?.[def.keyPath];
-              const hit = def.multiEntry && Array.isArray(indexed)
-                ? indexed.includes(key)
-                : indexed === key;
-              if (hit) matches.push(structuredClone(record));
+            // The records grouped by index key, rebuilt only when the store
+            // has changed. A scan per query made one lookup cost 0.6 ms with
+            // the shipped scriptlet index loaded, which put the table parity
+            // test (tens of thousands of lookups) out of reach.
+            if (storeData.indexCache?.records !== storeData.records || storeData.indexCache.size !== storeData.records.size
+              || storeData.indexCache.version !== storeData.version) {
+              storeData.indexCache = { records: storeData.records, size: storeData.records.size, version: storeData.version, byIndex: new Map() };
             }
+            let grouped = storeData.indexCache.byIndex.get(name);
+            if (!grouped) {
+              grouped = new Map();
+              for (const record of storeData.records.values()) {
+                const indexed = record?.[def.keyPath];
+                const keys = def.multiEntry && Array.isArray(indexed) ? new Set(indexed) : [indexed];
+                for (const indexKey of keys) {
+                  if (!grouped.has(indexKey)) grouped.set(indexKey, []);
+                  grouped.get(indexKey).push(record);
+                }
+              }
+              storeData.indexCache.byIndex.set(name, grouped);
+            }
+            const matches = (grouped.get(key) || []).map((record) => structuredClone(record));
             const request = makeRequest();
             fireSuccess(request, matches);
             return request;

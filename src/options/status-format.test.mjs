@@ -377,3 +377,34 @@ test('7.4: a successful load unlocks the editor with the stored text — includi
   assert.equal(odd.loaded, true);
   assert.equal(odd.filters, '');
 });
+
+// ---------------------------------------------------------------------------
+// docStartScriptlets — the About line
+// ---------------------------------------------------------------------------
+
+test('scriptlet path: nothing is shown unless the flag is on', async () => {
+  const { scriptletPathStatusText } = await import('./status-format.js');
+  for (const status of [null, undefined, {}, { flag: 'unset' }, { flag: 'off', available: true, tables: 3 }]) {
+    assert.equal(scriptletPathStatusText(status), '', JSON.stringify(status));
+  }
+});
+
+test('scriptlet path: allowed says so, with the number of tables', async () => {
+  const { scriptletPathStatusText } = await import('./status-format.js');
+  assert.equal(scriptletPathStatusText({ flag: 'on', available: true, tables: 65 }),
+    'Early scriptlets: user scripts are allowed, 65 tables registered.');
+  assert.equal(scriptletPathStatusText({ flag: 'on', available: true, tables: 1 }),
+    'Early scriptlets: user scripts are allowed, 1 table registered.');
+  assert.match(scriptletPathStatusText({ flag: 'on', available: true }), /0 tables registered/);
+});
+
+test('scriptlet path: not allowed names both switches and says nothing is lost', async () => {
+  const { scriptletPathStatusText } = await import('./status-format.js');
+  for (const available of [false, null, undefined]) {
+    const text = scriptletPathStatusText({ flag: 'on', available, tables: 0 });
+    assert.match(text, /not allowed/);
+    assert.match(text, /Allow User Scripts.*Chrome 138/s, 'the per-extension toggle, from 138');
+    assert.match(text, /Developer mode.*earlier/s, 'and Developer mode before it');
+    assert.match(text, /arrive with the page's first message/, 'the late path still works');
+  }
+});

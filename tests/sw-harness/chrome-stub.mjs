@@ -187,7 +187,7 @@ function validateDnrRuleSchema(rule) {
   }
 }
 
-export function makeChromeStub({ extensionId = 'nullify-test-id' } = {}) {
+export function makeChromeStub({ extensionId = 'nullify-test-id', userScripts: userScriptsMode = 'available' } = {}) {
   const calls = new CallLog();
   const listenerEvents = [];
 
@@ -439,6 +439,66 @@ export function makeChromeStub({ extensionId = 'nullify-test-id' } = {}) {
     },
   };
 
+  // ---- chrome.userScripts ----
+  // Three states a worker can meet. 'available': the user has allowed user
+  // scripts. 'absent': the namespace is undefined (Chrome 138+ with the
+  // per-extension toggle off) — the stub is built without it, and a test puts
+  // `stub._userScripts` back to model the toggle being switched on.
+  // 'refusing': the namespace exists and every call rejects (before 138,
+  // without Developer mode); flip `_refusing` to move between the two.
+  const userScripts = {
+    _registered: new Map(), // id -> script
+    _refusing: userScriptsMode === 'refusing',
+    _enter(api, detail) {
+      calls.push({ api: `userScripts.${api}`, ...detail });
+      if (userScripts._refusing) {
+        throw new Error("The 'userScripts' API is only available for users in developer mode.");
+      }
+    },
+    async getScripts({ ids = null } = {}) {
+      const all = [...userScripts._registered.values()];
+      const out = (ids ? all.filter((s) => ids.includes(s.id)) : all).map((s) => structuredClone(s));
+      // How much code this read carried across the API boundary.
+      const codeBytes = out.reduce((n, s) => n + (s.js || []).reduce((m, src) => m + (src.code?.length || 0), 0), 0);
+      userScripts._enter('getScripts', { ids, returned: out.length, codeBytes });
+      return out;
+    },
+    async register(scripts) {
+      userScripts._enter('register', { ids: scripts.map((s) => s.id) });
+      for (const script of scripts) {
+        if (userScripts._registered.has(script.id)) throw new Error(`Duplicate script ID '${script.id}'`);
+        if (!Array.isArray(script.matches) || script.matches.length === 0) throw new Error('matches must be specified');
+        if (!Array.isArray(script.js) || script.js.length === 0) throw new Error('js must be a non-empty array');
+        for (const source of script.js) {
+          if ((typeof source.code === 'string') === (typeof source.file === 'string')) {
+            throw new Error('Exactly one of file or code must be specified');
+          }
+        }
+      }
+      for (const script of scripts) userScripts._registered.set(script.id, structuredClone(script));
+    },
+    async update(scripts) {
+      userScripts._enter('update', { ids: scripts.map((s) => s.id) });
+      for (const script of scripts) {
+        if (!userScripts._registered.has(script.id)) throw new Error(`Nonexistent script ID '${script.id}'`);
+      }
+      for (const script of scripts) {
+        userScripts._registered.set(script.id, { ...userScripts._registered.get(script.id), ...structuredClone(script) });
+      }
+    },
+    async unregister({ ids = null } = {}) {
+      userScripts._enter('unregister', { ids });
+      if (ids === null) {
+        userScripts._registered.clear();
+        return;
+      }
+      for (const id of ids) {
+        if (!userScripts._registered.has(id)) throw new Error(`Nonexistent script ID '${id}'`);
+      }
+      for (const id of ids) userScripts._registered.delete(id);
+    },
+  };
+
   // ---- chrome.tabs ----
   const tabs = {
     _tabs: new Map(), // id -> tab
@@ -627,6 +687,8 @@ export function makeChromeStub({ extensionId = 'nullify-test-id' } = {}) {
     },
     declarativeNetRequest: dnr,
     scripting,
+    ...(userScriptsMode === 'absent' ? {} : { userScripts }),
+    _userScripts: userScripts,
     tabs,
     webNavigation,
     alarms,

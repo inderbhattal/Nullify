@@ -90,7 +90,7 @@ function fnv1a(text, seed = 0x811c9dc5) {
 }
 
 /** 64 bits of content hash as 16 hex digits: two FNV passes from different seeds. */
-function contentHash(text) {
+export function contentHash(text) {
   const hex = (n) => n.toString(16).padStart(8, '0');
   return hex(fnv1a(text)) + hex(fnv1a(text, 0x9747b28c));
 }

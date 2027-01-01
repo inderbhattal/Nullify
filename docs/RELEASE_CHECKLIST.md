@@ -256,7 +256,8 @@ node scripts/serve-detectors.mjs   # loopback only; prints each page load's resu
       - `handover-answer` — `pass`. `detected` means one side was
         still listening when the page's scripts ran; the summary says
         which.
-      - `head-script-race` — still `detected`: the specs arrive with the
+      - `head-script-race` — depends on user scripts, see the next step.
+        Without them it is still `detected`: the specs arrive with the
         worker's reply. Note the worst "+N ms" beside the flag-off figure;
         it should be smaller, and by how much is the result of this run.
       - `stack-trace-url` — note the file it names
@@ -281,6 +282,62 @@ node scripts/serve-detectors.mjs   # loopback only; prints each page load's resu
   - [ ] Run the YouTube section above again with the flag on.
   - [ ] `chrome.runtime.sendMessage({type:'GET_ERROR_REPORT'})` shows no
         `scriptlet:registration` entry.
+- [ ] **`docStartScriptlets`: with and without user scripts.** The flag-on
+      run has two halves. With user scripts allowed, the worker also
+      registers scriptlet tables through `chrome.userScripts`, which hand a
+      page its scriptlets at `document_start`; without, the run above is
+      all there is. Options → Settings → About says which half you are in,
+      and how to switch. Chrome 138 and later: chrome://extensions →
+      Nullify → Details → "Allow User Scripts". Earlier versions: Developer
+      mode, which an unpacked install already has, so only the first half
+      can be run there. The switch takes effect when the extension next
+      starts: `chrome.runtime.reload()`.
+  - [ ] **Not allowed.** About reads "user scripts are not allowed".
+        In the worker console `chrome.userScripts` is `undefined`.
+        Reload both fixture pages and record:
+      - `filters-active` — every trap, on both pages.
+      - `head-script-race` — `detected`, on both pages.
+      - `new-globals` — `pass`, on both pages.
+      - `handover-answer` — `pass`, on both pages.
+  - [ ] **Allowed.** About reads "user scripts are allowed, N tables
+        registered"; with the fixture's lines in My Filters N is at least
+        one, the user's table.
+        `(await chrome.userScripts.getScripts({ ids: ['nullify-scriptlet-table-stamp'] }))[0].js[0].code`
+        lists the table ids, and every id in it is registered with
+        `world: "MAIN"`, three `js` sources and the four YouTube patterns in
+        `excludeMatches`. Reload both fixture pages and record:
+      - `filters-active` — every trap, on both pages.
+      - `head-script-race` — this is the probe the tables exist for. On
+        `/` it should now be `pass`: every active trap in place before
+        the first inline script. On `/csp/` record what it says: a table's
+        data is injected as code, and whether a strict page policy lets a
+        MAIN-world user script's code run is not known. `detected` there
+        with `pass` on `/` means it does not, and the tables belong in
+        the user-script world instead (`TABLE_WORLD` in
+        `src/background/scriptlet-registration.js`).
+      - `new-globals` — `pass`, on both pages. The table's hand-off
+        (`__c7b1e09f`) exists only while its three sources run; if it is
+        listed, the cleanup did not.
+      - `handover-answer` — `pass`, on both pages: the boot now listens
+        until the document's first mutation, so this is the run that shows
+        it stops there.
+  - [ ] Frame cost, allowed against not allowed. In DevTools → Performance,
+        record a reload of the fixture in each half and note the time under
+        "Evaluate script" before the first inline script
+        (`scriptlets-main.js`, `scriptlet-relay.js`, and with tables the
+        three table sources). Note the extension's and one tab's memory in
+        Chrome's Task Manager before and after the tables are registered:
+        with every list on they are about 66 user scripts, 2.2 MB of code
+        and 25,500 match patterns, and what Chrome pays to hold and match
+        them is not known.
+  - [ ] A rule change. Switch one filter list off in Options, read the
+        record again: some table ids changed, most did not. Switch it back.
+        Edit My Filters: only the `…-table-user-…` id changes.
+  - [ ] An update. Reload the extension from chrome://extensions (Chrome
+        clears user scripts on an update): About shows the tables
+        registered again, and the fixture still passes `head-script-race`.
+  - [ ] Pause Nullify on `detectors.localhost`: no trap is named and the
+        record's tables all carry the host in `excludeMatches`. Resume.
 - [ ] **`docStartScriptlets`: off again.** Store `false`, do not remove
       the key: a stored `false` is what tells the worker to look for the
       pair and remove it.

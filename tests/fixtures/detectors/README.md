@@ -41,6 +41,12 @@ is not a loopback name.
 | `skipped` | The probe had nothing to test. The summary says what is missing. |
 | `info` | Context only. |
 
+With Nullify's `docStartScriptlets` flag on and user scripts allowed, the
+filter lines above are compiled into a table and handed to the page at
+`document_start`. `head-script-race` is the probe that shows whether that
+worked; `handover-answer` and `new-globals` are the ones that show what
+it cost.
+
 A `skipped` probe proves nothing. If `filters-active` names no trap, the
 filter lines did not apply — wrong hostname, not saved, or the site is
 allowlisted — and every rule-driven probe below it is skipped.

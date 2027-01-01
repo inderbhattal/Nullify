@@ -968,10 +968,10 @@ test('the relay is a bundle of its own, three small modules and no scriptlet', a
   ], 'it is evaluated in every frame: nothing else belongs in it');
 });
 
-test('the worker registers the pair under the file names webpack emits', async () => {
+test('the worker registers the pair and the table runtime under the file names webpack emits', async () => {
   const [[, config]] = await webpackConfigs();
   const registration = fs.readFileSync(path.join(ROOT, 'src/background/scriptlet-registration.js'), 'utf8');
-  for (const entry of ['scriptlets-main', 'scriptlet-relay']) {
+  for (const entry of ['scriptlets-main', 'scriptlet-relay', 'scriptlet-table']) {
     assert.ok(entry in config.entry, `webpack must emit ${entry}.js`);
     assert.ok(registration.includes(`'${entry}.js'`),
       `scriptlet-registration.js must register ${entry}.js by that name`);
@@ -1036,4 +1036,15 @@ test('the table compiler is part of the worker, and brings no scriptlet with it'
     'src/shared/scriptlet-channel.js',
     'src/shared/scriptlet-names.js',
   ]);
+});
+
+test('the release checklist runs docStartScriptlets with and without user scripts', async () => {
+  const checklist = fs.readFileSync(path.join(ROOT, 'docs', 'RELEASE_CHECKLIST.md'), 'utf8');
+  const { SCRIPTLET_TABLE_STAMP_ID } = await import('../src/background/scriptlet-registration.js');
+  const { TABLE_HANDOFF } = await import('../src/shared/scriptlet-channel.js');
+  assert.match(checklist, /Allow User Scripts/, 'the per-extension toggle, Chrome 138 and later');
+  assert.match(checklist, /Developer\s+mode/, 'and what stands in for it before');
+  assert.ok(checklist.includes(SCRIPTLET_TABLE_STAMP_ID), 'how to read what is registered');
+  assert.ok(checklist.includes(TABLE_HANDOFF), 'the name new-globals would show if the cleanup failed');
+  assert.match(checklist, /\*\*Not allowed\.\*\*[\s\S]*\*\*Allowed\.\*\*/, 'both halves, in that order');
 });

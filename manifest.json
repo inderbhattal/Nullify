@@ -126,6 +126,7 @@
     "declarativeNetRequestFeedback",
     "storage",
     "scripting",
+    "userScripts",
     "alarms",
     "tabs",
     "webNavigation",

@@ -22,6 +22,7 @@ import {
   describeUpdateResult,
   describeWriteFailure,
   filtersEditorState,
+  scriptletPathStatusText,
 } from './status-format.js';
 
 const $ = (id) => document.getElementById(id);
@@ -619,7 +620,28 @@ function applySettingsToDom(settings) {
   }
 }
 
+/**
+ * `docStartScriptlets` — one read-only line in About, shown only while the
+ * flag is on (the formatter returns '' otherwise): whether Chrome lets the
+ * extension register user scripts, and where to allow them.
+ */
+async function initScriptletPathStatus() {
+  const line = $('scriptletPathStatus');
+  if (!line) return;
+  let text = '';
+  try {
+    text = scriptletPathStatusText(await call('GET_SCRIPTLET_PATH_STATUS'));
+  } catch {
+    text = ''; // an older worker, or one that is gone: nothing to say
+  }
+  line.textContent = text;
+  line.hidden = text === '';
+}
+
 async function initSettings() {
+  // Not awaited: the About line does not depend on the settings form, and with
+  // the flag on the worker answers it only once its registrations have settled.
+  void initScriptletPathStatus();
   let settings = {};
   try {
     settings = (await call('GET_SETTINGS')) || {};

@@ -223,3 +223,287 @@ test('excludeMatches cover an allowlisted host and its subdomains, and nothing u
     ['*://*.ok.example/*'], 'one bad pattern would make Chrome reject the whole registration');
   assert.deepEqual(allowlistExcludeMatches(undefined), []);
 });
+
+// ---------------------------------------------------------------------------
+// The tables, through chrome.userScripts
+// ---------------------------------------------------------------------------
+
+const { SCRIPTLET_TABLE_STAMP_ID } = await import('../../src/background/scriptlet-registration.js');
+const { TABLE_ID_PREFIX } = await import('../../src/background/scriptlet-tables.js');
+const { TABLE_CLEANUP_SOURCE } = await import('../../src/shared/scriptlet-channel.js');
+
+const SHIELD = ['*://www.youtube.com/*', '*://youtube.com/*'];
+const shard = (label, hash, host) => ({
+  id: `${TABLE_ID_PREFIX}${label}-${hash}`,
+  kind: label === 'user' ? 'user' : 'list',
+  matches: [`*://*.${host}/*`],
+  code: `/* table ${label} ${hash} */`,
+});
+const LIST_0 = shard('0', 'a'.repeat(16), 'zero.example');
+const LIST_1 = shard('1', 'b'.repeat(16), 'one.example');
+const USER = shard('user', 'c'.repeat(16), 'mine.example');
+
+function setupTables({ state = 'on', allowlist = [], chrome = makeChromeStub(), tables = [LIST_0, LIST_1, USER] } = {}) {
+  const ctx = { state, allowlist, tables, errors: [], loads: [] };
+  const registration = createScriptletRegistration({
+    chrome,
+    runtimeAssetPath: (file) => `dist/${file}`,
+    getAllowlist: () => ctx.allowlist,
+    getFlagState: () => ctx.state,
+    reportError: (err) => ctx.errors.push(err),
+    shieldMatches: SHIELD,
+    loadTables: async ({ userOnly }) => {
+      ctx.loads.push(userOnly ? 'user' : 'all');
+      return ctx.tables.filter((table) => !userOnly || table.kind === 'user');
+    },
+  });
+  return { chrome, registration, ctx };
+}
+
+const userScriptCalls = (chrome) => chrome.calls
+  .filter((call) => call.api.startsWith('userScripts.'))
+  .map((call) => call.api.replace('userScripts.', ''));
+const tableIds = (chrome) => [...chrome._userScripts._registered.keys()].filter((id) => id !== SCRIPTLET_TABLE_STAMP_ID).sort();
+const stampOf = (chrome) => {
+  const script = chrome._userScripts._registered.get(SCRIPTLET_TABLE_STAMP_ID);
+  return script ? JSON.parse(script.js[0].code.slice(2, -2)) : null;
+};
+
+test('tables, flag never set: no userScripts call, whatever is asked', async () => {
+  const { chrome, registration, ctx } = setupTables({ state: 'unset' });
+  await registration.syncTables();
+  await registration.rebuildTables();
+  await registration.rebuildTables({ userOnly: true });
+  assert.equal(chrome.calls.length, 0);
+  assert.deepEqual(ctx.loads, [], 'and the rules are not even read');
+});
+
+test('tables, first sync: everything is compiled and registered, with a record of it', async () => {
+  const { chrome, registration, ctx } = setupTables({ allowlist: ['news.example'] });
+  await registration.syncTables();
+
+  assert.deepEqual(userScriptCalls(chrome), ['getScripts', 'unregister', 'register', 'register']);
+  assert.deepEqual(ctx.loads, ['all']);
+  assert.deepEqual(tableIds(chrome), [LIST_0.id, LIST_1.id, USER.id].sort());
+  assert.deepEqual(chrome._userScripts._registered.get(LIST_0.id), {
+    id: LIST_0.id,
+    matches: ['*://*.zero.example/*'],
+    excludeMatches: ['*://*.news.example/*', ...SHIELD].sort(),
+    js: [{ code: LIST_0.code }, { file: 'dist/scriptlet-table.js' }, { code: TABLE_CLEANUP_SOURCE }],
+    runAt: 'document_start',
+    world: 'MAIN',
+    allFrames: true,
+  });
+
+  const stamp = chrome._userScripts._registered.get(SCRIPTLET_TABLE_STAMP_ID);
+  assert.deepEqual(stamp.matches, ['*://stamp.invalid/*'], 'a host that cannot exist: the record never runs');
+  assert.match(stamp.js[0].code, /^\/\*.*\*\/$/s, 'and is a comment if it ever did');
+  assert.deepEqual(stampOf(chrome).ids, [LIST_0.id, LIST_1.id, USER.id]);
+  assert.deepEqual(registration.tableStatus(), { available: true, tables: 3 });
+  assert.deepEqual(ctx.errors, []);
+});
+
+test('tables, worker restart: one read that carries no table across, and no write', async () => {
+  const { chrome } = setupTables();
+  await setupTables({ chrome }).registration.syncTables();
+  chrome.calls.clear();
+
+  const second = setupTables({ chrome });
+  await second.registration.syncTables();
+
+  const calls = chrome.calls.filter((call) => call.api.startsWith('userScripts.'));
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].api, 'userScripts.getScripts');
+  assert.deepEqual(calls[0].ids, [SCRIPTLET_TABLE_STAMP_ID], 'asked for by id: the tables stay where they are');
+  assert.equal(calls[0].returned, 1);
+  assert.ok(calls[0].codeBytes < 1024, `${calls[0].codeBytes} bytes of code crossed the API`);
+  assert.deepEqual(second.ctx.loads, [], 'nothing was compiled');
+  assert.deepEqual(second.registration.tableStatus(), { available: true, tables: 3 });
+});
+
+test('tables, allowlist change: the exclusions are updated in place, nothing is compiled', async () => {
+  const { chrome, registration, ctx } = setupTables();
+  await registration.syncTables();
+  chrome.calls.clear();
+  ctx.loads.length = 0;
+
+  ctx.allowlist = ['news.example'];
+  await registration.syncTables();
+
+  assert.deepEqual(userScriptCalls(chrome), ['getScripts', 'update', 'update'], 'the tables, then the record');
+  for (const id of tableIds(chrome)) {
+    const script = chrome._userScripts._registered.get(id);
+    assert.deepEqual(script.excludeMatches, ['*://*.news.example/*', ...SHIELD].sort());
+    assert.equal(script.js.length, 3, 'the sources are untouched');
+  }
+  assert.deepEqual(ctx.loads, []);
+
+  chrome.calls.clear();
+  await registration.syncTables();
+  assert.deepEqual(userScriptCalls(chrome), ['getScripts'], 'and the record now says so');
+});
+
+test('tables, rules changed: only the table whose content changed is replaced', async () => {
+  const { chrome, registration, ctx } = setupTables();
+  await registration.syncTables();
+  chrome.calls.clear();
+
+  const LIST_1_NEW = shard('1', 'd'.repeat(16), 'one.example');
+  ctx.tables = [LIST_0, LIST_1_NEW, USER];
+  await registration.rebuildTables();
+
+  const calls = chrome.calls.filter((call) => call.api.startsWith('userScripts.'));
+  assert.deepEqual(calls.map((call) => call.api.replace('userScripts.', '')), ['getScripts', 'unregister', 'register', 'update']);
+  assert.deepEqual(calls[1].ids, [LIST_1.id]);
+  assert.deepEqual(calls[2].ids, [LIST_1_NEW.id]);
+  assert.deepEqual(calls[3].ids, [SCRIPTLET_TABLE_STAMP_ID]);
+  assert.deepEqual(tableIds(chrome), [LIST_0.id, LIST_1_NEW.id, USER.id].sort());
+  assert.deepEqual(stampOf(chrome).ids, [LIST_0.id, LIST_1_NEW.id, USER.id]);
+
+  chrome.calls.clear();
+  await registration.rebuildTables();
+  assert.deepEqual(userScriptCalls(chrome), ['getScripts'], 'a rebuild that changes nothing writes nothing');
+});
+
+test('tables, user filters changed: the user table alone is compiled and replaced', async () => {
+  const { chrome, registration, ctx } = setupTables();
+  await registration.syncTables();
+  chrome.calls.clear();
+  ctx.loads.length = 0;
+
+  const USER_NEW = shard('user', 'e'.repeat(16), 'mine.example');
+  ctx.tables = [LIST_0, LIST_1, USER_NEW];
+  await registration.rebuildTables({ userOnly: true });
+
+  assert.deepEqual(ctx.loads, ['user'], 'the index is not read for a user-filter edit');
+  const calls = chrome.calls.filter((call) => call.api.startsWith('userScripts.'));
+  assert.deepEqual(calls.slice(1, 3).map((call) => call.ids), [[USER.id], [USER_NEW.id]]);
+  assert.deepEqual(stampOf(chrome).ids, [LIST_0.id, LIST_1.id, USER_NEW.id], 'the list tables stay on the record');
+
+  // The user deletes their last scriptlet filter.
+  ctx.tables = [LIST_0, LIST_1];
+  await registration.rebuildTables({ userOnly: true });
+  assert.deepEqual(tableIds(chrome), [LIST_0.id, LIST_1.id].sort());
+});
+
+test('tables, API absent: no call, the pair is registered all the same, and the status says why', async () => {
+  const chrome = makeChromeStub({ userScripts: 'absent' });
+  const { registration, ctx } = setupTables({ chrome });
+  await registration.sync();
+  await registration.syncTables();
+  await registration.rebuildTables();
+
+  assert.deepEqual(userScriptCalls(chrome), []);
+  assert.equal(registered(chrome).length, 2, 'the late path does not depend on user scripts');
+  assert.deepEqual(registration.tableStatus(), { available: false, tables: 0 });
+  assert.deepEqual(ctx.loads, []);
+  assert.deepEqual(ctx.errors, [], 'a user who has not allowed user scripts is not an error');
+});
+
+test('tables, API refusing: asked once per worker life, then again at the next start', async () => {
+  const chrome = makeChromeStub({ userScripts: 'refusing' });
+  const first = setupTables({ chrome });
+  await first.registration.syncTables();
+  await first.registration.rebuildTables();
+  await first.registration.syncTables();
+
+  assert.deepEqual(userScriptCalls(chrome), ['getScripts'], 'one refusal is enough for this life');
+  assert.deepEqual(first.registration.tableStatus(), { available: false, tables: 0 });
+  assert.deepEqual(first.ctx.errors, []);
+
+  // The user turns the toggle on. The next worker start finds out.
+  chrome._userScripts._refusing = false;
+  const second = setupTables({ chrome });
+  await second.registration.syncTables();
+  assert.deepEqual(tableIds(chrome), [LIST_0.id, LIST_1.id, USER.id].sort());
+  assert.deepEqual(second.registration.tableStatus(), { available: true, tables: 3 });
+});
+
+test('tables, flag switched off: every table and the record are removed, once', async () => {
+  const { chrome, registration, ctx } = setupTables();
+  await registration.syncTables();
+  chrome.calls.clear();
+
+  ctx.state = 'off';
+  await registration.syncTables();
+  await registration.rebuildTables();
+  await registration.syncTables();
+
+  assert.deepEqual(userScriptCalls(chrome), ['unregister']);
+  assert.equal(chrome._userScripts._registered.size, 0);
+  assert.deepEqual(registration.tableStatus(), { available: true, tables: 0 });
+});
+
+test('tables, a register Chrome rejects: reported, left clean, and not retried at every start', async () => {
+  const chrome = makeChromeStub();
+  const register = chrome.userScripts.register;
+  chrome.userScripts.register = async (scripts) => {
+    if (scripts.some((script) => script.id !== SCRIPTLET_TABLE_STAMP_ID)) {
+      await register([]); // logged as a call
+      throw new Error('Quota exceeded');
+    }
+    return register(scripts);
+  };
+  const first = setupTables({ chrome });
+  await assert.doesNotReject(first.registration.syncTables());
+
+  assert.equal(first.ctx.errors.length, 1);
+  assert.match(first.ctx.errors[0].message, /Quota exceeded/);
+  assert.deepEqual(tableIds(chrome), [], 'no half-registered set of tables');
+  assert.deepEqual(stampOf(chrome).ids, [], 'and a record that says so');
+  assert.deepEqual(first.registration.tableStatus(), { available: true, tables: 0 });
+
+  // The next worker start reads the record and leaves it at that.
+  chrome.calls.clear();
+  const second = setupTables({ chrome });
+  await second.registration.syncTables();
+  assert.deepEqual(userScriptCalls(chrome), ['getScripts']);
+  assert.deepEqual(second.ctx.loads, []);
+
+  // The next change to the rules tries again, and this time Chrome accepts.
+  chrome.userScripts.register = register;
+  await second.registration.rebuildTables();
+  assert.deepEqual(tableIds(chrome), [LIST_0.id, LIST_1.id, USER.id].sort());
+  assert.deepEqual(second.ctx.errors, []);
+});
+
+test('tables, a record that does not match the registry is repaired by replacing everything', async () => {
+  const { chrome, registration, ctx } = setupTables();
+  await registration.syncTables();
+  // A worker was stopped between registering a table and recording it.
+  chrome._userScripts._registered.delete(LIST_1.id);
+  chrome._userScripts._registered.set('nullify-scriptlet-table-9-ffffffffffffffff', { id: 'x', matches: ['*://x/*'], js: [{ code: '' }] });
+  chrome.calls.clear();
+
+  ctx.tables = [LIST_0, shard('1', 'd'.repeat(16), 'one.example'), USER];
+  await registration.rebuildTables();
+
+  assert.deepEqual(tableIds(chrome), ctx.tables.map((table) => table.id).sort(), 'exactly the compiled tables');
+  assert.deepEqual(stampOf(chrome).ids, ctx.tables.map((table) => table.id));
+  assert.deepEqual(ctx.errors, []);
+  assert.ok(userScriptCalls(chrome).includes('unregister'));
+});
+
+test('tables and pair share one queue: a sync requested after a rebuild runs after it', async () => {
+  const { chrome, registration } = setupTables();
+  const order = [];
+  const getScripts = chrome.userScripts.getScripts;
+  chrome.userScripts.getScripts = async (query) => {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    order.push('tables');
+    return getScripts(query);
+  };
+  const query = chrome.scripting.getRegisteredContentScripts;
+  chrome.scripting.getRegisteredContentScripts = async (q) => {
+    order.push('pair');
+    return query(q);
+  };
+
+  // Requested back to back and neither awaited: the order the two run in is
+  // what this test is about.
+  void registration.rebuildTables();
+  void registration.sync();
+  await registration.settled();
+
+  assert.deepEqual(order, ['tables', 'pair']);
+});

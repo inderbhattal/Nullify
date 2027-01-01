@@ -87,6 +87,7 @@ import {
 } from '../shared/proc-ops.js';
 import { createYouTubeShieldSync } from './youtube-shield-sync.js';
 import { createScriptletRegistration } from './scriptlet-registration.js';
+import { compileScriptletTables } from './scriptlet-tables.js';
 import { encodeScriptletSpecs } from '../shared/scriptlet-channel.js';
 import { KNOWN_SCRIPTLET_NAMES } from '../shared/scriptlet-names.js';
 import { buildPersonas, detectChromeMajor } from '../shared/personas.js';
@@ -279,11 +280,40 @@ function getScriptletRegistration() {
     getAllowlist: () => cachedAllowlist,
     getFlagState: docStartFlagState,
     reportError: (err) => reportError('scriptlet:registration', err),
+    // The shield's hosts keep the late path in this release: there a table's
+    // scriptlets and the shield would both hook `JSON.parse` and `fetch` at
+    // document_start, in an order Chrome does not promise.
+    shieldMatches: YOUTUBE_SHIELD_TARGETS.map((target) => target.pattern),
+    loadTables: loadScriptletTables,
   });
   return _scriptletRegistration;
 }
 async function syncScriptletRegistration() {
   return getScriptletRegistration().sync();
+}
+
+/**
+ * The scriptlet tables, compiled from the rules as they are now: the active
+ * index, read back from IndexedDB so a table can never hold what a lookup
+ * would not find, and the user's own rules. Reached only with the flag on and
+ * `chrome.userScripts` answering.
+ */
+async function loadScriptletTables({ userOnly }) {
+  const userRules = await getStorageOrDefault(StorageKeys.USER_SCRIPTLET_RULES, []);
+  const listRules = userOnly ? [] : await db.getAllScriptletRules();
+  return compileScriptletTables({ listRules, userRules, mayRun: mayRunScriptlet }).shards;
+}
+/** Is anything registered, and are its exclusions current? One small read when nothing changed. */
+function syncScriptletTables() {
+  return getScriptletRegistration().syncTables();
+}
+/**
+ * The rules changed. Never rejects, and with the flag never stored makes no
+ * call at all, so it can sit inside the index rebuild and the user-filter
+ * apply, before the markers that certify them are written.
+ */
+function rebuildScriptletTables(options) {
+  return getScriptletRegistration().rebuildTables(options);
 }
 
 function setCachedDomainRules(hostname, bundle) {
@@ -1505,6 +1535,12 @@ async function rebuildActiveRuleIndexFromStoredSources() {
   _inFlightRules.clear();
   await db.clearPageBundles();
 
+  // `docStartScriptlets` — the tables are a second copy of the scriptlet
+  // index, so they are rebuilt inside the same dirty window: a worker stopped
+  // before they are registered leaves the marker set, and the next start
+  // repairs index and tables together.
+  await rebuildScriptletTables();
+
   // §3.2 — last statement: the index is now fully repopulated, so clear the
   // dirty marker. A rebuild that throws leaves it set on purpose, and the next
   // startup repairs the index.
@@ -2035,6 +2071,7 @@ async function _rebuildAllowlistStateNow(allowlist) {
   domainRulesCache.clear();
   await syncYouTubeShieldRegistration();
   await syncScriptletRegistration();
+  await syncScriptletTables();
 }
 
 /** Serialized entry point for full allowlist state rebuilds. */
@@ -2132,6 +2169,10 @@ async function refreshMemoryCache() {
   if (!allowlistStateRebuilt) {
     await syncYouTubeShieldRegistration();
     await syncScriptletRegistration();
+    // Not awaited: on a first flag-on start this compiles every table, and
+    // start-up must not wait for an accelerator. Failures are reported by the
+    // registration module itself. `void` marks the dropped promise as meant.
+    void syncScriptletTables();
   }
 }
 
@@ -2318,6 +2359,7 @@ async function ingestLegacyRules() {
     );
 
     await setStorage(StorageKeys.COSMETIC_RULES_VERSION, Date.now());
+    await rebuildScriptletTables();
     log('[AdBlock] Rule indexing and Bloom Filter build complete');
   } catch (err) {
     console.error('[AdBlock] Failed to ingest rules:', err);
@@ -3634,6 +3676,9 @@ async function _applyUserFiltersNow(filtersText, { appendedLine } = {}) {
 
   await setStorage(StorageKeys.USER_COSMETIC_RULES, cosmeticRules);
   await setStorage(StorageKeys.USER_SCRIPTLET_RULES, userScriptlets);
+  // `docStartScriptlets` — the user's table follows their rules, before the
+  // applied marker is written: an apply cut short here is applied again.
+  await rebuildScriptletTables({ userOnly: true });
 
   // CRITICAL: Clear memory caches so the next page load picks up the new rules immediately
   domainRulesCache.clear();
@@ -5169,6 +5214,7 @@ const MESSAGE_SENDER_POLICY = {
   GET_DAILY_BLOCKED_TOTAL: SENDER_EXTENSION_PAGE,
   CHECK_FILTER_UPDATES: SENDER_EXTENSION_PAGE,
   GET_ERROR_REPORT: SENDER_EXTENSION_PAGE,
+  GET_SCRIPTLET_PATH_STATUS: SENDER_EXTENSION_PAGE, // options page: is the early path in use?
   CLEAR_ERROR_REPORT: SENDER_EXTENSION_PAGE,
 };
 
@@ -5668,6 +5714,15 @@ async function handleMessage(message, sender) {
       reportError(`content:${host}`, new Error(detail));
       return { ok: true };
     }
+    case 'GET_SCRIPTLET_PATH_STATUS': {
+      // Read-only, for the options page: the flag as this worker sees it, and
+      // what `chrome.userScripts` answered when this worker asked.
+      const flag = docStartFlagState();
+      if (flag !== 'on') return { flag };
+      await getScriptletRegistration().settled();
+      return { flag, ...getScriptletRegistration().tableStatus() };
+    }
+
     case 'GET_ERROR_REPORT': {
       // Return structured error report for diagnostics
       return {
@@ -6209,6 +6264,8 @@ export const __testHooks = {
   getScriptletRulesForPage,
   filterTrustedScriptlets,
   mayRunScriptlet,
+  whenScriptletRegistrationSettled: () => getScriptletRegistration().settled(),
+  rebuildScriptletTables,
   TRUSTED_ONLY_SCRIPTLETS,
   TRUSTED_FILTER_LIST_IDS,
   SCRIPTLET_REGISTRY_KEY,

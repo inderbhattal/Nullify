@@ -71,12 +71,12 @@ import {
   StorageReadError,
 } from '../shared/storage.js';
 import {RulesDB} from '../shared/db.js';
-import {BloomFilter} from '../shared/bloom.js';
+import {BloomFilter, BLOOM_MIN_BITS} from '../shared/bloom.js';
 import {fetchAndExpand, parseFilterList, parseExpiresHeader, COSMETIC_SCOPE_OPTIONS} from '../shared/filter-parser.js';
 import {
   entityKeys, isValidAllowlistDomain, normalizeAllowlist, normalizeHostname, scopeCoversHostname,
 } from '../shared/hostname.js';
-import { ancestorDomains, isPublicSuffix } from '../shared/psl.js';
+import { ancestorDomains, isPublicSuffix, lookupDomains } from '../shared/psl.js';
 import { encodeBinaryRules } from '../shared/rule-transport.js';
 import { applyScriptletExceptions } from '../shared/filter-syntax.js';
 import {
@@ -1631,7 +1631,7 @@ async function rebuildActiveRuleIndexFromStoredSources() {
       ];
   const totalDomains = Math.max(bloomHosts.length, 1);
   const newBloom = wasmReady
-    ? new WasmBloom(totalDomains * CONFIG.BLOOM_BITS_PER_ITEM, 4)
+    ? new WasmBloom(Math.max(totalDomains * CONFIG.BLOOM_BITS_PER_ITEM, BLOOM_MIN_BITS), 4)
     : BloomFilter.forCapacity(totalDomains);
 
   await db.putBulkCosmeticRules(merged.cosmetic.domainSpecific || {});
@@ -1648,7 +1648,7 @@ async function rebuildActiveRuleIndexFromStoredSources() {
     const ratio = bloom.fill_ratio();
     if (ratio > CONFIG.BLOOM_FILL_THRESHOLD) {
       console.warn(`[Nullify] Bloom filter saturated (fill ratio: ${ratio.toFixed(2)}). Rebuilding with 2x capacity...`);
-      const largerBloom = new WasmBloom(totalDomains * 20, 4);
+      const largerBloom = new WasmBloom(Math.max(totalDomains * 20, BLOOM_MIN_BITS), 4);
       for (const hostname of bloomHosts) {
         largerBloom.add(hostname || '');
       }
@@ -1714,6 +1714,29 @@ let _activeIndexRebuildDepth = 0;
 // and *resolved* after it was computed against pre-clear state.
 let _activeIndexRebuildGeneration = 0;
 
+// How many writers of the scriptlet store have started and not finished: an
+// index rebuild from the moment it is queued until its own promise settles,
+// and the legacy ingest while it runs. This is not the depth counter above.
+// The stall timer lets that one go for a rebuild that has hung, so that page
+// bundles can be persisted again; a rebuild that hung may still be writing,
+// and may still finish. One that never settles leaves this above zero for the
+// worker's life, which costs what it always cost: the store is asked.
+let _scriptletStoreWriters = 0;
+
+// What `indexHasGenericScriptlets` last learnt of the index that is there
+// now: `{ answer: Promise<boolean> }`, or null when nothing is known.
+let _genericScriptletProbe = null;
+
+/** A writer of the scriptlet store starts: nothing learnt of the store describes it any more. */
+function scriptletStoreWriterStarted() {
+  _scriptletStoreWriters += 1;
+  _genericScriptletProbe = null;
+}
+
+function scriptletStoreWriterDone() {
+  _scriptletStoreWriters -= 1;
+}
+
 function isActiveIndexRebuildInFlight() {
   return _activeIndexRebuildDepth > 0;
 }
@@ -1722,11 +1745,26 @@ function currentRebuildGeneration() {
   return _activeIndexRebuildGeneration;
 }
 
+/**
+ * A rebuild the stall timer gave up on has settled after all. While it hung,
+ * the chain moved on and later rebuilds ran beside it. Whichever of them wrote
+ * last left its rows and its filter behind, and that can be the stalled one,
+ * working from older sources: the store then holds a newer list's rules and
+ * the filter does not know their hosts. One more rebuild, alone behind the
+ * chain again, puts the index and the filter in step with what is stored now.
+ */
+function rebuildAgainAfterStall() {
+  // Not waited for: nobody asked for this rebuild, and it reports its own end.
+  void queueActiveIndexRebuild().catch((err) => reportError('activeIndexRebuild:afterStall', err));
+}
+
 function queueActiveIndexRebuild() {
   _activeIndexRebuildDepth++;
   _activeIndexRebuildGeneration++;
+  scriptletStoreWriterStarted();
 
   let released = false;
+  let stalled = false;
   let stallTimer = null;
   const release = () => {
     if (released) return;
@@ -1739,7 +1777,11 @@ function queueActiveIndexRebuild() {
   const run = _activeIndexRebuildChain
     .catch(() => {})
     .then(() => rebuildActiveRuleIndexFromStoredSources())
-    .finally(release);
+    // Not in `release`: the stall timer calls that too, for a rebuild that
+    // may still be writing.
+    .finally(scriptletStoreWriterDone)
+    .finally(release)
+    .finally(() => { if (stalled) rebuildAgainAfterStall(); });
 
   // §5.4 — the depth counter was decremented only in `.finally()`, so a
   // rebuild that never settles (a hung IndexedDB transaction) pinned it above
@@ -1752,6 +1794,7 @@ function queueActiveIndexRebuild() {
         'activeIndexRebuild:stalled',
         new Error(`active index rebuild exceeded ${CONFIG.ACTIVE_INDEX_REBUILD_STALL_MS}ms`)
       );
+      stalled = true;
       release();
       resolve();
     }, CONFIG.ACTIVE_INDEX_REBUILD_STALL_MS);
@@ -2468,6 +2511,8 @@ function checkBloomFillRatio(bloomFilter) {
  * This keeps the Service Worker's memory usage low by not holding rules in RAM.
  */
 async function ingestLegacyRules() {
+  // The scriptlet store is emptied and refilled below, outside the rebuild chain.
+  scriptletStoreWriterStarted();
   try {
     // 1. Ingest Cosmetic Rules
     const cosUrl = chrome.runtime.getURL('rules/cosmetic-rules.json');
@@ -2492,7 +2537,7 @@ async function ingestLegacyRules() {
       (scriptData || []).reduce((n, r) => n + (r.domains?.length || 0), 0) + 1; // +1 for generic ''
 
     const newBloom = wasmReady
-      ? new WasmBloom(domainCount * CONFIG.BLOOM_BITS_PER_ITEM, 4)
+      ? new WasmBloom(Math.max(domainCount * CONFIG.BLOOM_BITS_PER_ITEM, BLOOM_MIN_BITS), 4)
       : BloomFilter.forCapacity(domainCount);
 
     if (Object.keys(domainSpecificRules).length > 0) {
@@ -2534,6 +2579,8 @@ async function ingestLegacyRules() {
     log('[AdBlock] Rule indexing and Bloom Filter build complete');
   } catch (err) {
     console.error('[AdBlock] Failed to ingest rules:', err);
+  } finally {
+    scriptletStoreWriterDone();
   }
 }
 
@@ -6289,6 +6336,50 @@ function isScriptletExcludedForHostname(rule, hostname) {
   return excluded.some((domain) => domainCoversHostname(domain, hostname));
 }
 
+/**
+ * Whether the active index holds a scriptlet with no domain, which runs on
+ * every host. The store is asked once per index, not once per frame: the
+ * answer is kept until something starts to write the store again.
+ *
+ * Resolves true whenever it cannot vouch for a "no": the store is being
+ * written, the read failed, or a writer started while the read was out. True
+ * only costs the lookup that was always made; a wrong false drops a rule.
+ *
+ * @returns {Promise<boolean>}
+ */
+async function indexHasGenericScriptlets() {
+  if (_scriptletStoreWriters > 0) return true;
+  let probe = _genericScriptletProbe;
+  if (!probe) {
+    probe = { answer: null };
+    const asked = probe;
+    probe.answer = db.hasGenericScriptletRules().catch(() => {
+      if (_genericScriptletProbe === asked) _genericScriptletProbe = null;
+      return true;
+    });
+    _genericScriptletProbe = probe;
+  }
+  const answer = await probe.answer;
+  // A writer that started meanwhile dropped this probe: its answer is about
+  // an index that is being replaced, or has been.
+  return _genericScriptletProbe === probe ? answer : true;
+}
+
+/**
+ * Whether the host filter holds any key `db.getScriptletRules` reads for this
+ * hostname, the empty key aside: the host and its parents up to the registrable
+ * domain (or the host alone when it is itself a public suffix), and its entity
+ * keys (`google.*`). Every domain a scriptlet is filed under is in the filter
+ * (`rebuildActiveRuleIndexFromStoredSources`, `ingestLegacyRules`), so a "no"
+ * here means the store has no row under any of them.
+ */
+function filterHoldsScriptletKeyFor(hostname) {
+  for (const domain of lookupDomains(hostname)) {
+    if (bloom.has(domain)) return true;
+  }
+  return entityKeys(hostname).some((key) => bloom.has(key));
+}
+
 async function getScriptletRulesForPage(hostname) {
   const userScriptlets = await getStorageOrDefault(StorageKeys.USER_SCRIPTLET_RULES, []);
   // §5.25 — the trust gate runs here, before a single spec can be handed to
@@ -6303,20 +6394,14 @@ async function getScriptletRulesForPage(hostname) {
 
   if (!bloom) return activeUserScriptlets;
 
-  // Entity keys (`google.*`) are stored under exactly those strings; neither
-  // bloom walk below visits them (S1).
-  const mightHaveRules = entityKeys(hostname).some((key) => bloom.has(key)) || (wasmReady
-    ? bloom.check_hostname(hostname)
-    : (bloom.has('') || (() => {
-        let d = hostname;
-        while (d) {
-          if (bloom.has(d)) return true;
-          const dotIdx = d.indexOf('.');
-          if (dotIdx === -1) break;
-          d = d.slice(dotIdx + 1);
-        }
-        return false;
-      })()));
+  // Is there anything in the store for this host? This is asked for every
+  // frame of every site, and a yes costs an IndexedDB transaction the reply
+  // waits for. The filter's empty key cannot answer it: the index puts that
+  // key in whenever a generic *cosmetic* selector exists, which is always, so
+  // `check_hostname` (true on the empty key) said yes to every host there is.
+  // The filter is asked for the host's own keys instead, and the store, once
+  // per index, whether it holds a scriptlet that has no domain.
+  const mightHaveRules = filterHoldsScriptletKeyFor(hostname) || await indexHasGenericScriptlets();
 
   if (!mightHaveRules) return activeUserScriptlets;
   const dbRules = filterTrustedScriptlets(
@@ -6602,6 +6687,7 @@ export const __testHooks = {
   hasCachedDomainRules: (hostname) => domainRulesCache.has(hostname),
   buildPageBundle,
   queueActiveIndexRebuild,
+  ingestLegacyRules,
   isActiveIndexRebuildInFlight,
   currentRebuildGeneration,
   isRuleIndexInterrupted,

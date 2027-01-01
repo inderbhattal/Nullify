@@ -174,12 +174,12 @@ const MODE_BUDGETS = {
     'no-rules-host.first.db-calls': { recorded: 4 },
     'no-rules-host.repeat.chrome-calls': { recorded: 6 },
     'no-rules-host.repeat.storage-gets': { recorded: 2 },
-    'no-rules-host.repeat.db-calls': { recorded: 1 },
+    'no-rules-host.repeat.db-calls': { recorded: 0 },
     'third-party-frame.first.chrome-calls': { recorded: 4 },
-    'third-party-frame.first.db-calls': { recorded: 4 },
+    'third-party-frame.first.db-calls': { recorded: 3 },
     'third-party-frame.repeat.chrome-calls': { recorded: 3 },
     'third-party-frame.repeat.storage-gets': { recorded: 2 },
-    'third-party-frame.repeat.db-calls': { recorded: 1 },
+    'third-party-frame.repeat.db-calls': { recorded: 0 },
     'racing-frame.reply.css-bytes': { recorded: 75 },
     'racing-frame-with-scriptlets.reply.css-bytes': { recorded: 69 },
     'start.later.chrome-calls': { recorded: 24 },
@@ -196,12 +196,12 @@ const MODE_BUDGETS = {
     'no-rules-host.first.db-calls': { recorded: 4 },
     'no-rules-host.repeat.chrome-calls': { recorded: 6 },
     'no-rules-host.repeat.storage-gets': { recorded: 2 },
-    'no-rules-host.repeat.db-calls': { recorded: 1 },
+    'no-rules-host.repeat.db-calls': { recorded: 0 },
     'third-party-frame.first.chrome-calls': { recorded: 4 },
-    'third-party-frame.first.db-calls': { recorded: 4 },
+    'third-party-frame.first.db-calls': { recorded: 3 },
     'third-party-frame.repeat.chrome-calls': { recorded: 3 },
     'third-party-frame.repeat.storage-gets': { recorded: 2 },
-    'third-party-frame.repeat.db-calls': { recorded: 1 },
+    'third-party-frame.repeat.db-calls': { recorded: 0 },
     'racing-frame.reply.css-bytes': { recorded: 75 },
     'racing-frame-with-scriptlets.reply.css-bytes': { recorded: 69 },
     'start.later.chrome-calls': { recorded: 25 },
@@ -218,12 +218,12 @@ const MODE_BUDGETS = {
     'no-rules-host.first.db-calls': { recorded: 4 },
     'no-rules-host.repeat.chrome-calls': { recorded: 6 },
     'no-rules-host.repeat.storage-gets': { recorded: 2 },
-    'no-rules-host.repeat.db-calls': { recorded: 1 },
+    'no-rules-host.repeat.db-calls': { recorded: 0 },
     'third-party-frame.first.chrome-calls': { recorded: 4 },
-    'third-party-frame.first.db-calls': { recorded: 4 },
+    'third-party-frame.first.db-calls': { recorded: 3 },
     'third-party-frame.repeat.chrome-calls': { recorded: 3 },
     'third-party-frame.repeat.storage-gets': { recorded: 2 },
-    'third-party-frame.repeat.db-calls': { recorded: 1 },
+    'third-party-frame.repeat.db-calls': { recorded: 0 },
     'racing-frame.reply.css-bytes': { recorded: 75 },
     'racing-frame-with-scriptlets.reply.css-bytes': { recorded: 69 },
     'start.later.chrome-calls': { recorded: 26 },
@@ -300,7 +300,7 @@ const keysRead = (hostname) => [...lookupDomains(hostname), ...entityKeys(hostna
 // of the keys their lookup reads. Before the pre-check asked the filter for a
 // host's own keys this was every host.
 const LOOKUP_BUDGETS = {
-  'unlisted-hosts-2000.looked-up-beyond-the-filter': { recorded: 1943 },
+  'unlisted-hosts-2000.looked-up-beyond-the-filter': { recorded: 0 },
 };
 
 test('budget, shipped index: a host nothing is listed for is looked up only where the filter errs, and it errs as often as it was sized to', { skip: NEEDS_RULES }, async (t) => {
@@ -462,7 +462,7 @@ const NEEDS_DIST = HAVE_DIST ? false : 'dist/ has not been built (npm run build:
 // to catch is a module dragged into a bundle whole (the public-suffix table is
 // 84 KB, the element picker 72 KB).
 const BUNDLE_BUDGETS = {
-  'service-worker.js': { recorded: 205964, margin: 8192 },
+  'service-worker.js': { recorded: 206557, margin: 8192 },
   'content.js': { recorded: 137717, margin: 4096 },
   'popup.js': { recorded: 90137, margin: 4096 },
   'options.js': { recorded: 107318, margin: 4096 },

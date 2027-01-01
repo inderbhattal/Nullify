@@ -186,6 +186,22 @@ export class RulesDB {
     });
   }
 
+  /**
+   * Whether the active index holds a scriptlet with no domain (`##+js(…)`):
+   * a row `putBulkScriptletRules` filed under the empty key, which
+   * `getScriptletRules` returns for every hostname. Counts index entries and
+   * reads no row.
+   */
+  async hasGenericScriptletRules() {
+    const db = await this.open();
+    return new Promise((resolve, reject) => {
+      const transaction = db.transaction([STORE_SCRIPTLET], 'readonly');
+      rejectOnAbortOrError(transaction, reject);
+      const request = transaction.objectStore(STORE_SCRIPTLET).index('domain').count('');
+      request.onsuccess = (event) => resolve(event.target.result > 0);
+    });
+  }
+
   /** Get scriptlets matching a domain. */
   async getScriptletRules(hostname) {
     const db = await this.open();

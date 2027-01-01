@@ -15,6 +15,37 @@ and the operator's name + date filled in.
 
 ---
 
+## Flags this release adds — all eight ship off
+
+Nothing below changes for a user until a flag is stored. Each has a flag-on
+run in the section named; the flag-off run is the rest of this checklist.
+A flag is stored from the service-worker console (`NAME` is the flag):
+
+```js
+const { featureFlags = {} } = await chrome.storage.local.get('featureFlags');
+await chrome.storage.local.set({ featureFlags: { ...featureFlags, NAME: true } });
+chrome.runtime.reload();
+```
+
+| flag | what it changes | where its steps are |
+|---|---|---|
+| `docStartScriptlets` | scriptlets are handed to a top-level document at `document_start` through a registered boot and, where user scripts are allowed, through scriptlet tables | Anti-adblock walls |
+| `shieldHostNewScriptlets` | the five new call-intercepting scriptlets are dispatched on the YouTube shield's hosts too | Anti-adblock walls, "Shield hosts" |
+| `declarativeStyleRules` | plain `:style()` rules go into the worker's style sheet | Cosmetic flags |
+| `attributeHides` | the procedural engine hides by a per-document attribute | Cosmetic flags |
+| `quietStats` | the badge, the session copy of the counters and the logger are paced | Worker flags |
+| `privacyApplyOnChange` | the `chrome.privacy` controls are written on change only | Worker flags |
+| `userFiltersOneUpdate` | the user's network rules are replaced in one call | Worker flags |
+| `injectByDocument` | a scriptlet injection names the document, not the frame | Worker flags |
+
+- [ ] **Flags unset is the release.** With no flag stored, run the whole
+      checklist once before any flag-on run, and record the flag-off
+      result of every step that has both.
+- [ ] Each flag-on run is made with that flag alone, then once with all
+      eight on together: YouTube section, the detector fixture, ten minutes
+      of ordinary browsing, then `GET_ERROR_REPORT` from the options page's
+      console shows no new entry.
+
 ## Pre-flight
 
 - [ ] `npm test` passes locally

@@ -5,7 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import * as build from '../scripts/build-rules.mjs';
-import { headerActions, outcome } from './helpers/dnr-reference.mjs';
+import { decidingRule, headerActions, inManifestOrder, outcome, ruleMatches } from './helpers/dnr-reference.mjs';
 
 const { MAX_PER_FILE, MAX_HOSTS_PER_MERGED_RULE, hostLineOf, DNR_PRIORITY, HEADER_RULE_ID_START } = build;
 
@@ -376,6 +376,316 @@ test('every redirect in a compiled ruleset points at a file a page is allowed to
   // file nothing points at must not be — it would answer a probe for no gain.
   assert.deepEqual([...exposed].filter((p) => !used.has(p)).sort(), [],
     'manifest.json exposes a redirect resource that no compiled rule uses — remove it from web_accessible_resources');
+});
+
+// ---------------------------------------------------------------------------
+// Site-wide `$redirect-rule=` filters (`*$script,redirect-rule=noopjs,domain=…`)
+// are joined, per ruleset file, to the hosts that file blocks outright
+// (scripts/redirect-rule-sites.mjs). `redirect-rule` means "only what is
+// blocked anyway", and a ruleset file is switched on and off by itself, so
+// the claim checked here is about each file as it was written: a stand-in
+// names a host only if a block rule OF THE SAME FILE blocks every script
+// request to that host.
+// ---------------------------------------------------------------------------
+
+/** The groups the build joins, with their sites, from the lists themselves. */
+let siteGroupsMemo = null;
+function siteGroups() {
+  if (siteGroupsMemo === null) {
+    const parsed = build.FILTER_LISTS.map((list) => build.parseFilterList(fs.readFileSync(build.vendoredListPath(list.id), 'utf8')));
+    build.resolveRedirectExceptions(parsed);
+    siteGroupsMemo = build.resolveSiteRedirectRules(parsed).groups;
+  }
+  return siteGroupsMemo;
+}
+
+const sameList = (a, b) => Array.isArray(a) && a.length === b.length && a.every((name, index) => name === b[index]);
+
+/** A file's rules, split into the site-wide stand-ins of `group` and everything else. */
+function splitSiteJoin(rules, group) {
+  const joins = [];
+  const rest = [];
+  for (const rule of rules) {
+    const c = rule.condition;
+    const isJoin = rule.action.type === 'redirect' && c.urlFilter === undefined && c.regexFilter === undefined
+      && c.requestDomains !== undefined && sameList(c.initiatorDomains, group.sites);
+    (isJoin ? joins : rest).push(rule);
+  }
+  return { joins, rest };
+}
+
+const parentsOf = (host) => host.split('.').map((_, index, labels) => labels.slice(index).join('.')).slice(0, -1);
+
+test('a site-wide stand-in names only hosts that a block rule of its own file blocks outright', { skip }, () => {
+  if (isSampleBuild()) return; // the sample rulesets have no lists to join
+  const [group, ...more] = siteGroups();
+  assert.ok(group && more.length === 0, 'one group of site-wide redirect-rule filters is built');
+  assert.deepEqual(group.types, ['script']);
+  const standIn = `/web_accessible_resources/${group.resource.name}`;
+  const site = `https://${group.sites[0]}/`;
+
+  let joinRules = 0;
+  let hostsNamed = 0;
+  let bytes = 0;
+  const unsound = [];
+  for (const entry of resources) {
+    const { joins, rest } = splitSiteJoin(loadRules(entry), group);
+    if (joins.length === 0) continue;
+    assert.notEqual(entry.id, 'system-unbreak', 'the hand-written ruleset is not joined');
+    assert.ok(joins.length <= build.SITE_JOIN_ROOM, `${entry.id}: ${joins.length} stand-in rules in one file`);
+    joinRules += joins.length;
+
+    // host → the block rules of this file that name it, each cut down to that
+    // one host: a rule that names 8,000 is asked about one of them at a time.
+    const naming = new Map();
+    const note = (host, rule) => naming.set(host, [...(naming.get(host) ?? []), rule]);
+    for (const rule of rest) {
+      if (rule.action.type !== 'block') continue;
+      const c = rule.condition;
+      if (c.requestDomains !== undefined && c.urlFilter === undefined && c.regexFilter === undefined) {
+        for (const host of c.requestDomains) note(host, { ...rule, condition: { ...c, requestDomains: [host] } });
+      } else {
+        const bare = BARE_HOST_FILTER.exec(c.urlFilter ?? '');
+        if (bare) note(bare[1], rule);
+      }
+    }
+
+    for (const join of joins) {
+      const where = `${entry.id} rule #${join.id}`;
+      bytes += JSON.stringify(join).length + 2;
+      hostsNamed += join.condition.requestDomains.length;
+      assert.deepEqual(join.action, { type: 'redirect', redirect: { extensionPath: standIn } }, where);
+      assert.deepEqual(join.condition.resourceTypes, ['script'], where);
+      // One band above a plain block, and only there.
+      assert.equal(join.priority, DNR_PRIORITY.REDIRECT, where);
+      const blockBand = DNR_PRIORITY.BLOCK;
+      const party = join.condition.domainType;
+      for (const host of join.condition.requestDomains) {
+        // The requests the stand-in answers for this host: a script from a
+        // joined site to the host and to a name under it — and, where the
+        // rule is for any party, a script the host asks of itself.
+        const asked = [
+          { url: `https://${host}/a.js`, type: 'script', initiator: party === 'firstParty' ? `https://www.${host}/` : site },
+          { url: `https://cdn.${host}:8443/b/c.js?d=1`, type: 'script', initiator: party === 'firstParty' ? `https://${host}/` : site },
+          ...(party === undefined ? [{ url: `https://${host}/a.js`, type: 'script', initiator: `https://www.${host}/` }] : []),
+        ];
+        // A first-party rule is only written where it can fire.
+        if (party === 'firstParty') {
+          assert.ok(group.sites.some((joined) => joined.split('.').slice(-2).join('.') === host.split('.').slice(-2).join('.')), `${where}: ${host} is first-party to no joined site`);
+        }
+        const blocks = [host, ...parentsOf(host)].flatMap((name) => naming.get(name) ?? []);
+        const stoodOn = blocks.some((block) => block.priority === blockBand && asked.every((request) => ruleMatches(block, request)));
+        if (!stoodOn) unsound.push(`${where}: ${host}`);
+      }
+    }
+
+    // And the other way about, through the whole file: a script nothing
+    // blocks is left alone on a joined site.
+    for (const from of [group.sites[0], group.sites[group.sites.length - 1], group.sites[Math.floor(group.sites.length / 2)]]) {
+      const unlisted = { url: 'https://not-in-any-list.example.org/app/main.js', type: 'script', initiator: `https://${from}/` };
+      assert.equal(outcome([...rest, ...joins], unlisted), 'pass', `${entry.id}: a script that nothing blocks, on ${from}`);
+    }
+  }
+  assert.deepEqual(unsound.slice(0, 10), [], `${unsound.length} hosts are named by a stand-in with no block behind them in the same file`);
+
+  // Floors and a ceiling. The join repeats every blocked host once per group:
+  // 2.5 MB as vendored. A list refresh must not be able to double that unseen.
+  assert.ok(joinRules >= 8, `site-wide stand-in rules in the build: ${joinRules}`);
+  assert.ok(hostsNamed >= 20_000, `hosts they name: ${hostsNamed}`);
+  assert.ok(bytes < 4_000_000, `the site-wide join is ${bytes} bytes of rules; its budget is 4,000,000`);
+});
+
+test('on a joined site a blocked script gets the stand-in, on every other site it stays blocked', { skip }, () => {
+  if (isSampleBuild()) return;
+  const [group] = siteGroups();
+  const standIn = `redirect ${JSON.stringify({ extensionPath: `/web_accessible_resources/${group.resource.name}` })}`;
+  // Every rule of every file names every site: one list, so one site cannot
+  // be left out of a file.
+  let asked = 0;
+  for (const entry of resources) {
+    const rules = loadRules(entry);
+    const { joins } = splitSiteJoin(rules, group);
+    for (const join of joins) {
+      if (join.condition.domainType !== undefined || join.priority !== DNR_PRIORITY.REDIRECT) continue;
+      // A host of this rule that nothing else in the file has a say about:
+      // no exception, no other redirect, no block in a higher band.
+      const others = rules.filter((rule) => rule !== join);
+      const quiet = join.condition.requestDomains.find((host) => {
+        const deciding = decidingRule(others, { url: `https://${host}/a.js`, type: 'script', initiator: `https://${group.sites[0]}/` });
+        return deciding !== null && deciding.action.type === 'block' && deciding.priority === DNR_PRIORITY.BLOCK;
+      });
+      assert.ok(quiet, `${entry.id} rule #${join.id}: no host that only a plain block decides`);
+      const url = `https://${quiet}/a.js`;
+      for (const site of [group.sites[0], group.sites[group.sites.length - 1], group.sites[Math.floor(group.sites.length / 3)]]) {
+        assert.equal(outcome(rules, { url, type: 'script', initiator: `https://${site}/` }), standIn, `${entry.id}: ${url} on ${site}`);
+        assert.equal(outcome(rules, { url, type: 'script', initiator: `https://www.${site}/path` }), standIn);
+        // Not a script: blocked, as it was.
+        assert.equal(outcome(rules, { url, type: 'image', initiator: `https://${site}/` }), 'block');
+        asked += 1;
+      }
+      assert.equal(outcome(rules, { url, type: 'script', initiator: 'https://a-site-no-list-names.example.org/' }), 'block',
+        `${entry.id}: ${url} on a site that is not joined`);
+      break; // one rule of a file is enough: they differ only in the hosts
+    }
+  }
+  assert.ok(asked >= 9, `requests asked: ${asked}`);
+});
+
+// A `$redirect=` stand-in keeps its requests. The join is a redirect of the
+// plain redirect band, where every unranked stand-in sits; Chromium gives a
+// tie there to the rule without a urlFilter, and across rulesets to the later
+// one (tests/dnr-reference.test.mjs). So every file is asked together, in the
+// manifest's order, with and without the join.
+
+/** The rulesets as Chrome orders them, and the join's own rules among them. */
+function withAndWithoutTheJoin(group) {
+  const files = resources.map((entry) => loadRules(entry));
+  const all = inManifestOrder(files);
+  const isShield = (rule) => rule.action.type === 'redirect' && rule.priority === DNR_PRIORITY.REDIRECT + build.RANKED_REDIRECT_STEP
+    && (rule.condition.urlFilter !== undefined || rule.condition.regexFilter !== undefined) && sameList(rule.condition.initiatorDomains, group.sites);
+  const own = new Set(files.flatMap((rules) => splitSiteJoin(rules, group).joins));
+  const shields = all.filter(isShield);
+  for (const rule of shields) own.add(rule);
+  // Only a rule above the plain blocks can decide a request a stand-in
+  // answers, and only one that reaches a script is asked here.
+  const reaches = (rule) => (rule.condition.resourceTypes ? rule.condition.resourceTypes.includes('script') : !(rule.condition.excludedResourceTypes ?? ['main_frame']).includes('script'));
+  const above = all.filter((rule) => rule.action.type !== 'modifyHeaders' && (rule.priority ?? 1) > DNR_PRIORITY.BLOCK && reaches(rule));
+  return { files, joins: [...own].filter((rule) => !shields.includes(rule)), shields, withJoin: above, without: above.filter((rule) => !own.has(rule)) };
+}
+
+const answerOf = (rules, request) => {
+  try { return outcome(rules, request); } catch (err) { return `open: ${err.message}`; }
+};
+
+test('no shipped stand-in loses a script request to the site-wide join', { skip }, () => {
+  if (isSampleBuild()) return;
+  const [group] = siteGroups();
+  const { joins, shields, withJoin, without } = withAndWithoutTheJoin(group);
+  assert.ok(joins.length >= 8 && shields.length >= 1, `join rules ${joins.length}, shields ${shields.length}`);
+  // Hosts the join names: one of the first join rule, one of the last (two rulesets).
+  const joinedHosts = [joins[0], joins[joins.length - 1]].map((join) => join.condition.requestDomains[0]);
+  const urlsFor = (c) => {
+    if (c.regexFilter !== undefined) return [];
+    if (c.urlFilter === undefined) return (c.requestDomains ?? joinedHosts).slice(0, 2).map((host) => `https://${host}/a/probe.js`);
+    const fill = (text) => text.replace(/\|$/, '').replace(/\*/g, 'x').replace(/\^/g, '/');
+    if (c.urlFilter.startsWith('||')) {
+      const url = `https://${fill(c.urlFilter.slice(2))}`;
+      return [/^https:\/\/[^/]+\//.test(url) ? url : `${url}/`];
+    }
+    if (c.urlFilter.startsWith('|')) return [fill(c.urlFilter.slice(1))];
+    // No host in the pattern: on hosts the join does name.
+    return joinedHosts.map((host) => `https://${host}/${fill(c.urlFilter).replace(/^\//, '')}`);
+  };
+  const spread = [group.sites[0], group.sites[Math.floor(group.sites.length / 2)], group.sites[group.sites.length - 1]];
+  let standIns = 0;
+  let asked = 0;
+  const lost = [];
+  for (const rule of without) {
+    if (rule.action.type !== 'redirect' || rule.action.redirect.transform) continue;
+    const c = rule.condition;
+    const sites = c.initiatorDomains
+      ? c.initiatorDomains.filter((site) => group.sites.some((joined) => site === joined || site.endsWith(`.${joined}`) || joined.endsWith(`.${site}`))).slice(0, 2)
+      : spread;
+    if (sites.length === 0) continue; // on no joined site: the join cannot meet it
+    standIns += 1;
+    for (const url of urlsFor(c)) {
+      let valid = true;
+      try { new URL(url); } catch { valid = false; }
+      if (!valid) continue;
+      for (const site of sites) {
+        const request = { url, type: 'script', initiator: `https://${site}/` };
+        const before = answerOf(without, request);
+        if (!before.startsWith('redirect ')) continue; // not answered by a stand-in before either
+        asked += 1;
+        const after = answerOf(withJoin, request);
+        if (after !== before) lost.push(`${url} on ${site}: ${before} ⇒ ${after}`);
+      }
+    }
+  }
+  assert.deepEqual(lost.slice(0, 10), [], `${lost.length} requests a stand-in answered are answered differently with the join`);
+  assert.ok(standIns >= 100 && asked >= 200, `stand-ins that can be on a joined site: ${standIns}; requests asked: ${asked}`);
+});
+
+test('the two requests the review named: chartbeat.js, and a path stand-in on a blocked host', { skip }, () => {
+  if (isSampleBuild()) return;
+  const [group] = siteGroups();
+  const { joins, withJoin, without } = withAndWithoutTheJoin(group);
+  const shim = (file) => `redirect ${JSON.stringify({ extensionPath: `/web_accessible_resources/${file}` })}`;
+  const naming = (host) => joins.filter((join) => join.condition.requestDomains.some((name) => host === name || host.endsWith(`.${name}`))
+    && !(join.condition.excludedRequestDomains ?? []).some((out) => host === out || host.endsWith(`.${out}`)));
+
+  // `||static.chartbeat.com/js/chartbeat.js$redirect=chartbeat.js,script` (EasyPrivacy),
+  // on a host EasyPrivacy also blocks outright (`chartbeat.com`, third-party).
+  assert.ok(joins.some((join) => join.condition.requestDomains.includes('chartbeat.com')), 'chartbeat.com left the join: pick another example');
+  assert.deepEqual(naming('static.chartbeat.com'), [], 'the stand-in\'s host is left out of every join rule');
+  assert.ok(naming('ping.chartbeat.com').length > 0, 'and the rest of chartbeat.com is not');
+  for (const site of [group.sites[0], group.sites[group.sites.length - 1]]) {
+    const request = { url: 'https://static.chartbeat.com/js/chartbeat.js', type: 'script', initiator: `https://${site}/` };
+    assert.equal(outcome(withJoin, request), shim('chartbeat.js'), `on ${site}`);
+    assert.equal(outcome(without, request), shim('chartbeat.js'));
+  }
+
+  // `/prebid-ads.js$script,redirect=prebid-ads.js` (uBO filters): any host,
+  // any site. On a host each join rule names, in its own ruleset and others.
+  for (const join of joins) {
+    const host = join.condition.requestDomains.find((name) => naming(name).length > 0);
+    const request = { url: `https://${host}/js/prebid-ads.js`, type: 'script', initiator: `https://${group.sites[0]}/` };
+    assert.equal(outcome(withJoin, request), shim('prebid-ads.js'), `https://${host}/js/prebid-ads.js`);
+  }
+});
+
+test('a redirect exception still withholds a site-wide stand-in', { skip }, () => {
+  if (isSampleBuild()) return;
+  // `@@||host/path$script,redirect-rule[,domain=site]`: that script stays
+  // blocked (on that site). Where the host is one a file blocks outright and
+  // the site is one the group joins, the build writes a block at the
+  // stand-in's own priority, which wins the tie (scripts/redirect-exceptions.mjs).
+  // Found here by their shape, in the files that have stand-ins.
+  const [group] = siteGroups();
+  const standIn = `redirect ${JSON.stringify({ extensionPath: `/web_accessible_resources/${group.resource.name}` })}`;
+  const joinedSites = new Set(group.sites);
+  let withheld = 0;
+  let shown = 0;
+  for (const entry of resources) {
+    const rules = loadRules(entry);
+    const { joins } = splitSiteJoin(rules, group);
+    if (joins.length === 0) continue;
+    for (const rule of rules) {
+      const c = rule.condition;
+      const anchored = /^\|\|([a-z0-9.-]+)([/^].*)$/.exec(c.urlFilter ?? '');
+      if (rule.action.type !== 'block' || rule.priority !== DNR_PRIORITY.REDIRECT || !anchored) continue;
+      if (!sameList(c.resourceTypes, ['script']) || !(c.initiatorDomains ?? []).every((site) => joinedSites.has(site))) continue;
+      if (c.initiatorDomains === undefined) continue;
+      const [, host, tail] = anchored;
+      const named = joins.filter((join) => join.priority === rule.priority
+        && [host, ...parentsOf(host)].some((name) => join.condition.requestDomains.includes(name)));
+      if (named.length === 0) continue; // a block that withholds some other redirect
+      const where = `${entry.id} rule #${rule.id} (${c.urlFilter})`;
+      withheld += 1;
+
+      // Never wider than the stand-in it takes the request back from.
+      assert.ok(named.some((join) => join.condition.domainType === undefined || join.condition.domainType === c.domainType), where);
+
+      // A request the exception names, on a site it names: not the stand-in.
+      const site = c.initiatorDomains[0];
+      const url = `https://${host}${tail.replace(/\^/g, '/').replace(/\*/g, 'x').replace(/\|$/, '')}${/[/.]$|\.js$/.test(tail) ? '' : 'tail.js'}`;
+      const request = { url, type: 'script', initiator: `https://${site}/` };
+      assert.ok(ruleMatches(rule, request), `${where} does not match ${url}: this test builds the wrong URL for it`);
+      const decided = outcome(rules, request);
+      assert.notEqual(decided, standIn, `${where}: ${url} on ${site} is answered with the stand-in`);
+
+      // Where nothing above the stand-in has a say, it is the block that
+      // decides — and another script on the same host gets the stand-in.
+      const others = rules.filter((candidate) => candidate !== rule);
+      if (outcome(others, request) === standIn) {
+        assert.equal(decided, 'block', where);
+        assert.equal(decidingRule(rules, request), rule, where);
+        shown += 1;
+      }
+    }
+  }
+  assert.ok(withheld >= 1, 'no block that withholds a site-wide stand-in was found');
+  assert.ok(shown >= 1, 'no exception was shown to take a request back from a stand-in');
 });
 
 test('malware.json blocks navigations (has a main_frame block)', { skip }, () => {

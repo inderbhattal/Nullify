@@ -82,6 +82,15 @@ import {
 import { cancellationCondition, isMatchAllPattern } from './redirect-exceptions.mjs';
 import { buildBlockIndex, joinRedirectRule } from './redirect-rule-join.mjs';
 import {
+  equalParts,
+  hostsBlockedOutright,
+  isShippedSiteGroup,
+  joinDomainType,
+  listedHostsFor,
+  siteGroupKey,
+  siteGroupOf,
+} from './redirect-rule-sites.mjs';
+import {
   HEADER_OF_KIND,
   HEADER_RULE_ID_START,
   INLINE_POLICIES,
@@ -90,6 +99,7 @@ import {
   exceptionHalves,
   frameHalves,
   headerValueProblem,
+  hostOfPattern,
   narrowHalf,
   takeHeaderOption,
 } from './header-rules.mjs';
@@ -904,12 +914,17 @@ function parseLineAlone(line) {
   // only where a shipped block rule covers the same URL
   // (scripts/redirect-rule-join.mjs); on its own it still compiles to
   // nothing. The site-wide form (`*$script,redirect-rule=…,domain=…`) asks
-  // for a stand-in for whatever is blocked on a site, and stays skipped.
+  // for a stand-in for whatever is blocked on a site: the build joins it to
+  // the hosts each ruleset file blocks outright
+  // (scripts/redirect-rule-sites.mjs). A pattern that is neither has no join.
   // (With `$badfilter` the line is a directive that cancels such a filter;
   // the build resolves those in the same pass.)
   if (options.redirectRule !== null) {
     if (pattern.startsWith('||')) {
       return { type: 'redirect-rule', pattern, options, exception: false };
+    }
+    if (isMatchAllPattern(pattern)) {
+      return { type: 'redirect-rule-site', pattern, options, exception: false };
     }
     return skip('redirect-rule-unsupported: uBO applies redirect-rule= only when another filter blocks; DNR cannot express the conditionality, so emitting an unconditional redirect over-applies');
   }
@@ -2313,6 +2328,10 @@ function parseFilterList(text) {
   // redirect only if a block rule that ships — in any list — covers it, so
   // the build resolves them once every list's rules are final.
   const redirectRuleCandidates = [];
+  // Site-wide `$redirect-rule=` lines (`*$script,redirect-rule=…,domain=…`),
+  // with their text: each is joined, with the others of its group, to the
+  // hosts every ruleset file blocks outright, once the files are cut.
+  const redirectRuleSiteCandidates = [];
   // `$csp=`, `$inline-script`, `$inline-font` lines and the
   // `@@` lines against them, with their text. They block nothing and an
   // exception to them allows nothing, so they are kept out of the network
@@ -2349,6 +2368,8 @@ function parseFilterList(text) {
       redirectExceptions.push({ parsed, line: line.trim() });
     } else if (parsed.type === 'redirect-rule') {
       redirectRuleCandidates.push({ parsed, line: line.trim() });
+    } else if (parsed.type === 'redirect-rule-site') {
+      redirectRuleSiteCandidates.push({ parsed, line: line.trim() });
     } else if (parsed.type === 'cosmetic-scope-exception') {
       if (parsed.scopes.includes('generichide') || parsed.scopes.includes('elemhide')) {
         genericCosmeticExceptionDomains.push(...parsed.domains);
@@ -2390,6 +2411,7 @@ function parseFilterList(text) {
     scriptletExceptions,
     redirectExceptions,
     redirectRuleCandidates,
+    redirectRuleSiteCandidates,
     headerFilters,
     headerExceptions,
     skippedRecords,
@@ -2492,6 +2514,482 @@ function reportUnshippedRedirectRules(candidates) {
     });
   }
   return { emitted, skipped };
+}
+
+// ---------------------------------------------------------------------------
+// Site-wide `$redirect-rule=` → one redirect per ruleset file, over the hosts
+// that file blocks outright (scripts/redirect-rule-sites.mjs)
+// ---------------------------------------------------------------------------
+
+/**
+ * Room kept in every ruleset file for the site-wide join, which is appended
+ * once the file has been cut: it depends on what the cut left in the file.
+ * It is one rule per party and 10,000 hosts, a handful per file; the build
+ * fails rather than write more than this.
+ */
+const SITE_JOIN_ROOM = 64;
+
+/** The rules the join wrote, and the shields written for it: `assertSiteJoinsYield` tells them from stand-ins. */
+const siteJoinRules = new WeakSet();
+const siteShieldRules = new WeakSet();
+
+const isUnderName = (name, domain) => name === domain || name.endsWith(`.${domain}`);
+const literalDomains = (names) => normalizeDomainList(names.filter((name) => !name.includes('*'))).domains;
+/** Whether a filter's type options reach a request type. */
+const optionsReach = (options, type) => !options.excludedResourceTypes.includes(type)
+  && (options.all || options.resourceTypes.length === 0 || options.resourceTypes.includes(type));
+
+/**
+ * Take `names` out of a group's sites: a site at or under one of them is no
+ * longer joined, and a name under a site that stays is one the join rules
+ * exclude (`excludedInitiatorDomains`).
+ */
+function leaveSitesOut(group, names) {
+  group.sites = group.sites.filter((site) => !names.some((name) => isUnderName(site, name)));
+  for (const name of names) {
+    if (group.sites.some((site) => name !== site && isUnderName(name, site)) && !group.excludedSites.includes(name)) group.excludedSites.push(name);
+  }
+}
+
+/**
+ * `@@*$script,redirect-rule,domain=site`: no stand-in on that site at all.
+ *
+ * For the `$redirect=` filters that is "a block for each redirect this build
+ * emits" and stays refused (`redirect-exception-wildcard`, logged when the
+ * exceptions are collected). For the join it is nothing but the site taken
+ * out of the list. An exception narrower than a site (a party, a method, a
+ * `to=`, a `~site`) is not applied as if it were the whole site.
+ */
+function applySiteWideExceptions(group, parsedLists) {
+  for (const list of parsedLists) {
+    for (const { parsed, line } of list.redirectExceptions ?? []) {
+      const { pattern, options } = parsed;
+      if (options.badfilter || !isMatchAllPattern(pattern)) continue;
+      // Only one that `resolveRedirectExceptions` kept and could not apply.
+      const record = list.skippedRecords.find((entry) => entry.line === line && entry.reason.startsWith('redirect-exception-wildcard'));
+      if (!record) continue;
+      const { token } = parseRedirectValue(options.redirectRule ?? options.redirect ?? '');
+      if (token !== '' && resolveRedirectResource(token)?.name !== group.resource.name) continue;
+      if (!group.types.every((type) => optionsReach(options, type))) continue;
+      if (options.thirdParty !== null || options.excludedInitiatorDomains.length > 0
+        || options.requestDomains.length > 0 || options.excludedRequestDomains.length > 0
+        || options.requestMethods.length > 0 || options.excludedRequestMethods.length > 0
+        || options.responseHeaders.length > 0) continue;
+      const sites = literalDomains(options.initiatorDomains);
+      if (options.initiatorDomains.length > 0 && sites.length === 0) continue; // entities only: no site to take out
+      if (sites.length === 0) group.sites = []; // on every site
+      else leaveSitesOut(group, sites);
+      group.siteExceptions += 1;
+      record.reason = 'redirect-exception-site-wide: applied to the site-wide redirect-rule join, by leaving its sites out of it; '
+        + 'a stand-in that a $redirect= filter serves there is not withheld, which would take a block rule for each one';
+    }
+  }
+}
+
+/**
+ * Keep a group's join clear of the `$redirect=` stand-ins it would be level
+ * with, and return the filters that have to be written once more for it.
+ *
+ * The join is a redirect in the band of every unranked stand-in, and between
+ * two redirects of one priority DNR promises nothing (Chromium gives it to
+ * the rule without a urlFilter, which is the join). A stand-in that serves
+ * something else than the join does must keep its requests, so for each such
+ * filter, in any list, that can answer a request of the group's types on a
+ * joined site:
+ *
+ *   - anchored on a host (or limited by `to=`): the join leaves that host
+ *     out (`group.yieldHosts`);
+ *   - limited to sites by `domain=`: those sites are not joined;
+ *   - neither — `/prebid-ads.js$script,redirect=prebid-ads.js`, a path on
+ *     any host and any site — there is nothing the join could leave out.
+ *     The filter is compiled a second time, for the joined sites and with a
+ *     rank, which puts it one band up: where its lists would have put it had
+ *     they ranked it against a site-wide `noopjs` (`RANKED_REDIRECT_STEP`).
+ *     That copy (a "shield") follows its filter into the filter's own file.
+ *
+ * A shield is level with the ranked stand-ins and above a `redirect=none`
+ * block of the plain band. It and the join both keep off the hosts such a
+ * filter names WHOLE; for a URL that two filters with a path both name, the
+ * shield may answer where a ranked stand-in answered before. That is the one
+ * thing here that is not exact.
+ *
+ * A ranked stand-in is a band above the join, an `$important` one further
+ * up, and `redirect=none` is a block, which beats a redirect it is level
+ * with: none of those can lose a request to it.
+ *
+ * @returns {Map<object, object[]>} parsed filter → its shields
+ */
+function standInsToYieldTo(group, parsedLists) {
+  const sameAnswer = (resource) => group.types.every((type) =>
+    JSON.stringify(redirectTargetFor(resource, type)) === JSON.stringify(redirectTargetFor(group.resource, type)));
+  const sites = [];
+  const unshieldable = []; // filters on every site with no host: [parsed, token]
+  const whole = new Set(); // hosts a ranked stand-in or a `redirect=none` names whole
+  for (const list of parsedLists) {
+    for (const parsed of list.networkRules) {
+      const { options, pattern } = parsed;
+      if (parsed.exception || options.redirect === null || options.badfilter || options.important) continue;
+      if (!group.types.some((type) => optionsReach(options, type))) continue;
+      const { token, priority: rank } = parseRedirectValue(options.redirect);
+      const where = hostOfPattern(pattern);
+      if (rank > 0 || token === REDIRECT_NONE) {
+        if (where.kind === 'host' && where.whole) whole.add(where.host);
+        continue;
+      }
+      const resource = resolveRedirectResource(token);
+      if (!resource || sameAnswer(resource)) continue; // a plain block, or the answer the join gives
+      // The sites it is limited to. Entity entries are never written; a
+      // filter with nothing else is no rule at all.
+      const own = literalDomains(options.initiatorDomains);
+      if (options.initiatorDomains.length > 0 && own.length === 0) continue;
+      const met = own.filter((name) => group.sites.some((site) => isUnderName(site, name) || isUnderName(name, site)));
+      if (own.length > 0 && met.length === 0) continue; // on no joined site
+      const to = literalDomains(options.requestDomains);
+      if (where.kind === 'host') group.yieldHosts.add(where.host);
+      else if (to.length > 0) for (const host of to) group.yieldHosts.add(host);
+      else if (own.length > 0) sites.push(...met);
+      else unshieldable.push([parsed, token]);
+    }
+  }
+  if (sites.length > 0) leaveSitesOut(group, sites);
+  for (const host of whole) group.yieldHosts.add(host);
+
+  const shields = new Map();
+  for (const [parsed, token] of unshieldable) {
+    const { options } = parsed;
+    const on = group.sites.filter((site) => !options.excludedInitiatorDomains.some((out) => isUnderName(site, out)));
+    if (on.length === 0) continue;
+    shields.set(parsed, [{
+      ...parsed,
+      options: {
+        ...options,
+        resourceTypes: [...group.types],
+        excludedResourceTypes: [],
+        all: false,
+        initiatorDomains: on,
+        excludedInitiatorDomains: [...options.excludedInitiatorDomains, ...group.excludedSites],
+        excludedRequestDomains: [...new Set([...options.excludedRequestDomains, ...whole])],
+        redirect: `${token}:1`,
+      },
+    }]);
+    group.shields += 1;
+  }
+  return shields;
+}
+
+/**
+ * Sort every list's site-wide `$redirect-rule=` filters into the groups the
+ * build joins (`SHIPPED_SITE_GROUPS`), and log the rest in their own lists.
+ *
+ * A group's sites are those of all its filters, from every list: which lists
+ * are on is not known at build time, and the rule stands in the file of the
+ * blocks, not of the filter (see the module). Sites a `@@*$…redirect-rule`
+ * exception names are then taken out, and so is whatever a `$redirect=`
+ * stand-in needs the join to keep clear of (`standInsToYieldTo`).
+ *
+ * Call it after `resolveRedirectExceptions`, as the build does.
+ *
+ * @param {Array<{ redirectRuleSiteCandidates?: object[], redirectExceptions?: object[], networkRules: object[], skippedRecords: object[] }>} parsedLists
+ * @returns {{ groups: object[], shields: Map<object, object[]>, filters: { total: number, grouped: number, skipped: number } }}
+ *   each group: `{ key, types, party, resource, sites, excludedSites,
+ *   yieldHosts, members, … }` and counters that `joinSiteRedirects` fills in
+ *   as the files are joined. `shields` goes to `buildDNRRules` as
+ *   `conversionOptions.siteShields`.
+ */
+function resolveSiteRedirectRules(parsedLists) {
+  const keyOf = (parsed) => `${canonicalNetworkKey(parsed)}\n${parsed.options.redirectRule}`;
+
+  // `X$badfilter` cancels the filter X wherever it is written.
+  const cancelledBy = new Map(); // key → the lists holding a directive for it
+  for (const list of parsedLists) {
+    for (const { parsed } of list.redirectRuleSiteCandidates ?? []) {
+      if (!parsed.options.badfilter) continue;
+      const key = keyOf(parsed);
+      if (!cancelledBy.has(key)) cancelledBy.set(key, new Set());
+      cancelledBy.get(key).add(list);
+    }
+  }
+
+  const groups = new Map();
+  const filters = { total: 0, grouped: 0, skipped: 0 };
+  for (const list of parsedLists) {
+    for (const { parsed, line } of list.redirectRuleSiteCandidates ?? []) {
+      if (parsed.options.badfilter) continue;
+      filters.total += 1;
+      const refuse = (reason) => {
+        list.skippedRecords.push({ reason, line });
+        filters.skipped += 1;
+      };
+      const cancelling = cancelledBy.get(keyOf(parsed));
+      if (cancelling) {
+        refuse(cancelling.has(list)
+          ? 'badfilter-suppressed: cancelled by a matching $badfilter rule in this list'
+          : 'badfilter-suppressed-cross-list: cancelled by a matching $badfilter rule in another shipped list');
+        continue;
+      }
+      const { token, priority: rank } = parseRedirectValue(parsed.options.redirectRule);
+      const resource = token === '' ? null : resolveRedirectResource(token);
+      const placed = siteGroupOf(parsed.options, resource, rank);
+      if (placed.skip) {
+        refuse(placed.skip);
+        continue;
+      }
+      // An entity (`name.*`) is not a DNR domain; the sites that are spelled
+      // out still get their stand-ins.
+      const domains = literalDomains(parsed.options.initiatorDomains);
+      if (domains.length === 0) {
+        refuse('redirect-rule-site-entity-only: every site it names is an entity (name.*) or cannot be encoded, and DNR has no entity scope');
+        continue;
+      }
+      if (!isShippedSiteGroup(placed.group)) {
+        refuse('redirect-rule-site-group-not-built: every group of site-wide redirect-rule filters repeats each file\'s blocked hosts, '
+          + 'about 2.5 MB of rules a group; only the groups in SHIPPED_SITE_GROUPS (scripts/redirect-rule-sites.mjs) are built');
+        continue;
+      }
+      const key = siteGroupKey(placed.group);
+      if (!groups.has(key)) {
+        groups.set(key, {
+          ...placed.group, key, resource, sites: new Set(), excludedSites: [], yieldHosts: new Set(), members: [],
+          named: 0, siteExceptions: 0, shields: 0, rules: 0, withheld: 0, hosts: 0, bytes: 0, files: 0,
+        });
+      }
+      const group = groups.get(key);
+      for (const site of domains) group.sites.add(site);
+      group.members.push({ line, source: list });
+      filters.grouped += 1;
+    }
+  }
+
+  const shields = new Map();
+  for (const group of groups.values()) {
+    group.sites = [...group.sites].sort();
+    group.named = group.sites.length;
+    applySiteWideExceptions(group, parsedLists);
+    for (const [parsed, copies] of standInsToYieldTo(group, parsedLists)) shields.set(parsed, [...(shields.get(parsed) ?? []), ...copies]);
+    group.excludedSites.sort();
+  }
+  return { groups: [...groups.values()], shields, filters };
+}
+
+/**
+ * The site-wide stand-ins for one ruleset file: for each group, redirect
+ * rules over the hosts `fileRules` block outright, and a block wherever a
+ * `@@…$redirect-rule` exception withholds the stand-in.
+ *
+ * `fileRules` are the file's rules as it was cut. What is returned goes into
+ * that same file and nowhere else: each rule names a host only because a
+ * block rule of this file blocks it.
+ *
+ * @param {object[]} fileRules
+ * @param {{ groups: object[] }} siteRedirects  from `resolveSiteRedirectRules`
+ * @param {{ redirectExceptions?: object[] }} [corpus]
+ * @returns {object[]} the rules to append
+ */
+function joinSiteRedirects(fileRules, siteRedirects, { redirectExceptions = [] } = {}) {
+  const added = [];
+  const lastTwoLabels = (host) => host.split('.').slice(-2).join('.');
+  for (const group of siteRedirects.groups) {
+    if (group.sites.length === 0) continue;
+    // Plain blocks only. Over an `$important` block the stand-in would sit in
+    // the band of the `$important` stand-ins, with those to keep clear of.
+    const blocked = hostsBlockedOutright(fileRules, {
+      types: group.types,
+      bareHostOf: (rule) => mergeableHostOf(rule),
+      bands: [DNR_PRIORITY.BLOCK],
+    });
+    const priority = DNR_PRIORITY.REDIRECT;
+    const siteSuffixes = new Set(group.sites.map(lastTwoLabels));
+    const yieldHosts = [...group.yieldHosts];
+    const own = [];
+    // One target per request type (an XHR is answered inline): `redirectVariants`.
+    for (const { typeFields, redirect } of redirectVariants(group.resource, group.types, [])) {
+      for (const entry of blocked) {
+        const domainType = joinDomainType(entry.party, group.party);
+        if (domainType === undefined) continue;
+        let hosts = entry.hosts;
+        // A block for first-party requests only is stood on where the host
+        // can be first-party to a joined site, which takes the same site.
+        if (domainType === 'firstParty') hosts = hosts.filter((host) => siteSuffixes.has(lastTwoLabels(host)));
+        // A host a stand-in is anchored on, or a host under it, is not named.
+        if (yieldHosts.length > 0) hosts = hosts.filter((host) => !yieldHosts.some((name) => isUnderName(host, name)));
+        if (hosts.length === 0) continue;
+        const scope = {
+          initiatorDomains: [...group.sites],
+          ...(group.excludedSites.length > 0 && { excludedInitiatorDomains: [...group.excludedSites] }),
+          resourceTypes: [...typeFields.resourceTypes],
+          ...(domainType !== null && { domainType }),
+        };
+        for (const part of equalParts(hosts, MAX_HOSTS_PER_MERGED_RULE)) {
+          // …and one under a named host is excluded by name.
+          const named = new Set(part);
+          const excluded = yieldHosts.filter((name) => {
+            for (let dot = name.indexOf('.'); dot !== -1; dot = name.indexOf('.', dot + 1)) {
+              if (named.has(name.slice(dot + 1))) return true;
+            }
+            return false;
+          });
+          const rule = {
+            id: nextId(false),
+            priority,
+            condition: { requestDomains: part, ...(excluded.length > 0 && { excludedRequestDomains: excluded }), ...scope },
+            action: { type: 'redirect', redirect },
+          };
+          siteJoinRules.add(rule);
+          own.push(rule);
+          group.hosts += part.length;
+        }
+
+        // Where an exception withholds the stand-in, a block at the SAME
+        // priority takes the request back (scripts/redirect-exceptions.mjs).
+        // The redirect is, host for host, `||host^$…,redirect-rule=…,domain=sites`,
+        // and is compared with the exception as that filter: the block is
+        // never wider than the redirect, and there is none for a host this
+        // file does not block. An exception on a host ABOVE blocked hosts
+        // reaches each of them (`listedHostsFor`).
+        const listed = new Set(hosts);
+        for (const redirectException of redirectExceptions) {
+          for (const reached of listedHostsFor(redirectException.pattern, listed)) {
+            const exception = reached.pattern === null
+              ? redirectException
+              : { ...redirectException, pattern: reached.pattern, urlFilter: reached.pattern };
+            const condition = cancellationCondition({
+              condition: { urlFilter: `||${reached.host}^`, isUrlFilterCaseSensitive: false, ...scope },
+              pattern: `||${reached.host}^`,
+              resourceName: group.resource.name,
+              important: group.important,
+            }, exception);
+            if (!condition) continue;
+            redirectException.matches += 1;
+            own.push({ id: nextId(false), priority, condition, action: { type: 'block' } });
+            group.withheld += 1;
+          }
+        }
+      }
+    }
+    if (own.length > 0) {
+      group.files += 1;
+      group.rules += own.length;
+      group.bytes += own.reduce((sum, rule) => sum + JSON.stringify(rule).length + 2, 0);
+    }
+    added.push(...own);
+  }
+  if (added.length > SITE_JOIN_ROOM) {
+    throw new Error(`the site-wide redirect-rule join wants ${added.length} rules in one ruleset file; ${SITE_JOIN_ROOM} are kept free for it (SITE_JOIN_ROOM)`);
+  }
+  return added;
+}
+
+/**
+ * Cut one list's rules into its files, with the site-wide stand-ins of each
+ * file appended to it: room for them is left in every file, and each file's
+ * are made from the blocks the cut put in that file.
+ *
+ * @returns {{ shards: object[][], overflow: number, joined: number }}
+ */
+function cutIntoFiles(rules, parts, tied, siteRedirects, corpus = {}) {
+  const room = siteRedirects.groups.some((group) => group.sites.length > 0) ? SITE_JOIN_ROOM : 0;
+  const { shards, overflow } = sliceIntoShards(rules, parts, MAX_PER_FILE - room, tied);
+  let joined = 0;
+  for (const shard of shards) {
+    const own = joinSiteRedirects(shard, siteRedirects, corpus);
+    shard.push(...own);
+    joined += own.length;
+  }
+  return { shards, overflow, joined };
+}
+
+/**
+ * The last word on the join, said about the rules as they will be written:
+ * no rule of it can be level with a stand-in that answers differently.
+ *
+ * `standInsToYieldTo` arranges that from the filters' text. This looks at
+ * what came out, every ruleset together, and throws for a redirect of the
+ * join's priority that serves something else, reaches a request type of a
+ * join rule, and is neither kept apart from it (by the hosts it names or the
+ * sites it is limited to) nor shielded by a copy one band up in its own file.
+ * A build that cannot show that is not written.
+ *
+ * @param {object[][]} files  every ruleset file's rules
+ */
+function assertSiteJoinsYield(files) {
+  const joins = files.flatMap((rules) => rules.filter((rule) => siteJoinRules.has(rule)));
+  if (joins.length === 0) return 0;
+  const named = new Map(joins.map((join) => [join, new Set(join.condition.requestDomains)]));
+  const reach = (condition, type) => (condition.resourceTypes ? condition.resourceTypes.includes(type) : !(condition.excludedResourceTypes ?? ['main_frame']).includes(type));
+  const related = (a, b) => isUnderName(a, b) || isUnderName(b, a);
+  /** Whether `join` can answer a request to `host` (or to a name under it). */
+  const joinReaches = (join, host) => {
+    if ((join.condition.excludedRequestDomains ?? []).some((out) => isUnderName(host, out))) return false;
+    const names = named.get(join);
+    for (let name = host; ;) {
+      if (names.has(name)) return true;
+      const dot = name.indexOf('.');
+      if (dot === -1) break;
+      name = name.slice(dot + 1);
+    }
+    return join.condition.requestDomains.some((name) => name.endsWith(`.${host}`));
+  };
+  let checked = 0;
+  for (const rules of files) {
+    for (const rule of rules) {
+      if (rule.action.type !== 'redirect' || rule.action.redirect.transform || siteJoinRules.has(rule) || siteShieldRules.has(rule)) continue;
+      const c = rule.condition;
+      const hosts = c.urlFilter === undefined && c.regexFilter === undefined
+        ? (c.requestDomains ?? null)
+        : (() => { const where = hostOfPattern(c.urlFilter ?? '/regex/'); return where.kind === 'host' ? [where.host] : (c.requestDomains ?? null); })();
+      for (const join of joins) {
+        if (join.priority !== rule.priority || JSON.stringify(join.action) === JSON.stringify(rule.action)) continue;
+        if (!join.condition.resourceTypes.some((type) => reach(c, type))) continue;
+        checked += 1;
+        if (c.domainType !== undefined && join.condition.domainType !== undefined && c.domainType !== join.condition.domainType) continue;
+        if (c.initiatorDomains !== undefined && !c.initiatorDomains.some((site) =>
+          join.condition.initiatorDomains.some((joined) => related(site, joined))
+          && !(join.condition.excludedInitiatorDomains ?? []).some((out) => isUnderName(site, out)))) continue;
+        if (hosts !== null && !hosts.some((host) => joinReaches(join, host))) continue;
+        const shielded = rules.some((other) => siteShieldRules.has(other) && other.priority === rule.priority + RANKED_REDIRECT_STEP
+          && other.condition.urlFilter === c.urlFilter && other.condition.regexFilter === c.regexFilter
+          && JSON.stringify(other.action) === JSON.stringify(rule.action)
+          && join.condition.initiatorDomains.every((site) => other.condition.initiatorDomains.includes(site)
+            || (c.excludedInitiatorDomains ?? []).some((out) => isUnderName(site, out))));
+        if (shielded) continue;
+        throw new Error(`the site-wide redirect-rule join (rule ${join.id}) is level with the stand-in rule ${rule.id} `
+          + `(${c.urlFilter ?? c.regexFilter ?? 'no pattern'} → ${JSON.stringify(rule.action.redirect)}) and could answer its requests; `
+          + 'see standInsToYieldTo in scripts/build-rules.mjs');
+      }
+    }
+  }
+  return checked;
+}
+
+/**
+ * Close the books on the site-wide join once every file is written: the
+ * filters of a group that found no blocked host in any file are logged.
+ *
+ * @returns {{ filters: number, unshipped: number, rules: number, withheld: number, hosts: number, bytes: number, files: number }}
+ */
+function reportSiteRedirectRules(siteRedirects) {
+  const totals = { filters: 0, unshipped: 0, rules: 0, withheld: 0, hosts: 0, bytes: 0, files: 0 };
+  for (const group of siteRedirects.groups) {
+    totals.rules += group.rules;
+    totals.withheld += group.withheld;
+    totals.hosts += group.hosts;
+    totals.bytes += group.bytes;
+    totals.files = Math.max(totals.files, group.files);
+    if (group.rules > 0) {
+      totals.filters += group.members.length;
+      continue;
+    }
+    totals.unshipped += group.members.length;
+    for (const { line, source } of group.members) {
+      source.skippedRecords.push({
+        reason: group.sites.length === 0
+          ? 'redirect-rule-site-no-site-left: every site of its group is one an exception, or a stand-in of another filter, takes out of the join'
+          : 'redirect-rule-site-no-block: no ruleset file blocks a host outright for the requests it answers, so it has nothing to stand on',
+        line,
+      });
+    }
+  }
+  return totals;
 }
 
 /**
@@ -3116,11 +3614,14 @@ function mergeHostBlocks(dnrRules, { eligible, droppedRecords = [] }) {
  * @param {{ redirectExceptions?: object[], joinedRedirects?: Map<object, object[]> }} corpus
  *   what was resolved across all the lists before any is converted
  */
-function conversionOptionsFor(listId, { redirectExceptions, joinedRedirects } = {}) {
+function conversionOptionsFor(listId, { redirectExceptions, joinedRedirects, siteShields } = {}) {
   return {
     coverDocuments: SECURITY_LIST_IDS.has(listId),
     redirectExceptions,
     joinedRedirects,
+    // `$redirect=` filters to compile once more for the site-wide join
+    // (`standInsToYieldTo`): parsed filter → its ranked, site-scoped copies.
+    siteShields,
     mergeHostBlocks: true,
   };
 }
@@ -3210,6 +3711,15 @@ function buildDNRRules(networkRules, conversionOptions = {}) {
       // rule: the second target of a `$redirect=`, and above all the blocks
       // that withhold it where a `@@…$redirect-rule` exception applies.
       for (let i = 1; i < own.length; i++) tied.add(own[i]);
+      // A stand-in the site-wide join cannot keep clear of is written once
+      // more, a band up and for the joined sites; the copy goes where the
+      // filter goes, and is withheld by the same exceptions.
+      for (const shield of (own.length > 0 && conversionOptions.siteShields?.get(parsed)) || []) {
+        for (const rule of emit(shield).kept) {
+          tied.add(rule);
+          siteShieldRules.add(rule);
+        }
+      }
       const standingOn = joinedRedirects?.get(parsed);
       if (own.length === 1 && !standingOn) standsAlone.add(own[0]);
       // A block that was dropped, or was a duplicate of one emitted earlier
@@ -4582,6 +5092,10 @@ async function buildFromVendoredLists(stagingDir) {
   // and stand on no other rule, so nothing above had to be settled first.
   const headerRules = resolveHeaderFilters(shipped.map(({ parsed }) => parsed));
 
+  // Site-wide `$redirect-rule=` filters, sorted into the groups that are
+  // built. Their rules are made per ruleset file, below, once each is cut.
+  const siteRedirects = resolveSiteRedirectRules(shipped.map(({ parsed }) => parsed));
+
   // -------------------------------------------------------------------------
   // Phase 3 — compile each list.
   // -------------------------------------------------------------------------
@@ -4607,6 +5121,7 @@ async function buildFromVendoredLists(stagingDir) {
       const { dnrRules, droppedRecords, tied, hostMerge } = buildDNRRules(networkRules, conversionOptionsFor(list.id, {
         redirectExceptions,
         joinedRedirects: redirectRules.joined,
+        siteShields: siteRedirects.shields,
       }));
       if (hostMerge.hosts > 0) {
         log(`   🧩 ${list.id}: ${hostMerge.hosts} bare hosts (blocks and exceptions) written as ${hostMerge.rules.size} requestDomains rules`);
@@ -4636,8 +5151,15 @@ async function buildFromVendoredLists(stagingDir) {
         log(`   🧾 ${list.id}: ${ownHeaderRules.length} modifyHeaders rules from its $csp= / $inline-script filters`);
       }
       const shardable = orderRulesForSharding([...ownHeaderRules, ...dnrRules]);
-      const { shards, overflow: capacityOverflow } = sliceIntoShards(
-        shardable, config.parts || 1, MAX_PER_FILE, ownHeaderRules.length > 0 ? new Set([...tied, ...headerRules.tied]) : tied);
+      // The site-wide stand-ins come last: each file's are made from the
+      // blocks that ended up in that file, and go into it (`cutIntoFiles`).
+      const { shards, overflow: capacityOverflow, joined: siteJoined } = cutIntoFiles(
+        shardable, config.parts || 1,
+        ownHeaderRules.length > 0 ? new Set([...tied, ...headerRules.tied]) : tied,
+        siteRedirects, { redirectExceptions });
+      if (siteJoined > 0) {
+        log(`   ↪️  ${list.id}: ${siteJoined} rules for site-wide $redirect-rule= filters, over the hosts its files block outright`);
+      }
 
       // Belt and braces for §5.47: anything beyond shard capacity would
       // vanish at the writer, so record it rather than losing it silently.
@@ -4699,6 +5221,21 @@ async function buildFromVendoredLists(stagingDir) {
       + `exceptions: ${exceptions.applied} of ${exceptions.total} applied by narrowing those rules (${exceptions.widened} to more than they name, ${exceptions.partial} in part), `
       + `${exceptions.unmatched} met no rule, ${exceptions.unusable} could not be written\n`);
   }
+  {
+    // Said of the rules as they will be written, every file together: no
+    // rule of the join can be level with a stand-in that answers differently.
+    const compared = assertSiteJoinsYield(Object.values(rulesetOutputs));
+    const site = reportSiteRedirectRules(siteRedirects);
+    const { filters, groups } = siteRedirects;
+    const sum = (key) => groups.reduce((total, group) => total + (typeof group[key] === 'number' ? group[key] : group[key].length ?? group[key].size), 0);
+    log(`↪️  $redirect-rule= (site-wide): ${site.filters} of ${filters.total} joined, for ${sum('sites')} of the ${sum('named')} sites they name — `
+      + `${site.rules - site.withheld} redirects in ${site.files} ruleset files, naming the ${site.hosts} hosts those files block outright, `
+      + `and ${site.withheld} blocks for exceptions: ${(site.bytes / 1e6).toFixed(2)} MB of rules; `
+      + `${filters.skipped} are of a group that is not built or cannot be written, ${site.unshipped} found no blocked host`);
+    log(`   kept clear of the $redirect= stand-ins it would be level with: ${sum('yieldHosts')} hosts left out, `
+      + `${sum('named') - sum('sites')} sites not joined (${sum('siteExceptions')} site-wide exceptions applied), ${sum('shields')} filters written once more a band up; `
+      + `${compared} pairs of a join rule and a stand-in checked in what was written\n`);
+  }
   const joinedRedirectRules = reportUnshippedRedirectRules(redirectRules.candidates);
   log(`↪️  $redirect-rule= (host-anchored): ${joinedRedirectRules.emitted} of ${redirectRules.candidates.length + redirectRules.skipped} emitted, each next to a shipped block that covers it; ${redirectRules.skipped} have no such block, ${joinedRedirectRules.skipped} did not convert\n`);
   for (const { listId, parseSkips, dnrDrops, truncatedCount, capacityOverflow } of skipLogs) {
@@ -4750,6 +5287,12 @@ export {
   reportUnshippedRedirectRules,
   resolveHeaderFilters,
   HEADER_RULE_ID_START,
+  resolveSiteRedirectRules,
+  joinSiteRedirects,
+  cutIntoFiles,
+  assertSiteJoinsYield,
+  reportSiteRedirectRules,
+  SITE_JOIN_ROOM,
   sliceIntoShards,
   mergeableHostOf,
   mergeHostBlocks,

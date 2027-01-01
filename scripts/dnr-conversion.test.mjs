@@ -993,10 +993,21 @@ test('redirect-rule= never converts by itself — uBO applies it only when anoth
   assert.deepEqual(networkFilterToDNRRules(anchored), []);
   assert.deepEqual(buildDNRRules([anchored]).dnrRules, [], 'not even when handed straight to the converter');
 
-  // Every other form is still refused where it is parsed.
+  // The site-wide form is handed to the build too, for its own join: the
+  // hosts each ruleset file blocks outright (scripts/redirect-rule-sites.mjs).
+  // By itself it converts to nothing either.
   for (const line of [
     '*$script,redirect-rule=noopjs,domain=site.example',
     '$script,redirect-rule=noopjs,domain=site.example',
+  ]) {
+    const parsed = parseLine(line);
+    assert.equal(parsed.type, 'redirect-rule-site', line);
+    assert.equal(networkFilterToDNR(parsed), null, line);
+    assert.deepEqual(buildDNRRules([parsed]).dnrRules, [], line);
+  }
+
+  // Every other form is still refused where it is parsed.
+  for (const line of [
     '/ads/banner.$image,redirect-rule=1x1.gif',
     '*.svg#$image,redirect-rule=1x1.gif',
   ]) {

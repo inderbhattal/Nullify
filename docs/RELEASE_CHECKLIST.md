@@ -69,9 +69,11 @@ const named = (r, type) => r.action.type === type && r.condition.requestDomains
   && !r.condition.urlFilter && !r.condition.regexFilter;
 const only = (r, ...keys) => Object.keys(r.condition).every((k) => keys.includes(k));
 // A merged block with no other condition, and the first host in it that no
-// other rule names, so that this rule is the one Chrome answers with.
+// other rule names, so that this rule is the one Chrome answers with. (A
+// site-wide stand-in names the same hosts for its own sites only, which is
+// what `initiatorDomains` on it says; it has a step of its own below.)
 const merged = rules.find((r) => named(r, 'block') && only(r, 'requestDomains') && r.condition.requestDomains.length > 100);
-const elsewhere = new Set(rules.filter((r) => r !== merged).flatMap((r) => r.condition.requestDomains ?? []));
+const elsewhere = new Set(rules.filter((r) => r !== merged && !r.condition.initiatorDomains).flatMap((r) => r.condition.requestDomains ?? []));
 const host = merged.condition.requestDomains.find((h) => !h.split('.').some((_, i, parts) => elsewhere.has(parts.slice(i).join('.'))));
 // A host that kept a rule of its own: an address.
 const address = rules.find((r) => /^\|\|\d+\.\d+\.\d+\.\d+\^$/.test(r.condition.urlFilter ?? ''));
@@ -189,6 +191,69 @@ browser.)
 
       A `false` in the second entry is a bug in this release: an excepted
       host is being blocked.
+- [ ] **A site-wide stand-in answers a blocked script on its sites, and
+      nowhere else.** `*$script,redirect-rule=noopjs,domain=…` filters are
+      joined, in every ruleset file, to the hosts that file blocks
+      outright: redirect rules with up to 10,000 `requestDomains` and a
+      list of some 430 sites. Chrome has never indexed one. (The hosts a
+      `$redirect=` stand-in of another kind is anchored on are left out of
+      them, so `host` may be one no such rule names: the snippet looks.)
+
+      ```js
+      const standIn = rules.find((r) => r.action.type === 'redirect' && r.priority === 2 && !r.condition.domainType
+        && r.condition.initiatorDomains?.length > 100
+        && (r.condition.requestDomains ?? []).some((d) => host === d || host.endsWith(`.${d}`)));
+      const joined = `https://${standIn.condition.initiatorDomains[0]}`;
+      [
+        standIn.set === merged.set,                                                // in the file of the block it stands on
+        await by(standIn, `https://${host}/a.js`, 'script', joined),                // a blocked script, on a joined site
+        await by(standIn, `https://cdn.${host}:8443/a.js`, 'script', `${joined}/a/page`),
+        await by(merged, `https://${host}/a.gif`, 'image', joined),                 // not a script: blocked, as before
+        await by(merged, `https://${host}/a.js`),                                   // not a joined site: blocked, as before
+        await verdict('https://not-in-any-list.example.org/a.js', 'script', joined) === 'none',  // nothing blocks it: left alone
+      ];
+      ```
+
+      A `false` in the second or third entry with the rest `true` means
+      Chrome did not take the rule: look for a warning that names its id
+      (`standIn.id`) on chrome://extensions, and note the Chrome version.
+      Then open `joined` in a tab with DevTools → Network: a blocked ad
+      script there ends as a redirect to `chrome-extension://…/noop.js`
+      (status 307) instead of `(blocked:other)`, and the page's own
+      "ad blocker detected" check, if it has one, does not fire.
+- [ ] **A stand-in of its own keeps its request on a joined site.** The
+      join is level with every unranked `$redirect=` stand-in, and Chrome
+      gives such a tie to the rule without a `urlFilter`. The build keeps
+      the join clear of them; this asks Chrome:
+
+      ```js
+      const shimFor = (pattern) => rules.find((r) => r.action.type === 'redirect' && r.priority === 2 && r.condition.urlFilter === pattern);
+      const chartbeat = shimFor('||static.chartbeat.com/js/chartbeat.js');
+      const prebid = shimFor('/prebid-ads.js');
+      const shield = rules.find((r) => r.action.type === 'redirect' && r.priority === 3 && r.condition.urlFilter === '/prebid-ads.js'
+        && r.condition.initiatorDomains?.length > 100);
+      [
+        await by(chartbeat, 'https://static.chartbeat.com/js/chartbeat.js', 'script', joined),   // chartbeat.js, not noop.js
+        !(await by(standIn, 'https://static.chartbeat.com/js/chartbeat.js', 'script', joined)),
+        await by(shield, `https://${host}/js/prebid-ads.js`, 'script', joined),                   // a path stand-in on a blocked host
+        await by(prebid, `https://${host}/js/prebid-ads.js`),                                     // and as it was on any other site
+      ];
+      ```
+
+      If `chartbeat` or `prebid` is undefined the lists dropped that
+      filter: take another `redirect` rule of priority 2 that serves
+      something other than `noop.js`.
+- [ ] **With site access withheld, a stand-in is not a block.** Known, and
+      in the README; this is to see it once. chrome://extensions → Nullify
+      → Details → Site access → "On click". A redirect needs access to the
+      page and to the URL; without it Chrome drops the redirect and does
+      not fall back to the block under it. Open `joined` in a tab without
+      clicking the extension: in DevTools → Network a script from `host`
+      loads, where on a site that is not joined it is `(blocked:other)`.
+      That is every `$redirect=` stand-in since they were introduced, and
+      with this release the hosts of the site-wide join on its sites. Set
+      site access back to "On all sites" and confirm the same request ends
+      at `noop.js` again.
 - [ ] **A `$csp=` or `$inline-script` filter adds its policy and blocks
       nothing.** They are `modifyHeaders` rules that append a
       `Content-Security-Policy` to a page and its frames. One of them used

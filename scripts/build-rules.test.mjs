@@ -34,6 +34,9 @@ import {
   LIST_CONFIG,
   MAX_PER_FILE,
 } from './build-rules.mjs';
+// The site-wide redirect-rule join, by name: a test that needs it fails
+// without it, and the rest of this file still runs.
+import * as build from './build-rules.mjs';
 import { patternCovers } from './redirect-exceptions.mjs';
 import { shouldSkipGenericCosmeticForHostname } from '../src/shared/core-filter-source.js';
 
@@ -656,6 +659,7 @@ function artifactlessCheckout() {
   copy(path.join('scripts', 'redirect-exceptions.mjs'));
   copy(path.join('scripts', 'redirect-rule-join.mjs'));
   copy(path.join('scripts', 'header-rules.mjs'));
+  copy(path.join('scripts', 'redirect-rule-sites.mjs'));
   copy('web_accessible_resources');
   copy(path.join('scripts', 'filter-lists.lock.json'));
   copy(path.join('scripts', 'filter-lists'));
@@ -963,17 +967,25 @@ function settleLists(lists) {
   }
   const join = resolveRedirectRuleCandidates(shipped);
   const redirectExceptions = resolveRedirectExceptions(shipped.map((entry) => entry.parsed));
+  const siteRedirects = build.resolveSiteRedirectRules(shipped.map((entry) => entry.parsed));
   const built = {};
+  const siteJoin = {};
+  const strip = ({ id: _id, ...rest }) => rest;
   for (const entry of shipped) {
     built[entry.id] = buildDNRRules(entry.networkRules, { redirectExceptions, joinedRedirects: join.joined });
+    // Each list is one ruleset file here; the site-wide stand-ins are made
+    // from it once it is complete, as the build makes them.
+    siteJoin[entry.id] = build.joinSiteRedirects(built[entry.id].dnrRules, siteRedirects, { redirectExceptions }).map(strip);
   }
   reportUnmatchedRedirectExceptions(redirectExceptions);
   const unshipped = reportUnshippedRedirectRules(join.candidates);
-  const strip = ({ id: _id, ...rest }) => rest;
+  build.reportSiteRedirectRules(siteRedirects);
   return {
     // Of the host-anchored filters: how many became rules, how many did not.
     totals: { emitted: unshipped.emitted, skipped: join.skipped + unshipped.skipped },
     built,
+    // What the site-wide filters added to each list's file.
+    siteJoin,
     rules: Object.fromEntries(shipped.map((entry) => [entry.id, built[entry.id].dnrRules.map(strip)])),
     skips: Object.fromEntries(shipped.map((entry) => [
       entry.id,
@@ -1020,7 +1032,7 @@ test('a host-anchored redirect-rule ships next to the block that covers it, in t
 });
 
 test('a redirect-rule with nothing to replace stays out of the build, with the reason logged', () => {
-  const { totals, rules, skips } = settleLists({
+  const { totals, rules, skips, siteJoin } = settleLists({
     easylist: '||something-else.example^',
     filters: '||coinzillatag.example^$script,redirect-rule=noopjs\n*$script,redirect-rule=noopjs,domain=site.example',
   });
@@ -1028,9 +1040,22 @@ test('a redirect-rule with nothing to replace stays out of the build, with the r
   assert.deepEqual(rules.filters, [], 'an unconditional redirect would rewrite a request nothing blocks');
   assert.equal(rules.easylist.length, 1);
   assert.deepEqual(skips.filters, [
-    ['redirect-rule-unsupported', '*$script,redirect-rule=noopjs,domain=site.example'],
     ['redirect-rule-no-block', '||coinzillatag.example^$script,redirect-rule=noopjs'],
   ]);
+  // The site-wide filter stands on whatever is blocked outright, so it has
+  // something to stand on here: in the file of the block, for that host, on
+  // its site — and nothing in the list that wrote it, which blocks nothing.
+  assert.deepEqual(siteJoin.filters, []);
+  assert.deepEqual(siteJoin.easylist, [{
+    priority: DNR_PRIORITY.REDIRECT,
+    condition: { requestDomains: ['something-else.example'], initiatorDomains: ['site.example'], resourceTypes: ['script'] },
+    action: { type: 'redirect', redirect: { extensionPath: '/web_accessible_resources/noop.js' } },
+  }]);
+
+  // With no block anywhere it is logged, as the host-anchored one is.
+  const alone = settleLists({ filters: '*$script,redirect-rule=noopjs,domain=site.example' });
+  assert.deepEqual(alone.siteJoin.filters, []);
+  assert.deepEqual(alone.skips.filters, [['redirect-rule-site-no-block', '*$script,redirect-rule=noopjs,domain=site.example']]);
 });
 
 test('$badfilter: a cancelled block is not stood on, and a cancelled redirect-rule is not joined', () => {
@@ -1340,8 +1365,10 @@ test('the vendored lists: every joined redirect-rule sits in one file with a blo
   assert.ok(tiedRules >= totals.emitted, 'each emitted filter added at least one rule');
   assert.ok(ownRules >= 50, `rules kept with the first rule of their own filter: ${ownRules}`);
 
-  // The site-wide form is untouched by this: still skipped at parse time.
-  const siteWide = shipped.flatMap((entry) => entry.parsed.skippedRecords)
-    .filter((record) => /^redirect-rule-unsupported/.test(record.reason) && /^\*?\$/.test(record.line));
-  assert.ok(siteWide.length > 300, `site-wide redirect-rule filters still skipped: ${siteWide.length}`);
+  // The site-wide form is untouched by this: it has a join of its own
+  // (scripts/redirect-rule-sites.test.mjs), and none is skipped at parse time.
+  const siteWide = shipped.reduce((n, entry) => n + entry.parsed.redirectRuleSiteCandidates.length, 0);
+  assert.ok(siteWide > 300, `site-wide redirect-rule filters kept for their join: ${siteWide}`);
+  assert.deepEqual(shipped.flatMap((entry) => entry.parsed.skippedRecords)
+    .filter((record) => /^redirect-rule-unsupported/.test(record.reason) && /^\*?\$/.test(record.line)), []);
 });

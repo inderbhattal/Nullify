@@ -271,9 +271,12 @@ test('a step that cannot pass is told from one that can', { skip }, async () => 
   assert.equal((await raw('https://not-in-any-list.example.org/a.js', 'script')).matchedRules[0]?.rulesetId, '_dynamic');
   assert.deepEqual(await scope.ask('https://not-in-any-list.example.org/a.js'), [], 'the snippets\' `ask` answers for the static rulesets');
   assert.equal(await scope.verdict('https://not-in-any-list.example.org/a.js'), 'none');
-  // The host the snippet picks is one no other rule names.
+  // The host the snippet picks is one no other rule names for every site. (A
+  // site-wide stand-in names it too, for the sites in its `initiatorDomains`.)
+  assert.ok(scope.host, 'the opening snippet found no host that only the merged rule names');
   const naming = builtRulesets().flatMap((set) => set.rules)
-    .filter((rule) => (rule.condition.requestDomains ?? []).some((domain) => scope.host === domain || scope.host.endsWith(`.${domain}`)));
+    .filter((rule) => rule.condition.initiatorDomains === undefined
+      && (rule.condition.requestDomains ?? []).some((domain) => scope.host === domain || scope.host.endsWith(`.${domain}`)));
   assert.equal(naming.length, 1, `rules that name ${scope.host}`);
 
   // The step this file was written for: the first `||address^` rule in

@@ -26,6 +26,7 @@ import {
   commitStagedRules,
   fetchAndExpand,
   vendoredListPath,
+  conversionOptionsFor,
   writeSampleOutputs,
   stampGeneratedAt,
   assertRustParserAvailable,
@@ -1292,7 +1293,9 @@ test('the vendored lists: every joined redirect-rule sits in one file with a blo
   let ownRules = 0;
   for (const entry of shipped) {
     const config = LIST_CONFIG[entry.id] || { parts: 1 };
-    const { dnrRules, tied } = buildDNRRules(entry.networkRules, { joinedRedirects: join.joined });
+    // Converted the way the build converts, bare hosts merged: a block that a
+    // redirect stands on must come out of that as a rule of its own.
+    const { dnrRules, tied } = buildDNRRules(entry.networkRules, conversionOptionsFor(entry.id, { joinedRedirects: join.joined }));
     const { shards } = sliceIntoShards(orderRulesForSharding(dnrRules), config.parts, MAX_PER_FILE, tied);
     for (const shard of shards) {
       let anchor = null;

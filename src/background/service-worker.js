@@ -4477,22 +4477,24 @@ const RULESET_GROUPS = {
 let RULESET_RULE_COUNTS = {
   // Keep in sync with rules/ruleset-counts.json (the authoritative build
   // artifact loaded just below) — e.g. system-unbreak gained a scoped-gstatic
-  // rule (18 → 19).
+  // rule (18 → 19). The large lists fell to one file each when bare
+  // `||host^` filters began to share `requestDomains` rules: a stale number
+  // here that is too high makes the budget fallback skip a ruleset that fits.
   'system-unbreak': 19,
-  'ubo-unbreak': 1479,
-  'anti-adblock': 4172,
-  'malware': 5236,
-  'ubo-filters': 4579,
+  'ubo-unbreak': 1504,
+  'anti-adblock': 1220,
+  'malware': 9515,
+  'ubo-filters': 3770,
   'ubo-filters_2': 0,
-  'ubo-cookie-annoyances': 46,
-  'ubo-quick-fixes': 28,
-  'annoyances': 272,
-  'easyprivacy': 25000,
-  'easyprivacy_2': 25000,
-  'easyprivacy_3': 3411,
-  'easylist': 25000,
-  'easylist_2': 25000,
-  'easylist_3': 15183,
+  'ubo-cookie-annoyances': 51,
+  'ubo-quick-fixes': 25,
+  'annoyances': 173,
+  'easyprivacy': 9012,
+  'easyprivacy_2': 0,
+  'easyprivacy_3': 0,
+  'easylist': 4022,
+  'easylist_2': 0,
+  'easylist_3': 0,
   'easylist_4': 0,
 };
 

@@ -91,9 +91,17 @@ nullify/
 ## How It Works
 
 ### Network Blocking (declarativeNetRequest)
-Filter lists are pre-compiled at build time into Chrome's `declarativeNetRequest` format. Large lists are sharded across several ruleset files, so one filter list can own several rulesets (EasyList has four, EasyPrivacy three, uBO filters two).
+Filter lists are pre-compiled at build time into Chrome's `declarativeNetRequest` format. A list can own several ruleset files (EasyList has four, EasyPrivacy three, uBO filters two), each at most 25,000 rules.
 
-The manifest declares 16 static rulesets and marks 8 of them enabled, which is what Chrome turns on before the service worker runs. On its first start the service worker applies its own defaults (`getDefaultEnabledRulesets`): every one of the ten filter lists is on, which is all 16 ruleset files. It enables them in priority order and skips any shard that does not fit Chrome's shared static-rule budget, retrying on a later start — so how many are live depends on what other DNR extensions are installed. `system-unbreak` is pinned on and cannot be switched off.
+Four filters in five are a bare `||host^`. Those do not get a rule each: hosts whose filters agree on everything else (block or exception, band, resource types, party, initiator sites, methods) share one rule that names them in `requestDomains`, in rules of equal size and at most 10,000 hosts, which is how uBO Lite compiles hostname filters too. A `requestDomains` entry means the host or any subdomain of it, on any scheme and port, which is what `||host^` means. Anything that is not exactly that keeps a rule of its own: a pattern without the `^`, a path, an address, a single label, a host with an underscore, a root dot or a punycode label, `$match-case`, a block a `$redirect-rule=` stands on.
+
+One thing changes with it. Chromium takes a trailing dot off a request's host before it compares it with `requestDomains`, and `^` does not match a dot, so a merged host is also blocked when it is written `ads.example.`, which `||ads.example^` let through. It is the same server, and a spelling pages do not use. A bare host exception is compiled the same way, alone or not, so an excepted host stays excepted in that spelling; an exception with a path keeps its pattern and does not cover it (894 such exceptions sit over a merged host in the vendored snapshots), and neither does an exception of the user's own, which is compiled at run time to a `urlFilter`.
+
+The ruleset files are written one rule to a line, not indented. On the vendored snapshots of 4 August 2026 all of this turns 136,321 rules into 29,311 and 32.5 MB of rulesets into 9.1 MB, and every list fits its first file. The later files are still declared, and empty, because a ruleset id that disappears from the manifest is a ruleset Chrome forgets the state of.
+
+The manifest declares 16 static rulesets and marks 8 of them enabled, which is what Chrome turns on before the service worker runs. On its first start the service worker applies its own defaults (`getDefaultEnabledRulesets`): every one of the ten filter lists is on, which is all 16 ruleset files. It enables them in priority order and skips any shard that does not fit Chrome's static-rule budget, retrying on a later start. `system-unbreak` is pinned on and cannot be switched off.
+
+Chrome guarantees an extension 30,000 enabled static rules and shares one pool between all extensions for the rest. The vendored snapshots come to 29,311 rules with every list on, which is inside the guarantee, so with them nothing depends on that pool. That is a fact about those snapshots and not something the build promises: the lists decide it, and a refresh changes it. `npm run build:rules` prints both totals against the guarantee, with the margin, every time, and warns when either is over; nothing fails.
 
 ### Cosmetic Filtering (Content Scripts)
 The content script loads cosmetic rules from `rules/cosmetic-rules.json` and injects a `<style>` element at `document_start`, hiding ad elements before they render. A `MutationObserver` handles dynamically injected content.
@@ -126,7 +134,7 @@ Not verified in a browser, because nothing in this repository runs one: that the
 | Type | Limit | Our Usage |
 |---|---|---|
 | Static rulesets | 50 enabled max | 16 declared / 8 enabled in the manifest / 16 requested at runtime |
-| Static rules | 30,000 guaranteed | 120,000+ rules across all 16 declared rulesets; 60,000+ in the 8 the manifest enables (the guarantee is one shared pool) |
+| Static rules | 30,000 guaranteed | 25,000+ rules across all 16 declared rulesets; 25,000+ in the 8 the manifest enables (a rule counts once, however many hosts it names) |
 | Dynamic rules | 30,000 (Chrome 121+) | User rules + allowlist |
 | Regex rules | 1,000 per type | Minimal |
 

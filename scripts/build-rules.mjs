@@ -1744,13 +1744,16 @@ function convertNetworkFilter(parsed, conversionOptions = {}) {
   // An explicit type alongside it is contradictory; uBO keeps the superset,
   // so we do too. On an exception this is a plain `allow` over the same set
   // — `allowAllRequests` is `$document`'s job, not `$all`'s.
-  const includedTypes = options.all ? [...SECURITY_LIST_RESOURCE_TYPES] : options.resourceTypes;
+  // `$popup,document` names the navigation twice. A list with a type in it
+  // twice is not a list Chrome is documented to accept, and it made the rule
+  // differ from every other rule that means the same thing.
+  const includedTypes = options.all ? [...SECURITY_LIST_RESOURCE_TYPES] : [...new Set(options.resourceTypes)];
   // DNR wants ONE of the two type lists; a type in both is rejected at
   // index time and the whole rule is lost (§7.7c). With an include set,
   // emit include minus exclude; if nothing is left the line asks for
   // nothing. An exclusion with no include set stays excludedResourceTypes.
   let resourceTypes = includedTypes;
-  let excludedResourceTypes = options.excludedResourceTypes;
+  let excludedResourceTypes = [...new Set(options.excludedResourceTypes)];
   if (includedTypes.length > 0 && excludedResourceTypes.length > 0) {
     resourceTypes = includedTypes.filter((t) => !excludedResourceTypes.includes(t));
     if (resourceTypes.length === 0) {
@@ -2397,6 +2400,226 @@ function orderRulesForSharding(dnrRules) {
   return [...exceptions, ...rest];
 }
 
+// ---------------------------------------------------------------------------
+// Bare `||host^` filters → shared `requestDomains` rules
+// ---------------------------------------------------------------------------
+//
+// Four rules in five that the lists compile to are `||host^` and nothing
+// else. As a `urlFilter` rule each costs some 200 bytes of JSON and one unit
+// of Chrome's static-rule allowance, of which an extension is guaranteed only
+// 30,000. A `requestDomains` entry means the same thing, "this host or a
+// subdomain of it" (uBO Lite compiles its hostname filters this way), so
+// filters that differ in nothing but the host share one rule.
+//
+// What is equivalent, and so what is merged:
+//   - the filter is exactly `||host^`: the host or a subdomain, then a
+//     separator or the end of the URL. On any scheme and any port that is
+//     precisely "the request's host is `host` or under it". Without the `^`
+//     (`||ads.example` also matches `ads.example.evil.test`), with a path, a
+//     wildcard or an end anchor, it says something else and keeps its rule;
+//   - `host` is a plain DNS hostname of two labels or more, decided by its
+//     letters alone. Addresses, single labels, underscores, the root-dot
+//     spelling and punycode labels are a few hundred filters and stay as
+//     they are;
+//   - the rule is a plain block or a plain exception, matched without regard
+//     to case, and not already limited by request domain;
+//   - everything else the filter asks for (its band, resource types, party,
+//     initiator sites, methods, response headers) rides along unchanged: only
+//     hosts whose rules agree on all of it share a rule.
+//
+// Not merged, whatever its shape: a rule that is not the only rule of its
+// filter, and a block that a `$redirect-rule=` is joined to. Both are kept in
+// place by `tied`, and the redirect has to stay directly behind its block.
+//
+// The one difference, and it is a fact, not a guess: Chromium takes a
+// trailing dot off the request's host before it compares it with
+// `requestDomains` (its own unit test has `domain.com` matching
+// `http://domain.com.`), and `^` in a urlFilter does not match a dot. So a
+// merged block also blocks its host in the root-dot spelling, `ads.example.`,
+// which `||ads.example^` let through. It is the same server and a spelling
+// pages do not use, so this blocks only what the filter's author meant to
+// block. What must not happen is an excepted host being blocked there because
+// its exception did not follow, so a bare host exception always takes this
+// form too, even alone in its group. An exception with a path keeps its
+// urlFilter and does not cover the root-dot spelling of that path.
+
+/**
+ * The most hosts one merged rule names.
+ *
+ * Chrome documents no limit on a `requestDomains` list and uBO Lite ships
+ * far longer ones, so this is not about what Chrome accepts. It bounds what is
+ * lost if Chrome ever refuses one: a rule that fails to index is dropped
+ * whole, and with it every host in it. The cost of the cap is a handful of
+ * extra rules per list.
+ */
+const MAX_HOSTS_PER_MERGED_RULE = 10000;
+
+/**
+ * How many hosts a group needs before it is written in the other form.
+ *
+ * A block alone in its group gains nothing from it and keeps the rule it
+ * has. An exception is different: it has to match the same spellings of its
+ * host as the merged block it is written against (see the note above), so
+ * every bare host exception is converted, however few share its conditions.
+ */
+const MIN_HOSTS_TO_MERGE = Object.freeze({ block: 2, allow: 1, allowAllRequests: 1 });
+
+const BARE_HOST_FILTER = /^\|\|([^|/*?^:]+)\^$/;
+const MERGEABLE_HOSTNAME = /^(?!-)[a-z0-9-]{1,63}(?<!-)(?:\.(?!-)[a-z0-9-]{1,63}(?<!-))+$/;
+// A last label that is a number in decimal or in `0x` hex makes the whole
+// host an IPv4 address to a URL parser (`192.0.2.7`, but also `1.2.3` and
+// `0x7f.1`): what a request to it is compared against is the address in its
+// canonical form, not these letters.
+const NUMERIC_LAST_LABEL = /^(?:\d+|0x[0-9a-f]*)$/;
+// A punycode label is a valid name or not according to IDNA tables, which
+// differ between parsers and between versions of one parser. Whether such a
+// host merges must not depend on the Node that runs the build, so it never
+// does: the filter keeps its urlFilter rule, which is right either way.
+const PUNYCODE_LABEL = /(?:^|\.)xn--/;
+
+/**
+ * The host of a DNR rule that is a bare `||host^` block or exception and may
+ * move into a `requestDomains` rule, or null. See the note above for each
+ * refusal. Decided by string checks only: the same answer on every platform.
+ *
+ * @param {{ condition: object, action: object }} rule
+ * @returns {string|null} the host, lower-cased
+ */
+function mergeableHostOf(rule) {
+  const { condition, action } = rule ?? {};
+  if (!action || !Object.hasOwn(MIN_HOSTS_TO_MERGE, action.type) || Object.keys(action).length !== 1) return null;
+  if (typeof condition?.urlFilter !== 'string') return null;
+  // `$match-case` on a host filter can only ever match a lower-case host, and
+  // not a host the filter wrote in capitals. Not the same rule; leave it.
+  if (condition.isUrlFilterCaseSensitive !== false) return null;
+  if (condition.regexFilter !== undefined
+    || condition.requestDomains !== undefined
+    || condition.excludedRequestDomains !== undefined) return null;
+
+  const match = BARE_HOST_FILTER.exec(condition.urlFilter);
+  if (!match) return null;
+  const host = match[1].toLowerCase();
+  if (host.length > 253 || !MERGEABLE_HOSTNAME.test(host)) return null;
+  if (PUNYCODE_LABEL.test(host)) return null;
+  if (NUMERIC_LAST_LABEL.test(host.slice(host.lastIndexOf('.') + 1))) return null;
+  return host;
+}
+
+/**
+ * Replace the bare host rules among `dnrRules` with `requestDomains` rules.
+ *
+ * A group is the hosts whose rules share an action, a band and every other
+ * condition. It becomes as few rules as the cap allows, of equal size, each
+ * standing in the place, and under the id, of the first host in it; the rules
+ * around keep their order. Reusing that id keeps a block below the range the
+ * compiler gives to exceptions, which is how the service worker's statistics
+ * tell the two apart.
+ *
+ * @param {object[]} dnrRules one list's rules, in order
+ * @param {object} options
+ * @param {Set<object>} options.eligible the rules that are the whole of their
+ *   filter and carry no joined redirect; nothing else is considered
+ * @param {object[]} [options.droppedRecords] receives a record for a host
+ *   that was already in its group
+ * @returns {{ rules: object[], merged: Set<object>, hosts: number }}
+ */
+function mergeHostBlocks(dnrRules, { eligible, droppedRecords = [] }) {
+  const groups = new Map();
+  for (const rule of dnrRules) {
+    if (!eligible.has(rule)) continue;
+    const host = mergeableHostOf(rule);
+    if (host === null) continue;
+    const { urlFilter: _urlFilter, isUrlFilterCaseSensitive: _caseSensitive, ...rest } = rule.condition;
+    // The action is part of the key: a ranked `$redirect=none` block and a
+    // plain exception share a band.
+    const key = JSON.stringify([rule.action.type, rule.priority, rest]);
+    let group = groups.get(key);
+    if (!group) {
+      group = { rest, members: [], placed: new Set(), duplicates: [] };
+      groups.set(key, group);
+    }
+    if (group.placed.has(host)) {
+      // `||Ads.example^` after `||ads.example^`: one host, written twice.
+      group.duplicates.push(rule);
+    } else {
+      group.placed.add(host);
+      group.members.push({ rule, host });
+    }
+  }
+
+  // member rule → the merged rule that stands in its place, or null when the
+  // host went into a rule that already stands somewhere earlier.
+  const replacement = new Map();
+  const merged = new Set();
+  let hosts = 0;
+  for (const group of groups.values()) {
+    const { members } = group;
+    if (members.length < MIN_HOSTS_TO_MERGE[members[0].rule.action.type]) continue;
+    for (const rule of group.duplicates) {
+      droppedRecords.push({
+        reason: 'dedup: duplicate of another DNR rule (same condition+priority+action)',
+        pattern: rule.condition.urlFilter,
+      });
+      replacement.set(rule, null);
+    }
+    // As few rules as the cap allows, equal to within one host: 10,001 hosts
+    // are rules of 5,001 and 5,000, not a full one and a rule of one.
+    const parts = Math.ceil(members.length / MAX_HOSTS_PER_MERGED_RULE);
+    const smaller = Math.floor(members.length / parts);
+    const larger = members.length % parts; // this many rules hold one host more
+    let current = null;
+    let started = 0;
+    let nextStart = 0;
+    for (const [index, { rule, host }] of members.entries()) {
+      if (index === nextStart) {
+        nextStart += smaller + (started < larger ? 1 : 0);
+        started += 1;
+        current = {
+          id: rule.id,
+          priority: rule.priority,
+          condition: { requestDomains: [], ...structuredClone(group.rest) },
+          action: { type: rule.action.type },
+        };
+        merged.add(current);
+        replacement.set(rule, current);
+      } else {
+        replacement.set(rule, null);
+      }
+      current.condition.requestDomains.push(host);
+      hosts += 1;
+    }
+  }
+
+  const rules = [];
+  for (const rule of dnrRules) {
+    if (!replacement.has(rule)) {
+      rules.push(rule);
+      continue;
+    }
+    const standIn = replacement.get(rule);
+    if (standIn !== null) rules.push(standIn);
+  }
+  return { rules, merged, hosts };
+}
+
+/**
+ * The options every list is converted with, in the build and in the tests
+ * that check what the build ships: one place, so a test cannot quietly
+ * convert some other way.
+ *
+ * @param {string} listId
+ * @param {{ redirectExceptions?: object[], joinedRedirects?: Map<object, object[]> }} corpus
+ *   what was resolved across all the lists before any is converted
+ */
+function conversionOptionsFor(listId, { redirectExceptions, joinedRedirects } = {}) {
+  return {
+    coverDocuments: SECURITY_LIST_IDS.has(listId),
+    redirectExceptions,
+    joinedRedirects,
+    mergeHostBlocks: true,
+  };
+}
+
 /**
  * Convert parsed network rules to DNR rules, deduplicate, and return.
  * Populates `droppedRecords` with every rejection + dedup drop.
@@ -2414,12 +2637,20 @@ function orderRulesForSharding(dnrRules) {
  * A tied rule is deduplicated against the others behind the same block and
  * against nothing else: a look-alike elsewhere in the list may end up in a
  * different file, and each has to be present where its own file is enabled.
+ *
+ * With `conversionOptions.mergeHostBlocks`, the bare `||host^` blocks and
+ * exceptions are then merged into `requestDomains` rules (`mergeHostBlocks`, above), and
+ * `hostMerge` says which rules those are and how many hosts they hold.
+ * Without it every filter keeps a rule of its own, as before.
  */
 function buildDNRRules(networkRules, conversionOptions = {}) {
   const dnrRules = [];
   const seen = new Set();
   const droppedRecords = [];
   const tied = new Set();
+  // Rules that are the whole of their filter and have no redirect joined to
+  // them: the only ones a host merge may take out of their place.
+  const standsAlone = new Set();
   const joinedRedirects = conversionOptions.joinedRedirects;
 
   const prevSink = _currentDropSink;
@@ -2475,6 +2706,7 @@ function buildDNRRules(networkRules, conversionOptions = {}) {
       // that withhold it where a `@@…$redirect-rule` exception applies.
       for (let i = 1; i < own.length; i++) tied.add(own[i]);
       const standingOn = joinedRedirects?.get(parsed);
+      if (own.length === 1 && !standingOn) standsAlone.add(own[0]);
       // A block that was dropped, or was a duplicate of one emitted earlier
       // (possibly into an earlier file), is not here to stand on. The twin
       // of a duplicate covers the same URLs and carries its own join.
@@ -2491,7 +2723,11 @@ function buildDNRRules(networkRules, conversionOptions = {}) {
     _currentDropSink = prevSink;
   }
 
-  return { dnrRules, droppedRecords, tied };
+  if (!conversionOptions.mergeHostBlocks) {
+    return { dnrRules, droppedRecords, tied, hostMerge: { rules: new Set(), hosts: 0 } };
+  }
+  const { rules, merged, hosts } = mergeHostBlocks(dnrRules, { eligible: standsAlone, droppedRecords });
+  return { dnrRules: rules, droppedRecords, tied, hostMerge: { rules: merged, hosts } };
 }
 
 /**
@@ -3511,6 +3747,36 @@ function assertRustParserAvailable(ready, { sampleMode = false } = {}) {
   throw new Error('Rust parser unavailable — run `npm run build:wasm` before `npm run build:rules`');
 }
 
+/**
+ * What one list ships, settled before anything is converted: its filters
+ * without those another list's `$badfilter` cancels, cut to the list's limit.
+ * The build's second phase, and the step a test of "what the build ships" has
+ * to apply too.
+ *
+ * @param {string} listId
+ * @param {{ networkRules: object[] }} parsed
+ * @param {Set<string>} corpusBadfilterKeys every list's `$badfilter` keys
+ */
+function shippedNetworkRules(listId, parsed, corpusBadfilterKeys) {
+  const config = LIST_CONFIG[listId] || { parts: 1, totalLimit: MAX_PER_FILE };
+  const { rules: unsuppressed, suppressed: crossListSuppressed } =
+    applyBadfilterSuppression(parsed.networkRules, corpusBadfilterKeys);
+  // Clamp the configured limit to what the shards can physically hold —
+  // a totalLimit above parts*MAX_PER_FILE used to let up to 5,000 rules
+  // vanish at the shard writer with no skip-log record (§5.47).
+  const limit = effectiveListLimit(config);
+  const beforeLimit = unsuppressed.length;
+  const networkRules = beforeLimit > limit ? smartTruncate(unsuppressed, limit) : unsuppressed;
+  return {
+    config,
+    limit,
+    networkRules,
+    crossListSuppressed,
+    beforeLimit,
+    truncatedCount: beforeLimit - networkRules.length,
+  };
+}
+
 async function buildFromVendoredLists(stagingDir) {
   let rustSourceParserReady = false;
   let parseFilterSourceWithRust = null;
@@ -3606,12 +3872,11 @@ async function buildFromVendoredLists(stagingDir) {
   const shipped = [];
   for (const { list, text, parsed } of loadedLists) {
     try {
-      const config = LIST_CONFIG[list.id] || { parts: 1, totalLimit: MAX_PER_FILE };
-
       // Phase-1 already removed what this list's own badfilters cancel; this
-      // pass removes what every OTHER list's badfilters cancel.
-      const { rules: unsuppressed, suppressed: crossListSuppressed } =
-        applyBadfilterSuppression(parsed.networkRules, corpusBadfilterKeys);
+      // removes what every OTHER list's badfilters cancel, then applies the
+      // list's limit.
+      const { config, limit, networkRules, crossListSuppressed, beforeLimit, truncatedCount } =
+        shippedNetworkRules(list.id, parsed, corpusBadfilterKeys);
       for (const rule of crossListSuppressed) {
         parsed.skippedRecords.push({
           reason: 'badfilter-suppressed-cross-list: cancelled by a matching $badfilter rule in another shipped list',
@@ -3621,23 +3886,11 @@ async function buildFromVendoredLists(stagingDir) {
       if (crossListSuppressed.length > 0) {
         log(`   🚫 ${list.id}: ${crossListSuppressed.length} rules cancelled by another list's $badfilter`);
       }
-      let networkRules = unsuppressed;
-
-      // Clamp the configured limit to what the shards can physically hold —
-      // a totalLimit above parts*MAX_PER_FILE used to let up to 5,000 rules
-      // vanish at the shard writer with no skip-log record (§5.47).
-      const limit = effectiveListLimit(config);
       if ((config.totalLimit ?? limit) > limit) {
         console.warn(`   ⚠️  ${list.id}: totalLimit ${config.totalLimit} exceeds shard capacity ${limit} (${config.parts || 1} × ${MAX_PER_FILE}); using ${limit}`);
       }
-
-      let truncatedCount = 0;
-      if (networkRules.length > limit) {
-        const before = networkRules.length;
-        log(`   ⚠️  Rule count (${before}) exceeds limit for ${list.id}. Applying smart selection to ${limit}...`);
-        networkRules = smartTruncate(networkRules, limit);
-        truncatedCount = before - networkRules.length;
-        log(`   ✂️  Smart selection: ${networkRules.length} rules kept (${truncatedCount} trimmed by smartTruncate)`);
+      if (beforeLimit > limit) {
+        log(`   ⚠️  Rule count (${beforeLimit}) exceeds limit for ${list.id}: smart selection kept ${networkRules.length} (${truncatedCount} trimmed by smartTruncate)`);
       }
 
       shipped.push({ list, text, parsed, config, networkRules, truncatedCount });
@@ -3677,11 +3930,13 @@ async function buildFromVendoredLists(stagingDir) {
       // §4.5: when this snapshot was taken, for the SW's freshness model.
       sourceBundle.generatedAt = generatedAtFor(list.id);
 
-      const { dnrRules, droppedRecords, tied } = buildDNRRules(networkRules, {
-        coverDocuments: SECURITY_LIST_IDS.has(list.id),
+      const { dnrRules, droppedRecords, tied, hostMerge } = buildDNRRules(networkRules, conversionOptionsFor(list.id, {
         redirectExceptions,
         joinedRedirects: redirectRules.joined,
-      });
+      }));
+      if (hostMerge.hosts > 0) {
+        log(`   🧩 ${list.id}: ${hostMerge.hosts} bare hosts (blocks and exceptions) written as ${hostMerge.rules.size} requestDomains rules`);
+      }
 
       // A security list that cannot block a navigation is not doing its job.
       // Fail the build rather than shipping one silently, the way the malware
@@ -3803,8 +4058,14 @@ export {
   resolveRedirectRuleCandidates,
   reportUnshippedRedirectRules,
   sliceIntoShards,
+  mergeableHostOf,
+  mergeHostBlocks,
+  conversionOptionsFor,
+  shippedNetworkRules,
   describeStaticRuleBudget,
   serializeRuleset,
+  MAX_HOSTS_PER_MERGED_RULE,
+  SECURITY_LIST_IDS,
   MAX_INLINE_REDIRECT_BYTES,
   RANKED_REDIRECT_STEP,
   buildSourceBundleFallback,

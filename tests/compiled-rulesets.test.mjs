@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { MAX_PER_FILE } from '../scripts/build-rules.mjs';
+import { MAX_PER_FILE, MAX_HOSTS_PER_MERGED_RULE } from '../scripts/build-rules.mjs';
 
 /**
  * Opens every compiled ruleset the manifest ships and checks the shapes Chrome
@@ -154,6 +154,70 @@ for (const entry of resources) {
     }
   });
 }
+
+// ---------------------------------------------------------------------------
+// Bare `||host^` filters share `requestDomains` rules (scripts/build-rules.mjs,
+// `mergeHostBlocks`). One such rule can name 10,000 hosts, so one entry Chrome
+// cannot read would cost all of them: every entry is checked here as Chrome
+// will see it, in what was actually written to disk.
+//
+// Nothing here is a count of rules. Whether the lists fit the 30,000 static
+// rules Chrome guarantees is decided by the lists, not by the compiler, and
+// the build reports it (`describeStaticRuleBudget`).
+// ---------------------------------------------------------------------------
+
+const BARE_HOST_FILTER = /^\|\|((?!-)[a-z0-9-]{1,63}(?<!-)(?:\.(?!-)[a-z0-9-]{1,63}(?<!-))+)\^$/;
+
+test('every host a compiled rule names in requestDomains is one a request can have', { skip }, () => {
+  let namedHosts = 0;
+  let leftAlone = 0;
+  for (const entry of resources) {
+    for (const rule of loadRules(entry)) {
+      const domains = rule.condition?.requestDomains;
+      if (domains === undefined) {
+        // A block that is still one bare hostname to a rule.
+        const bare = rule.action.type === 'block' ? BARE_HOST_FILTER.exec(rule.condition?.urlFilter ?? '') : null;
+        if (bare && !/^\d+$/.test(bare[1].slice(bare[1].lastIndexOf('.') + 1))) leftAlone += 1;
+        continue;
+      }
+      const where = `${entry.id} rule #${rule.id}`;
+      assert.ok(domains.length <= MAX_HOSTS_PER_MERGED_RULE,
+        `${where}: ${domains.length} hosts in one rule, the cap is ${MAX_HOSTS_PER_MERGED_RULE}`);
+      assert.equal(new Set(domains).size, domains.length, `${where}: a host is listed twice`);
+      for (const host of domains) {
+        let canonical = null;
+        try { canonical = new URL(`http://${host}/`).hostname; } catch { /* reported below */ }
+        assert.equal(canonical, host, `${where}: "${host}" is not the canonical form of a host`);
+      }
+      if (rule.action.type === 'block' && rule.condition.urlFilter === undefined && rule.condition.regexFilter === undefined) {
+        namedHosts += domains.length;
+      }
+    }
+  }
+  if (isSampleBuild()) return; // a sample build has no lists to merge
+  // Relative, so it holds for any lists: the hostnames still blocked one to a
+  // rule (alone in their group, or standing under a joined redirect) are a
+  // sliver of the hostnames blocked. If that stops being true, the merge did.
+  assert.ok(namedHosts > 0, 'no block rule names its hosts in requestDomains: the build did not merge');
+  assert.ok(leftAlone <= namedHosts / 20,
+    `${leftAlone} bare hostname blocks have a rule each, against ${namedHosts} hosts in shared rules`);
+});
+
+test('a generated rule\'s id says whether it is an exception', { skip }, () => {
+  // The compiler numbers exceptions from 1,000,000 and everything else below;
+  // the service worker's statistics label a match by that alone
+  // (`onRuleMatchedDebug`). A merged rule takes the id of its first host, so
+  // it has to be on the right side too. system-unbreak.json is written by
+  // hand and is labelled by its ruleset name instead.
+  for (const entry of resources) {
+    if (entry.id === 'system-unbreak') continue;
+    for (const rule of loadRules(entry)) {
+      const exception = rule.action.type === 'allow' || rule.action.type === 'allowAllRequests';
+      assert.equal(rule.id >= 1_000_000, exception,
+        `${entry.id} rule #${rule.id} is a ${rule.action.type}`);
+    }
+  }
+});
 
 test('every redirect in a compiled ruleset points at a file a page is allowed to load', { skip }, () => {
   // `redirect.extensionPath` to a file that is missing, or present but not

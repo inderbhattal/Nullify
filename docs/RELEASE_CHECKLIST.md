@@ -53,6 +53,131 @@ and the operator's name + date filled in.
       `docs/baselines/` (if any). Note visible regressions:
       _______________________________________________________________
 
+## Static rulesets — merged host rules
+
+The build names bare `||host^` filters in shared `requestDomains` rules, up
+to 10,000 hosts to a rule. That is tested against the lists, and against a
+model of Chrome's matching, but never against Chrome. All of this runs in the
+service-worker console (chrome://extensions → Nullify → "service worker").
+Start with this, which finds its own examples in whatever was built:
+
+```js
+const sets = chrome.runtime.getManifest().declarative_net_request.rule_resources;
+const rules = (await Promise.all(sets.map(async (s) =>
+  (await (await fetch(chrome.runtime.getURL(s.path))).json()).map((r) => ({ ...r, set: s.id }))))).flat();
+const named = (r, type) => r.action.type === type && r.condition.requestDomains
+  && !r.condition.urlFilter && !r.condition.regexFilter;
+const only = (r, ...keys) => Object.keys(r.condition).every((k) => keys.includes(k));
+// A merged block with no other condition, and the first host in it that no
+// other rule names, so that this rule is the one Chrome answers with.
+const merged = rules.find((r) => named(r, 'block') && only(r, 'requestDomains') && r.condition.requestDomains.length > 100);
+const elsewhere = new Set(rules.filter((r) => r !== merged).flatMap((r) => r.condition.requestDomains ?? []));
+const host = merged.condition.requestDomains.find((h) => !h.split('.').some((_, i, parts) => elsewhere.has(parts.slice(i).join('.'))));
+// A host that kept a rule of its own: an address.
+const address = rules.find((r) => /^\|\|\d+\.\d+\.\d+\.\d+\^$/.test(r.condition.urlFilter ?? ''));
+// A bare host exception written against a merged host.
+const blocked = new Set(rules.filter((r) => named(r, 'block') && only(r, 'requestDomains')).flatMap((r) => r.condition.requestDomains));
+const under = (h) => h.split('.').some((_, i, parts) => blocked.has(parts.slice(i).join('.')));
+const exception = rules.find((r) => named(r, 'allow') && only(r, 'requestDomains', 'resourceTypes', 'initiatorDomains')
+  && r.condition.requestDomains.some(under));
+// What Chrome says of a request: the rule it names, whether that is `rule`,
+// and what that rule does ('block', 'allow', …; 'none' when no rule matches).
+const ask = (url, type = 'script', initiator = 'https://example.com') =>
+  chrome.declarativeNetRequest.testMatchOutcome({ url, type, initiator });
+const by = async (rule, ...request) =>
+  (await ask(...request)).matchedRules.some((m) => m.rulesetId === rule.set && m.ruleId === rule.id);
+const verdict = async (...request) => {
+  const [m] = (await ask(...request)).matchedRules;
+  return m ? rules.find((r) => r.set === m.rulesetId && r.id === m.ruleId)?.action.type ?? 'not a static rule' : 'none';
+};
+({ merged: [merged.set, merged.id, host], address: address?.condition.urlFilter, exception: exception?.condition });
+```
+
+`testMatchOutcome` exists on unpacked installs only. The steps that ask it
+end in a list, and **every entry of every list should be `true`**. For a
+`false`, run `await ask(…)` with that line's URL to see the rule Chrome names
+instead. (`tests/release-checklist.test.mjs` runs these same snippets against
+the built rules and a model of Chrome's matching, so a step that could not
+pass is found before anybody opens a browser.)
+
+- [ ] **Every ruleset loaded.** chrome://extensions shows no "Errors"
+      button for Nullify, and no warning naming a rule id or a rules file.
+      `(await chrome.declarativeNetRequest.getEnabledRulesets()).sort()`
+      lists all 16 ids. A ruleset Chrome could not index is missing here.
+- [ ] **Chrome counts what the build counts.** For `easylist`,
+      `easyprivacy` and `anti-adblock` in turn:
+
+      ```js
+      const id = 'easylist';
+      const before = await chrome.declarativeNetRequest.getAvailableStaticRuleCount();
+      await chrome.declarativeNetRequest.updateEnabledRulesets({ disableRulesetIds: [id] });
+      const freed = (await chrome.declarativeNetRequest.getAvailableStaticRuleCount()) - before;
+      await chrome.declarativeNetRequest.updateEnabledRulesets({ enableRulesetIds: [id] });
+      freed;
+      ```
+
+      `freed` is that ruleset's number in `rules/ruleset-counts.json`. A
+      smaller number means Chrome dropped rules from the file: stop, that
+      is a release blocker. Note the three numbers.
+- [ ] **A merged host is blocked the way its filter was.**
+
+      ```js
+      [
+        await by(merged, `https://${host}/a.js`),
+        await by(merged, `https://cdn.${host}:8443/a.js`),        // a subdomain, any port
+        !(await by(merged, `https://${host}.example.org/a.js`)),  // another host that begins with the name
+        !(await by(merged, `https://not${host}/a.js`)),           // another host that ends with it
+      ];
+      ```
+- [ ] **The root dot, which is the one thing that changed.** Chromium takes
+      a trailing dot off the host before it matches `requestDomains`, so a
+      merged host is also blocked as `host.`; `||host^` was not. Confirm it,
+      and that a host which kept its own rule is blocked as before:
+
+      ```js
+      const ip = address.condition.urlFilter.slice(2, -1);
+      [
+        await by(merged, `https://${host}./a.js`),
+        await verdict(`https://${ip}/a.js`) === 'block',
+      ];
+      ```
+
+      If the first entry is `false`, Chrome differs from Chromium's own
+      tests: note the Chrome version. Nothing breaks, but the README and
+      `scripts/build-rules.mjs` say otherwise and want correcting.
+- [ ] **An excepted host stays excepted in that spelling.** Bare host
+      exceptions are written as `requestDomains` rules for this reason:
+
+      ```js
+      const site = exception.condition.requestDomains.find(under);
+      const type = exception.condition.resourceTypes?.[0] ?? 'script';
+      const from = `https://${exception.condition.initiatorDomains?.[0] ?? 'example.com'}`;
+      [
+        (await verdict(`https://${site}/a`, type, from)).startsWith('allow'),
+        (await verdict(`https://${site}./a`, type, from)).startsWith('allow'),
+      ];
+      ```
+
+      A `false` in the second entry is a bug in this release: an excepted
+      host is being blocked.
+- [ ] **Load time.** With DevTools open on the worker, time a full cycle
+      and note it beside the previous release's figure:
+
+      ```js
+      const ids = await chrome.declarativeNetRequest.getEnabledRulesets();
+      const t0 = performance.now();
+      await chrome.declarativeNetRequest.updateEnabledRulesets({ disableRulesetIds: ids });
+      await chrome.declarativeNetRequest.updateEnabledRulesets({ enableRulesetIds: ids });
+      Math.round(performance.now() - t0);
+      ```
+
+      Also note how long chrome://extensions takes to finish "Reload" on
+      the extension: that is when Chrome reads and indexes the JSON.
+- [ ] **Blocking still counts.** Browse cnn.com for 30 s: the popup's
+      blocked count rises as before, and the logger (Options → Logger)
+      shows `easylist#<id>` entries. A merged rule reports one id for all
+      of its hosts, so the id no longer identifies a filter.
+
 ## YouTube — the high-blast-radius journey
 
 These are the scenarios the unit harness cannot reach.

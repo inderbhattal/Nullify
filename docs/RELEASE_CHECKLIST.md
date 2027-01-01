@@ -223,7 +223,8 @@ node scripts/serve-detectors.mjs   # loopback only; prints each page load's resu
       (chrome://extensions → Nullify → "service worker"),
       `await chrome.scripting.getRegisteredContentScripts()` lists
       `nullify-youtube-shield` and nothing else, and
-      `await chrome.storage.local.get('featureFlags')` is empty.
+      `await chrome.storage.local.get(['featureFlags', 'docStartRegistered'])`
+      is empty.
 - [ ] **`docStartScriptlets`: the flag-on run.** No UI writes the flag.
       In the same console:
 
@@ -256,12 +257,27 @@ node scripts/serve-detectors.mjs   # loopback only; prints each page load's resu
       - `handover-answer` — `pass`. `detected` means one side was
         still listening when the page's scripts ran; the summary says
         which.
+      - `window-reuse` — not about Nullify: it says whether this Chrome
+        keeps a frame's Window across its first same-origin load (`/`
+        only; `/csp/` refuses frames and skips it). Record the line. If
+        anything "survived", a page can prepare a same-origin frame before
+        a `document_start` script runs in it, and the boot is right to
+        decline its channel there (next step). If it reports a fresh
+        Window, that caution can be dropped in a later release.
       - `head-script-race` — depends on user scripts, see the next step.
         Without them it is still `detected`: the specs arrive with the
         worker's reply. Note the worst "+N ms" beside the flag-off figure;
         it should be smaller, and by how much is the result of this run.
       - `stack-trace-url` — note the file it names
         (`scriptlets-main.js` on this path).
+  - [ ] A frame another window could have prepared. In the fixture's page
+        console:
+        `const f = document.createElement('iframe'); f.src = location.pathname; document.body.appendChild(f);`
+        The framed copy is same-origin with its top window, so the boot
+        declines its channel there and the worker injects it: in that
+        frame's console `'__nullifyBootKey' in window` is `true`, while
+        the top page's `new-globals` stays `pass`. Every trap is named
+        in both.
   - [ ] The fallback. In the worker console run
         `await chrome.scripting.unregisterContentScripts({ ids: ['nullify-scriptlet-boot', 'nullify-scriptlet-relay'] })`
         and reload the fixture: `filters-active` still names every trap
@@ -304,20 +320,22 @@ node scripts/serve-detectors.mjs   # loopback only; prints each page load's resu
         one, the user's table.
         `(await chrome.userScripts.getScripts({ ids: ['nullify-scriptlet-table-stamp'] }))[0].js[0].code`
         lists the table ids, and every id in it is registered with
-        `world: "MAIN"`, three `js` sources and the four YouTube patterns in
-        `excludeMatches`. Reload both fixture pages and record:
+        `world: "USER_SCRIPT"`, three `js` sources and the four YouTube
+        patterns in `excludeMatches`. The tables run in the user-script
+        world so that a page never holds one: a table carries rules for
+        many hosts, the user's own for other sites among them. Reload both
+        fixture pages and record:
       - `filters-active` — every trap, on both pages.
       - `head-script-race` — this is the probe the tables exist for. On
         `/` it should now be `pass`: every active trap in place before
-        the first inline script. On `/csp/` record what it says: a table's
-        data is injected as code, and whether a strict page policy lets a
-        MAIN-world user script's code run is not known. `detected` there
-        with `pass` on `/` means it does not, and the tables belong in
-        the user-script world instead (`TABLE_WORLD` in
-        `src/background/scriptlet-registration.js`).
+        the first inline script. On `/csp/` it should be `pass` as well:
+        Chrome documents the user-script world as exempt from the page's
+        policy. `detected` there with `pass` on `/` means the table's
+        delivery, an event on the document, did not reach the boot under
+        that policy; note it.
       - `new-globals` — `pass`, on both pages. The table's hand-off
-        (`__c7b1e09f`) exists only while its three sources run; if it is
-        listed, the cleanup did not.
+        (`__c7b1e09f`) lives in the user-script world, which the page
+        cannot see, and only while its three sources run.
       - `handover-answer` — `pass`, on both pages: the boot now listens
         until the document's first mutation, so this is the run that shows
         it stops there.
@@ -329,7 +347,10 @@ node scripts/serve-detectors.mjs   # loopback only; prints each page load's resu
         Chrome's Task Manager before and after the tables are registered:
         with every list on they are about 66 user scripts, 2.2 MB of code
         and 25,500 match patterns, and what Chrome pays to hold and match
-        them is not known.
+        them is not known. A frame on a table host also gets one more
+        JavaScript world, the user-script world the table runs in: what
+        that costs in time and memory per frame is not known either, and
+        this is the step that measures it.
   - [ ] A rule change. Switch one filter list off in Options, read the
         record again: some table ids changed, most did not. Switch it back.
         Edit My Filters: only the `…-table-user-…` id changes.
@@ -338,9 +359,21 @@ node scripts/serve-detectors.mjs   # loopback only; prints each page load's resu
         registered again, and the fixture still passes `head-script-race`.
   - [ ] Pause Nullify on `detectors.localhost`: no trap is named and the
         record's tables all carry the host in `excludeMatches`. Resume.
-- [ ] **`docStartScriptlets`: off again.** Store `false`, do not remove
-      the key: a stored `false` is what tells the worker to look for the
-      pair and remove it.
+  - [ ] A rule deleted while user scripts were off. Switch "Allow User
+        Scripts" off, delete one of the fixture's scriptlet lines from My
+        Filters, switch it on again and `chrome.runtime.reload()`. The
+        `…-table-user-…` id in the record has changed, and on the fixture
+        the deleted trap is no longer named: an old table must not keep a
+        deleted rule running. Put the line back.
+  - [ ] An allowlist entry that is no host. In Options add `192.168.1.300`
+        to the allowlist, then pause Nullify on `detectors.localhost`:
+        `GET_ERROR_REPORT` shows no `scriptlet:registration` entry, the
+        pair and the tables carry `detectors.localhost` in
+        `excludeMatches`, and no trap is named. Remove both entries.
+- [ ] **`docStartScriptlets`: off again.** Store `false`. (Removing the
+      key now works too: what was registered is on record under
+      `docStartRegistered`, and a worker that finds that record with no
+      flag cleans up the same way. Try it once as well.)
 
       ```js
       const { featureFlags = {} } = await chrome.storage.local.get('featureFlags');
@@ -348,7 +381,11 @@ node scripts/serve-detectors.mjs   # loopback only; prints each page load's resu
       chrome.runtime.reload();
       ```
 
-      `getRegisteredContentScripts()` is back to the shield alone, and
+      `getRegisteredContentScripts()` is back to the shield alone,
+      `await chrome.storage.local.get('docStartRegistered')` is empty, and
+      `chrome.userScripts.getScripts()` lists nothing. The worker life that
+      cleaned up still hands scriptlets over, because a page that loaded
+      before it may hold a boot; after one more `chrome.runtime.reload()`
       the fixture's `new-globals` reports the boot key again.
 - [ ] Remove the fixture's lines from My Filters.
 

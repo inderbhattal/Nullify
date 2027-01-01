@@ -56,6 +56,8 @@ import {
   probeCrossRealmToString,
   probeGlobals,
   probeHandoverAnswer,
+  probeWindowReuse,
+  REUSE_FRAME,
   probeHeadScriptRace,
   probeNativeShape,
   probeStackTraces,
@@ -757,9 +759,87 @@ function fakePage({ blocker, brokenClip = null }) {
 
 const EVERY_PROBE = [
   'filters-active', 'head-script-race', 'native-shape', 'cross-realm-tostring', 'timer-id',
-  'new-globals', 'handover-answer', 'stack-trace-url', 'web-accessible-files', 'bait-elements', 'bait-scripts', 'ad-scripts',
-  'stand-in-url', 'stand-in-media',
+  'new-globals', 'handover-answer', 'window-reuse', 'stack-trace-url', 'web-accessible-files', 'bait-elements', 'bait-scripts',
+  'ad-scripts', 'stand-in-url', 'stand-in-media',
 ];
+
+// ---------------------------------------------------------------------------
+// window-reuse: a fact about the browser, asked without any blocker
+// ---------------------------------------------------------------------------
+
+/**
+ * A page that can make frames. `keepsWindow`: the browser hands the loaded
+ * document the Window the initial about:blank had. `loads`: false models a
+ * page policy that refuses the frame.
+ */
+function framePage({ keepsWindow, loads = true }) {
+  const makeWindow = (href) => {
+    const capturing = new Map();
+    return {
+      Array: { prototype: {} },
+      location: { href },
+      CustomEvent: class { constructor(type) { this.type = type; } },
+      addEventListener(type, fn, capture) { if (capture) capturing.set(type, [...(capturing.get(type) || []), fn]); },
+      document: { dispatchEvent(event) { for (const fn of capturing.get(event.type) || []) fn(event); return true; } },
+    };
+  };
+  const frames = [];
+  const doc = {
+    body: {
+      appendChild(frame) {
+        frame.contentWindow = makeWindow('about:blank');
+        frames.push(frame);
+        queueMicrotask(() => {
+          if (!loads) return;
+          const target = 'http://detectors.localhost:8787/' + frame.src;
+          if (keepsWindow) frame.contentWindow.location.href = target;
+          else frame.contentWindow = makeWindow(target);
+          for (const fn of frame.onLoad) fn();
+        });
+      },
+    },
+    createElement: () => ({
+      onLoad: [],
+      removed: false,
+      addEventListener(type, fn) { if (type === 'load') this.onLoad.push(fn); },
+      remove() { this.removed = true; },
+    }),
+  };
+  const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms <= 100 ? ms : 10); });
+  return { ctx: { win: {}, doc, sleep }, frames };
+}
+
+test('window-reuse: a browser that keeps the frame\'s Window is reported, with what survived', async () => {
+  const { ctx, frames } = framePage({ keepsWindow: true });
+  const probe = await probeWindowReuse(ctx);
+  assert.equal(probe.status, 'info', 'a fact about the browser, not a tell');
+  assert.deepEqual(probe.details.kept, { windowProperty: true, intrinsic: true, listener: true });
+  assert.match(probe.summary, /keeps a frame's Window.*windowProperty, intrinsic, listener survived/);
+  assert.ok(frames[0].src.startsWith(REUSE_FRAME + '?probe='), 'a same-origin document of the fixture\'s own');
+  assert.equal(frames[0].removed, true, 'the frame is taken out again');
+});
+
+test('window-reuse: a browser that gives the document a fresh Window is reported as such', async () => {
+  const probe = await probeWindowReuse(framePage({ keepsWindow: false }).ctx);
+  assert.equal(probe.status, 'info');
+  assert.deepEqual(probe.details.kept, { windowProperty: false, intrinsic: false, listener: false });
+  assert.match(probe.summary, /fresh Window/);
+});
+
+test('window-reuse: skipped where the page\'s policy refuses the frame, or there are no frames', async () => {
+  const refused = await probeWindowReuse(framePage({ keepsWindow: true, loads: false }).ctx);
+  assert.equal(refused.status, 'skipped');
+  assert.match(refused.summary, /did not load/);
+
+  const none = await probeWindowReuse(fakePage({ blocker: false }));
+  assert.equal(none.status, 'skipped', 'the stand-in page of this suite has no frames');
+});
+
+test('window-reuse: the frame document exists, is served, and runs nothing', () => {
+  const html = fs.readFileSync(new URL('./fixtures/detectors/frame.html', import.meta.url), 'utf8');
+  assert.doesNotMatch(html, /<script/i);
+  assert.deepEqual(resolveRequestPath('/' + REUSE_FRAME), { variant: 'plain', rel: REUSE_FRAME, needsSlash: false });
+});
 
 test('a full run on an untouched page finds nothing to report', async () => {
   const report = await runAll(fakePage({ blocker: false }));
@@ -815,7 +895,9 @@ test('a full run on a page a blocker has worked on reports each tell, by probe',
   assert.deepEqual(byId['stand-in-url'].details.answered, ['adsbygoogle']);
   assert.ok(byId['stand-in-url'].details.callsSeen >= 1);
   assert.equal(byId['stand-in-media'].status, 'pass', byId['stand-in-media'].summary);
-  assert.deepEqual(report.summary, { detected: 7, pass: 6, skipped: 0, info: 1 });
+  // One skipped: `window-reuse` needs a page that can make frames, and this stand-in cannot.
+  assert.equal(byId['window-reuse'].status, 'skipped');
+  assert.deepEqual(report.summary, { detected: 7, pass: 6, skipped: 1, info: 1 });
 });
 
 test('a stand-in clip that will not play is reported as a clip a player would see fail', async () => {

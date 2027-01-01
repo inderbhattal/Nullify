@@ -27,7 +27,7 @@
  *   sleep     a timer the probes may use that no rule on the page can match
  */
 
-export const FIXTURE_VERSION = 4;
+export const FIXTURE_VERSION = 5;
 
 /** Marker strings the user filters in user-filters.txt key on. */
 export const MARKERS = Object.freeze({
@@ -543,6 +543,108 @@ export function probeHandoverAnswer({ win, doc }) {
     return result(id, title, 'pass', 'nothing answered a forged greeting or a forged delivery', details);
   }
   return result(id, title, 'detected', answers.join('; '), details);
+}
+
+/** The empty same-origin document the `window-reuse` probe loads into a frame. */
+export const REUSE_FRAME = 'frame.html';
+const REUSE_MARK = '__probeWindowReuse';
+const REUSE_EVENT = 'probe-window-reuse';
+
+/**
+ * Does this browser keep a frame's Window across its first same-origin
+ * navigation?
+ *
+ * A new frame shows an initial about:blank that belongs to the page that made
+ * it. If the document loaded next keeps that Window, then whatever the page
+ * wrote there first is still there when a `document_start` script runs: a
+ * replaced `addEventListener`, a listener on the blocker's fixed event name.
+ * "Before any page script" would not be true of such a frame, and that is the
+ * premise Nullify's document-start channel stands on. Its boot declines the
+ * channel in windows it can tell another same-origin window may have prepared;
+ * this probe says whether that caution is needed at all.
+ *
+ * It involves no blocker. The page prepares a frame three ways before the
+ * frame has loaded — a property on its Window, a change to an intrinsic of
+ * its realm, a capturing listener on the Window — loads an empty same-origin
+ * document into it, and looks for each afterwards. `info` either way: this is
+ * a fact about the browser, not a tell.
+ */
+export async function probeWindowReuse({ win, doc, sleep }) {
+  const id = 'window-reuse';
+  const title = 'A frame prepared before it loads';
+  const skip = (why) => result(id, title, 'skipped', why, {});
+  const parent = doc.body || doc.documentElement;
+  if (typeof doc.createElement !== 'function' || !parent || typeof parent.appendChild !== 'function') {
+    return skip('this page cannot create a frame');
+  }
+  const frame = doc.createElement('iframe');
+  frame.width = '0';
+  frame.height = '0';
+  frame.tabIndex = -1;
+  frame.src = `${REUSE_FRAME}?probe=${Date.now()}`;
+  parent.appendChild(frame);
+
+  // At once: the frame still shows its initial about:blank.
+  let before = null;
+  try {
+    before = frame.contentWindow;
+  } catch { /* unreadable: treated as absent */ }
+  if (!before) {
+    if (typeof frame.remove === 'function') frame.remove();
+    return skip('this page cannot reach into a frame it made');
+  }
+
+  let heard = 0;
+  try {
+    before[REUSE_MARK] = 1;
+    before.Array.prototype[REUSE_MARK] = 1;
+    before.addEventListener(REUSE_EVENT, () => { heard += 1; }, true);
+  } catch (err) {
+    frame.remove();
+    return skip(`the new frame could not be written to: ${err && err.message}`);
+  }
+
+  const how = await new Promise((resolve) => {
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+    frame.addEventListener('load', () => finish('load'));
+    void sleep(3000).then(() => finish('timeout'));
+  });
+
+  const kept = { windowProperty: false, intrinsic: false, listener: false };
+  let href = '';
+  try {
+    const after = frame.contentWindow;
+    href = String(after.location.href);
+    if (href.includes(REUSE_FRAME)) {
+      kept.windowProperty = after[REUSE_MARK] === 1;
+      kept.intrinsic = after.Array.prototype[REUSE_MARK] === 1;
+      after.document.dispatchEvent(new after.CustomEvent(REUSE_EVENT));
+      kept.listener = heard > 0;
+    }
+  } catch { /* the frame is not ours to read: reported below */ }
+  frame.remove();
+
+  const details = { loaded: how, href, kept, sameObject: null };
+  if (!href.includes(REUSE_FRAME)) {
+    return result(id, title, 'skipped',
+      how === 'timeout'
+        ? 'the frame did not load; a page policy with no frame-src refuses it'
+        : 'the frame loaded something other than the test document', details);
+  }
+  const survived = Object.keys(kept).filter((key) => kept[key]);
+  void win;
+  if (survived.length === 0) {
+    return result(id, title, 'info',
+      'a same-origin frame starts with a fresh Window: nothing written to its initial about:blank survived the load', details);
+  }
+  return result(id, title, 'info',
+    `this browser keeps a frame's Window across its first same-origin load: ${survived.join(', ')} survived. `
+    + 'A page can prepare such a frame before a document_start script runs in it', details);
 }
 
 /** Shape of the callables a detector inspects, against the clean realm's. */
@@ -1076,6 +1178,7 @@ export async function runAll(ctx) {
   await run(probeTimerIds);
   await run(probeGlobals);
   await run(probeHandoverAnswer);
+  await run(probeWindowReuse);
   await run(probeStackTraces);
   await run(probeWebAccessible);
   await run(probeBaitElements);

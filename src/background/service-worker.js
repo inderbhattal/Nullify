@@ -309,6 +309,16 @@ async function docStartHandsOver() {
   return true;
 }
 
+/**
+ * The id of the document a message came from, for an injection that must
+ * reach that document and no other. Chrome has given every sender one since
+ * 106; without one (nothing the floor of 130 produces) the injection names
+ * the frame, as before.
+ */
+function senderDocumentId(sender) {
+  return typeof sender?.documentId === 'string' && sender.documentId !== '' ? sender.documentId : null;
+}
+
 function docStartFlagState() {
   if (isFeatureEnabled('docStartScriptlets')) return 'on';
   return hasStoredFeatureFlag('docStartScriptlets') ? 'off' : 'unset';
@@ -5087,11 +5097,11 @@ function earlyRunFromReport(payload) {
  * rules for other sites among them — and the injected function runs where the
  * page can replace the array iterator and read whatever is walked with it.
  */
-async function injectScriptlets(tabId, frameId, scriptletRules) {
+async function injectScriptlets(tabId, frameId, scriptletRules, documentId = null) {
   if (!scriptletRules || scriptletRules.length === 0) return;
 
   try {
-    const registryReady = await ensureScriptletRegistry(tabId, frameId);
+    const registryReady = await ensureScriptletRegistry(tabId, frameId, documentId);
     if (!registryReady) return;
 
     const specs = scriptletRules.map((rule) => ({
@@ -5099,7 +5109,7 @@ async function injectScriptlets(tabId, frameId, scriptletRules) {
       args: Array.isArray(rule.args) ? rule.args : [],
     }));
     const [{ result: diagnostics = null } = {}] = await chrome.scripting.executeScript({
-      target: { tabId, frameIds: [frameId] },
+      target: injectionTarget(tabId, frameId, documentId),
       world: 'MAIN',
       injectImmediately: true,
       func: executeScriptlets,
@@ -5111,10 +5121,45 @@ async function injectScriptlets(tabId, frameId, scriptletRules) {
     // runs in the page's MAIN world and cannot message the worker.
     recordUnknownScriptletsFromPage(diagnostics);
   } catch (err) {
-    if (!err.message?.includes('No frame with id')) {
+    if (!injectionTargetGone(err, documentId)) {
       reportError('scriptlet:inject', err);
     }
   }
+}
+
+/**
+ * Where an injection goes.
+ *
+ * By frame, as it always has, on the path that injects every document (the
+ * flag off, and every frame under `docStartScriptlets`): there the one
+ * injected bundle is the only dispatcher a document has, so an injection that
+ * arrives after a navigation, in the next document of that frame, is
+ * deduplicated by it. These arguments are pinned and do not move.
+ *
+ * By document (`documentId` given) for the two injections the document-start
+ * path makes into a top-level document: the fallback after a hand-over nobody
+ * took, and a document that said it is left to the worker. The next document
+ * in that tab has a registered boot of its own, which runs its own specs and
+ * shares no guard with the injected bundle. An injection by frame id that
+ * lost a race with a navigation or a reload would run them there a second
+ * time, so it names the document that asked and reaches no other.
+ * (`documentIds` and `sender.documentId`: Chrome 106; the floor is 130.)
+ */
+function injectionTarget(tabId, frameId, documentId) {
+  return documentId === null ? { tabId, frameIds: [frameId] } : { tabId, documentIds: [documentId] };
+}
+
+/**
+ * Did an injection fail only because what it was meant for is no longer
+ * there? Then there is nothing to do and nothing to report. A frame that is
+ * gone has always been quiet. A named document that is gone, or whose tab is,
+ * is the very race the name is there for: a quiet no-op.
+ */
+function injectionTargetGone(err, documentId) {
+  const message = err?.message;
+  if (message?.includes('No frame with id')) return true;
+  return documentId !== null &&
+    (message?.includes('No document with id') === true || message?.includes('No tab with id') === true);
 }
 
 /**
@@ -5211,10 +5256,10 @@ function seedBootKey(key) {
   return globalThis.__nullifyBootKey === key;
 }
 
-async function ensureScriptletRegistry(tabId, frameId) {
+async function ensureScriptletRegistry(tabId, frameId, documentId = null) {
   try {
     const [{ result: ready = false } = {}] = await chrome.scripting.executeScript({
-      target: { tabId, frameIds: [frameId] },
+      target: injectionTarget(tabId, frameId, documentId),
       world: 'MAIN',
       injectImmediately: true,
       func: verifyScriptletRegistry,
@@ -5224,7 +5269,7 @@ async function ensureScriptletRegistry(tabId, frameId) {
     if (ready === true) return true;
 
     const [{ result: seeded = false } = {}] = await chrome.scripting.executeScript({
-      target: { tabId, frameIds: [frameId] },
+      target: injectionTarget(tabId, frameId, documentId),
       world: 'MAIN',
       injectImmediately: true,
       func: seedBootKey,
@@ -5237,7 +5282,7 @@ async function ensureScriptletRegistry(tabId, frameId) {
     if (!seeded) return false;
 
     await chrome.scripting.executeScript({
-      target: { tabId, frameIds: [frameId] },
+      target: injectionTarget(tabId, frameId, documentId),
       world: 'MAIN',
       injectImmediately: true,
       files: [runtimeAssetPath('scriptlets-world.js')],
@@ -5248,7 +5293,7 @@ async function ensureScriptletRegistry(tabId, frameId) {
     // and the object sitting at the key is page-controlled — verify the
     // registry's exact shape before any specs are ever handed to it.
     const [{ result: verified = false } = {}] = await chrome.scripting.executeScript({
-      target: { tabId, frameIds: [frameId] },
+      target: injectionTarget(tabId, frameId, documentId),
       world: 'MAIN',
       injectImmediately: true,
       func: verifyScriptletRegistry,
@@ -5257,7 +5302,7 @@ async function ensureScriptletRegistry(tabId, frameId) {
 
     return verified === true;
   } catch (err) {
-    if (!err.message?.includes('No frame with id')) {
+    if (!injectionTargetGone(err, documentId)) {
       reportError('scriptlet:bootstrap', err);
     }
     return false;
@@ -5609,7 +5654,9 @@ async function handleMessage(message, sender) {
       // only run. The field comes from a renderer. A false "yes" buys what
       // every document gets without the flag, an injection into the sender's
       // own frame; anything but `true` is the hand-over it had coming.
-      const docStart = isTopFrame && payload?.declined !== true && (await docStartHandsOver());
+      const handsOver = isTopFrame && (await docStartHandsOver());
+      const declined = handsOver && payload?.declined === true;
+      const docStart = handsOver && !declined;
       let handedOver = '';
 
       if (!isAllowed && sender.tab?.id) {
@@ -5618,7 +5665,11 @@ async function handleMessage(message, sender) {
           if (docStart) {
             handedOver = encodeScriptletSpecs(knownScriptletsOnly(scriptletsToRun, { count: true }));
           } else {
-            await injectScriptlets(sender.tab.id, sender.frameId || 0, scriptletsToRun);
+            // A declined top-level document is injected by document, not by
+            // frame (`injectionTarget`). Everything else here is the path that
+            // injects every document, and names the frame as it always has.
+            await injectScriptlets(sender.tab.id, sender.frameId || 0, scriptletsToRun,
+              declined ? senderDocumentId(sender) : null);
           }
         }
       }
@@ -5907,7 +5958,8 @@ async function handleMessage(message, sender) {
         { count: false }
       ).filter((spec) => !ranEarly.has(encodeScriptletSpec(spec)));
       if (scriptletsToRun.length > 0) {
-        await injectScriptlets(sender.tab.id, sender.frameId || 0, scriptletsToRun);
+        // Into the document that reported, and no other (`injectionTarget`).
+        await injectScriptlets(sender.tab.id, sender.frameId || 0, scriptletsToRun, senderDocumentId(sender));
       }
       return { ok: true };
     }

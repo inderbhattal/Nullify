@@ -644,3 +644,77 @@ test('only `true` says so: anything else in that field is a document the path se
   assert.equal(injections.length, 0);
   done(loaded);
 });
+
+// ---------------------------------------------------------------------------
+// The fallbacks inject into the document that asked
+// ---------------------------------------------------------------------------
+
+const fromDocument = (documentId, url = 'https://example.com/page', frameId = 0) => ({ ...contentSender(url, frameId), documentId });
+const targets = (injections) => [...new Set(injections.map((injection) => JSON.stringify(injection.target)))].map((text) => JSON.parse(text));
+
+test('the fallback after a failed hand-over names the document that asked, not the frame it was in', async () => {
+  // A navigation or a reload while the message is on its way puts another
+  // document into the same tab and frame. That document has a boot of its
+  // own, which runs its own specs: an injection by frame id would run them a
+  // second time through the injected bundle, which shares no guard with it.
+  const loaded = await life(null, FLAG_ON);
+  const injections = scriptPageAnswers(loaded.chrome);
+  const sender = fromDocument('DOC-A');
+  await getInitData(loaded.chrome, sender);
+  assert.deepEqual(await undelivered(loaded.chrome, { hostname: 'example.com' }, sender), { ok: true });
+  assert.equal(injected(injections).length, 1);
+  assert.deepEqual(targets(injections), [{ tabId: 7, documentIds: ['DOC-A'] }], 'every one of the five calls');
+  done(loaded);
+});
+
+test('a top-level document that says it is left to the worker is injected by document, too', async () => {
+  const loaded = await life(null, FLAG_ON);
+  const injections = scriptPageAnswers(loaded.chrome);
+  await saying(loaded.chrome, true, fromDocument('DOC-B'));
+  assert.equal(injected(injections).length, 1);
+  assert.deepEqual(targets(injections), [{ tabId: 7, documentIds: ['DOC-B'] }]);
+  done(loaded);
+});
+
+test('the flag-off path, and a subframe under the flag, name the frame exactly as they always have', async () => {
+  // There the one injected bundle is the only dispatcher, so an injection
+  // that lands in the next document is deduplicated by it: the arguments are
+  // not to move.
+  const unset = await life(null, {});
+  const plain = scriptPageAnswers(unset.chrome);
+  await getInitData(unset.chrome, fromDocument('DOC-C'));
+  await saying(unset.chrome, true, fromDocument('DOC-D'));
+  assert.deepEqual(targets(plain), [{ tabId: 7, frameIds: [0] }], 'a claim means nothing without the flag');
+  done(unset);
+
+  const on = await life(null, FLAG_ON);
+  const framed = scriptPageAnswers(on.chrome);
+  await getInitData(on.chrome, fromDocument('DOC-E', 'https://example.com/frame', 5));
+  assert.deepEqual(targets(framed), [{ tabId: 7, frameIds: [5] }]);
+  done(on);
+});
+
+test('a document that has gone by the time the injection arrives is a quiet no-op', async () => {
+  const loaded = await life(null, FLAG_ON);
+  const { chrome, hooks } = loaded;
+  const real = chrome.scripting.executeScript;
+  const refused = [];
+  chrome.scripting.executeScript = async (injection) => {
+    await real(injection);
+    refused.push(injection.target);
+    throw new Error(`No document with id ${injection.target.documentIds[0]} in tab with id ${injection.target.tabId}`);
+  };
+  const sender = fromDocument('DOC-GONE');
+  await getInitData(chrome, sender);
+  assert.deepEqual(await undelivered(chrome, { hostname: 'example.com' }, sender), { ok: true });
+  const reply = await saying(chrome, true, fromDocument('DOC-GONE-TOO'));
+  assert.equal(reply.error, undefined, 'the reply is what it would have been');
+  assert.equal(refused.length, 2, 'one refused call each, and nothing after it');
+  assert.doesNotMatch(JSON.stringify(hooks.errorReport), /scriptlet:(inject|bootstrap)/, 'nothing to report: the page is not there to be served');
+
+  // A closed tab is the same thing seen from further away.
+  chrome.scripting.executeScript = async (injection) => { await real(injection); throw new Error('No tab with id: 7'); };
+  assert.deepEqual(await undelivered(chrome, { hostname: 'example.com' }, sender), { ok: true });
+  assert.doesNotMatch(JSON.stringify(hooks.errorReport), /scriptlet:(inject|bootstrap)/);
+  done(loaded);
+});

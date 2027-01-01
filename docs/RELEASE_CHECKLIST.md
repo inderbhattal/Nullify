@@ -318,6 +318,19 @@ node scripts/serve-detectors.mjs   # loopback only; prints each page load's resu
         `window.open(location.href, '_blank', 'noopener')`: that window has
         no opener, is served through the channel, and its `new-globals` is
         `pass`.
+  - [ ] A prepared window sees nothing of the document-start bundle. In a
+        window that is left to the worker, `scriptlets-main.js` asks where
+        it is and evaluates nothing else of itself: it hands no scriptlet
+        name and no function to a builtin the opener may have replaced. In
+        the fixture's page console (allow the pop-up):
+        `const w = window.open(''); const set = w.Map.prototype.set; w.__seen = []; w.Map.prototype.set = function (...a) { w.__seen.push(new w.Error().stack); return set.apply(this, a); }; w.location = location.href;`
+        When it has loaded, in its console
+        `__seen.some((stack) => stack.includes('scriptlets-main.js'))` is
+        `false`. Stacks that name `scriptlets-world.js` are expected: the
+        worker's injection builds its table in the page's world, late, as
+        it does without the flag. If `__seen` is not defined there, this
+        Chrome gave the opened window a fresh Window for the load, and the
+        step says nothing either way: note that.
   - [ ] The fallback. In the worker console run
         `await chrome.scripting.unregisterContentScripts({ ids: ['nullify-scriptlet-boot', 'nullify-scriptlet-relay'] })`
         and reload the fixture: `filters-active` still names every trap

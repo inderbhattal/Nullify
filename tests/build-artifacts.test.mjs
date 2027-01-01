@@ -941,6 +941,19 @@ test('the document-start boot is its own webpack entry, beside the boot-key one'
   }
 });
 
+test('the document-start bundle starts with a gate that imports the question and nothing else', async () => {
+  for (const [mode, config] of await webpackConfigs()) {
+    assert.equal(config.entry['scriptlets-gate'], './src/scriptlets/main-gate.js', mode);
+    const joins = config.plugins.filter((plugin) => plugin.constructor.name === 'GateFirstPlugin');
+    assert.equal(joins.length, 1, `${mode}: the gate is put in front of the boot by the build`);
+    assert.deepEqual({ ...joins[0] }, { gate: 'scriptlets-gate.js', boot: 'scriptlets-main.js', flag: 'leftToWorkerHere' }, mode);
+  }
+  // What a module imports is evaluated before its own first line, so the gate
+  // may import nothing that does anything.
+  const files = (await importGraph('src/scriptlets/main-gate.js')).map(({ file }) => file).sort();
+  assert.deepEqual(files, ['src/scriptlets/main-gate.js', 'src/shared/left-to-worker.js']);
+});
+
 test('the document-start bundle is built without the boot-key boot', async () => {
   const graph = await importGraph('src/scriptlets/main-boot.js');
   const files = graph.map(({ file }) => file);

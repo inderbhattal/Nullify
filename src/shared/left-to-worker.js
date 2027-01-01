@@ -9,7 +9,12 @@
  * does without the flag.
  *
  * The module is bundled into MAIN-world scripts, so it names neither the
- * product nor what it does, and all it does is read properties.
+ * product nor what it does. There it is also the first thing evaluated, in a
+ * window that may already be the page's (src/scriptlets/main-gate.js), and
+ * the only thing evaluated where the answer is yes. So it stands alone: it
+ * imports nothing, its top level is two function declarations and a number,
+ * and all it does is read properties. No builtin is called, and nothing of
+ * ours is handed to one.
  */
 
 // How many windows `windowMayBePrepared` will look at before it stops looking

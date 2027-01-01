@@ -29,6 +29,7 @@ import assert from 'node:assert/strict';
 
 import { makeDocument, makeWorld, otherWindow, settle } from '../../tests/helpers/fake-worlds.mjs';
 import { GREETING, TABLE_HANDOFF, encodeScriptletSpec, encodeScriptletSpecs } from '../shared/scriptlet-channel.js';
+import { leftToWorker } from '../shared/left-to-worker.js';
 import { startRelay } from '../content/relay-channel.js';
 import { startBoot } from './boot-channel.js';
 import { startTable } from './table-runtime.js';
@@ -105,7 +106,8 @@ async function play({
     await settle(); // the microtask checkpoint between two scripts
     const party = order[i];
     if (party === 'B') {
-      startBoot(main, bootRun);
+      // As main-boot.js does: the boot is not even loaded in a declined window.
+      if (!leftToWorker(main)) startBoot(main, bootRun);
     } else if (party === 'R') {
       relay = startRelay(isolated);
       if (replyAfterRelay) {

@@ -12,11 +12,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { makeDocument, makeWorld, otherWindow, settle } from '../../tests/helpers/fake-worlds.mjs';
+import { makeDocument, makeWorld, settle } from '../../tests/helpers/fake-worlds.mjs';
 import {
   GREETING, ROLE_BOOT, ROLE_RELAY, ROLE_TABLE, earlyNoticeName, partnerName,
 } from '../shared/scriptlet-channel.js';
-import { leftToWorker as realmMayBePrepared } from '../shared/left-to-worker.js';
 import { startBoot } from './boot-channel.js';
 
 globalThis.window = globalThis;
@@ -397,73 +396,11 @@ test('a relay that loads after another one is told what has already run', () => 
 // A window somebody else got to first
 // ---------------------------------------------------------------------------
 
-const sameOriginWindow = () => ({ location: { href: 'https://site.example/' } });
-const crossOriginWindow = () => ({
-  get location() {
-    return {
-      get href() {
-        const blocked = new Error('Blocked a frame from accessing a cross-origin frame.');
-        blocked.name = 'SecurityError';
-        throw blocked;
-      },
-    };
-  },
-});
-
-test('a window another same-origin window could have prepared gets no channel at all', async () => {
-  // If the browser keeps the Window of a frame's initial about:blank for the
-  // same-origin document loaded into it, the page that made the frame can
-  // replace this realm's natives, or listen on the fixed name, before we run.
-  for (const [what, around, declined] of [
-    ['a top window that nobody opened', {}, false],
-    ['a frame under a same-origin top', { top: sameOriginWindow(), parent: sameOriginWindow() }, true],
-    ['a frame whose top and parent are cross-origin', { top: crossOriginWindow(), parent: crossOriginWindow() }, true],
-    ['a same-origin parent below a cross-origin top', { top: crossOriginWindow(), parent: sameOriginWindow() }, true],
-    ['a window with a same-origin opener', { opener: sameOriginWindow() }, true],
-    ['a window with a cross-origin opener', { opener: crossOriginWindow() }, false],
-  ]) {
-    const page = makeDocument();
-    const world = makeWorld(page);
-    world.top = world;
-    world.parent = world;
-    world.opener = null;
-    Object.assign(world, around);
-    const ran = [];
-    startBoot(world, (name, args) => { ran.push([name, args]); });
-
-    assert.equal(realmMayBePrepared(world), declined, what);
-    if (declined) {
-      assert.equal(page.dispatched.length, 0, `${what}: no greeting`);
-      assert.deepEqual(page.listenedTypes(), [], `${what}: no listener`);
-      assert.equal(page.observerCount(), 0, `${what}: no observer`);
-      assert.equal(greet(page, ROLE_RELAY, RELAY), false, `${what}: the relay is not heard, so the worker injects`);
-      assert.equal(greet(page, ROLE_TABLE, TABLE), false, `${what}: nor is a table`);
-    } else {
-      assert.equal(page.dispatched.length, 1, `${what}: the boot greets`);
-      assert.equal(greet(page, ROLE_RELAY, RELAY), true, `${what}: and hears a relay`);
-    }
-    assert.deepEqual(ran, []);
-    page.mutate();
-    await settle();
-  }
-});
-
-test('a same-origin sibling under a cross-origin parent: the boot declines there too', () => {
-  const page = makeDocument();
-  const world = makeWorld(page);
-  world.opener = null;
-  world.top = otherWindow({ sameOrigin: false, children: [world, otherWindow({ sameOrigin: true })] });
-  startBoot(world, () => {});
-  assert.equal(page.dispatched.length, 0, 'the sibling reaches this window through the parent\'s frames');
-  assert.deepEqual(page.listenedTypes(), []);
-});
-
-test('a window that will not say where it sits is treated as prepared', () => {
-  const world = makeWorld(makeDocument());
-  Object.defineProperty(world, 'top', { get() { throw new Error('no'); } });
-  assert.equal(realmMayBePrepared(world), true);
-  assert.equal(realmMayBePrepared({}), true, 'and so is a world with no window at all');
-});
+// Which documents get a boot at all is not decided in this module. The
+// bundle's entry asks `leftToWorker` before the boot is even evaluated, so
+// that a window which is declined sees nothing of the bundle:
+// tests/boot-bundle-inert.test.mjs runs the built file in such windows, and
+// src/shared/left-to-worker.test.mjs holds the question itself.
 
 test('an unreadable table delivery is ignored, and a table\'s second delivery too', () => {
   const page = makeDocument();

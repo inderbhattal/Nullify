@@ -10,6 +10,10 @@
  * closure and is reached only through the document-start channel
  * (boot-channel.js), over a name the page never learns.
  *
+ * None of this is evaluated in a document the path leaves to the worker: the
+ * build puts main-gate.js in front of this bundle, and the gate asks first.
+ * So `startBoot` is only ever called where the answer was no.
+ *
  * Nothing thrown here may reach the page: an uncaught error from a MAIN-world
  * script is delivered to the page's own `error` handlers with this file's URL.
  */

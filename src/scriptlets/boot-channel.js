@@ -17,8 +17,11 @@
  *     relay and the tables decide that, from worlds the page cannot write to,
  *     and stay silent elsewhere: such a document is served by the worker's
  *     own injection, as every document was before this path existed. The
- *     boot asks the same question and declines too, as a second line: in
- *     this world the answer can have been tampered with.
+ *     bundle asks the same question as a second line (in this world the
+ *     answer can have been tampered with), and asks it first: its gate
+ *     (main-gate.js) keeps this module, and every other, from being
+ *     evaluated at all in a document that is declined. So `startBoot` is
+ *     only ever called where the answer was no.
  *   - It adds no property to the global and no node or attribute to the DOM.
  *   - It listens on the fixed name only until the document's first DOM
  *     mutation that is not its own. A MutationObserver callback is a
@@ -45,7 +48,6 @@
 import {
   GREETING, ROLE_BOOT, ROLE_RELAY, ROLE_TABLE, earlyNoticeName, partnerName, randomChannelName,
 } from '../shared/scriptlet-channel.js';
-import { leftToWorker } from '../shared/left-to-worker.js';
 
 // Language natives, taken from this realm as the bundle loads.
 const ReflectApply = Reflect.apply;
@@ -73,7 +75,6 @@ export function startBoot(env, run) {
   try {
     doc = env.document;
     if (!doc) return;
-    if (leftToWorker(env)) return;
     const targetProto = env.EventTarget.prototype;
     addListener = targetProto.addEventListener;
     removeListener = targetProto.removeEventListener;

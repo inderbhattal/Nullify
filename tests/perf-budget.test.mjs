@@ -166,17 +166,17 @@ const MODE_BUDGETS = {
   'flag-unset': {
     'start.first.chrome-calls': { recorded: 47 },
     'rules-host.first.chrome-calls': { recorded: 12 },
-    'rules-host.first.db-calls': { recorded: 5 },
+    'rules-host.first.db-calls': { recorded: 4 },
     'rules-host.repeat.chrome-calls': { recorded: 11 },
     'rules-host.repeat.storage-gets': { recorded: 2 },
     'rules-host.repeat.db-calls': { recorded: 1 },
     'no-rules-host.first.chrome-calls': { recorded: 7 },
-    'no-rules-host.first.db-calls': { recorded: 4 },
+    'no-rules-host.first.db-calls': { recorded: 3 },
     'no-rules-host.repeat.chrome-calls': { recorded: 6 },
     'no-rules-host.repeat.storage-gets': { recorded: 2 },
     'no-rules-host.repeat.db-calls': { recorded: 0 },
     'third-party-frame.first.chrome-calls': { recorded: 4 },
-    'third-party-frame.first.db-calls': { recorded: 3 },
+    'third-party-frame.first.db-calls': { recorded: 2 },
     'third-party-frame.repeat.chrome-calls': { recorded: 3 },
     'third-party-frame.repeat.storage-gets': { recorded: 2 },
     'third-party-frame.repeat.db-calls': { recorded: 0 },
@@ -188,17 +188,17 @@ const MODE_BUDGETS = {
   'flag-on': {
     'start.first.chrome-calls': { recorded: 51 },
     'rules-host.first.chrome-calls': { recorded: 7 },
-    'rules-host.first.db-calls': { recorded: 5 },
+    'rules-host.first.db-calls': { recorded: 4 },
     'rules-host.repeat.chrome-calls': { recorded: 6 },
     'rules-host.repeat.storage-gets': { recorded: 2 },
     'rules-host.repeat.db-calls': { recorded: 1 },
     'no-rules-host.first.chrome-calls': { recorded: 7 },
-    'no-rules-host.first.db-calls': { recorded: 4 },
+    'no-rules-host.first.db-calls': { recorded: 3 },
     'no-rules-host.repeat.chrome-calls': { recorded: 6 },
     'no-rules-host.repeat.storage-gets': { recorded: 2 },
     'no-rules-host.repeat.db-calls': { recorded: 0 },
     'third-party-frame.first.chrome-calls': { recorded: 4 },
-    'third-party-frame.first.db-calls': { recorded: 3 },
+    'third-party-frame.first.db-calls': { recorded: 2 },
     'third-party-frame.repeat.chrome-calls': { recorded: 3 },
     'third-party-frame.repeat.storage-gets': { recorded: 2 },
     'third-party-frame.repeat.db-calls': { recorded: 0 },
@@ -210,17 +210,17 @@ const MODE_BUDGETS = {
   'flag-on-tables': {
     'start.first.chrome-calls': { recorded: 57 },
     'rules-host.first.chrome-calls': { recorded: 7 },
-    'rules-host.first.db-calls': { recorded: 5 },
+    'rules-host.first.db-calls': { recorded: 4 },
     'rules-host.repeat.chrome-calls': { recorded: 6 },
     'rules-host.repeat.storage-gets': { recorded: 2 },
     'rules-host.repeat.db-calls': { recorded: 1 },
     'no-rules-host.first.chrome-calls': { recorded: 7 },
-    'no-rules-host.first.db-calls': { recorded: 4 },
+    'no-rules-host.first.db-calls': { recorded: 3 },
     'no-rules-host.repeat.chrome-calls': { recorded: 6 },
     'no-rules-host.repeat.storage-gets': { recorded: 2 },
     'no-rules-host.repeat.db-calls': { recorded: 0 },
     'third-party-frame.first.chrome-calls': { recorded: 4 },
-    'third-party-frame.first.db-calls': { recorded: 3 },
+    'third-party-frame.first.db-calls': { recorded: 2 },
     'third-party-frame.repeat.chrome-calls': { recorded: 3 },
     'third-party-frame.repeat.storage-gets': { recorded: 2 },
     'third-party-frame.repeat.db-calls': { recorded: 0 },
@@ -256,7 +256,7 @@ test('budget: rows a first visit reads back from the page-bundle store (forty bu
   const rows = w.idb._rowsRead('page_bundles');
 
   check(t, { 'first-visit.page-bundle-rows-read': { value: rows, detail: 'rows handed back by reads of the page_bundles store' } },
-    { 'first-visit.page-bundle-rows-read': { recorded: 41 } });
+    { 'first-visit.page-bundle-rows-read': { recorded: 0 } });
   w.hooks.cancelPendingStatsPersistForTest();
   w.teardown();
 });
@@ -462,7 +462,7 @@ const NEEDS_DIST = HAVE_DIST ? false : 'dist/ has not been built (npm run build:
 // to catch is a module dragged into a bundle whole (the public-suffix table is
 // 84 KB, the element picker 72 KB).
 const BUNDLE_BUDGETS = {
-  'service-worker.js': { recorded: 206557, margin: 8192 },
+  'service-worker.js': { recorded: 207440, margin: 8192 },
   'content.js': { recorded: 137717, margin: 4096 },
   'popup.js': { recorded: 90137, margin: 4096 },
   'options.js': { recorded: 107318, margin: 4096 },

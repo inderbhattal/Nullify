@@ -19,16 +19,27 @@ const STORE_PAGE_BUNDLES = 'page_bundles';
 const ALL_STORES = [STORE_COSMETIC, STORE_SCRIPTLET, STORE_FILTER_SOURCES, STORE_PAGE_BUNDLES];
 
 /**
- * §5.8 — hard cap on the in-memory LRU touches `getPageBundle` records between
- * prunes. Only a hit records one, so the map is already bounded by the rows in
- * the store — which the service worker prunes to its own cap after every put —
- * and it is emptied whenever those rows are pruned or cleared. The cap makes
- * the bound unconditional (a worker can live for hours, and rows can vanish
- * without this class hearing of it). It sits well above the store cap so that
+ * §5.8 — hard cap on the in-memory LRU touches `getPageBundle` records until
+ * they are written to their rows. Only a hit records one, so the map is
+ * already bounded by the rows in the store, which the service worker prunes
+ * back to its cap once they are a batch past it. It is emptied as the touches
+ * are written: by every `putPageBundle` once the store is past its cap, by a
+ * pruning pass, and when the rows are cleared. The cap makes the bound
+ * unconditional (a worker can live for hours without a write, and rows can
+ * vanish without this class hearing of it). It sits well above the store cap so that
  * it costs no LRU accuracy in practice: past it the least recent touch is
  * dropped, and that row simply ranks by its stored stamp.
  */
 export const PAGE_BUNDLE_TOUCH_MAX = 1000;
+
+/**
+ * How many recorded uses one `putPageBundle` writes to their rows. Each is a
+ * row read and written again (some 9 KB) inside the transaction a first visit
+ * waits for, so the number a single page can be made to carry is small. The
+ * most recent uses go first; the rest wait for the next write or the next
+ * pruning pass, which ranks with all of them whether written or not.
+ */
+export const PAGE_BUNDLE_STAMPS_PER_WRITE = 8;
 
 /**
  * Normalize an IndexedDB transaction/request error into something callers can
@@ -404,17 +415,96 @@ export class RulesDB {
     });
   }
 
-  /** Persist a compiled page bundle for a hostname. */
-  async putPageBundle(hostname, bundle, version = null) {
+  /**
+   * Persist a compiled page bundle for a hostname.
+   *
+   * Resolves with the number of rows the store holds once this one is in it,
+   * counted in the same transaction. That is what tells the caller whether a
+   * pruning pass is due, without a second transaction and without reading a
+   * single row back.
+   *
+   * `cap` is the caller's cap on the store. Once the store holds more rows
+   * than that, this transaction also writes the uses `getPageBundle` has
+   * recorded to their rows. A pruning pass does the same, but passes are rare
+   * (one per batch of new hostnames) and a worker seldom lives to see one:
+   * uses that waited for a pass were lost with the worker, and the pass then
+   * gave up rows in the order they were first written. Within the cap nothing
+   * is given up, so nothing is stamped and no row is read.
+   *
+   * @returns {Promise<number>}
+   */
+  async putPageBundle(hostname, bundle, version = null, cap = 0) {
     const db = await this.open();
+    // The most recent uses, a few at most, and not this row's own: it is
+    // written below with a stamp of now.
+    const touched = new Map([...this._bundleTouched]
+      .filter(([touchedHost]) => touchedHost !== hostname)
+      .slice(-PAGE_BUNDLE_STAMPS_PER_WRITE));
+    let stamped = false;
     return new Promise((resolve, reject) => {
       const transaction = db.transaction([STORE_PAGE_BUNDLES], 'readwrite');
       const store = transaction.objectStore(STORE_PAGE_BUNDLES);
       store.put({ hostname, bundle, version, updatedAt: Date.now() });
+      let stored = 0;
+      const counted = store.count();
+      counted.onsuccess = () => {
+        stored = counted.result || 0;
+        if (Number.isInteger(cap) && cap > 0 && stored > cap) {
+          stamped = true;
+          this._stampTouchedRows(store, touched);
+        }
+      };
 
-      transaction.oncomplete = () => resolve();
+      transaction.oncomplete = () => {
+        if (stamped) this._forgetTouches(touched);
+        resolve(stored);
+      };
       rejectOnAbortOrError(transaction, reject);
     });
+  }
+
+  /**
+   * Inside the caller's read-write transaction: give each row in `touched`
+   * (hostname -> time of use) that stamp, if the row is still there and
+   * carries an older one. The row is read as it stands now, not taken from an
+   * earlier snapshot: a rebuild's clearPageBundles() or another putPageBundle
+   * may have committed since (§5.3/§5.4), and writing a snapshot back would
+   * resurrect a cleared bundle or overwrite a recompiled one.
+   */
+  _stampTouchedRows(store, touched) {
+    // A stamp is an improvement, not a promise. It shares its transaction
+    // with a write a page is waiting for, so a row that cannot be read or
+    // written again keeps its old stamp and the transaction goes on: the
+    // error is kept from aborting it and from reaching the transaction's own
+    // handler. (A failure of the transaction as a whole, the quota at commit,
+    // takes the bundle write as well, as it would without any stamps.)
+    const carryOn = (event) => {
+      event?.preventDefault?.();
+      event?.stopPropagation?.();
+    };
+    for (const [hostname, touchedAt] of touched) {
+      try {
+        const request = store.get(hostname);
+        request.onerror = carryOn;
+        request.onsuccess = () => {
+          const current = request.result;
+          if (!current || (current.updatedAt || 0) >= touchedAt) return;
+          try {
+            store.put({ ...current, updatedAt: touchedAt }).onerror = carryOn;
+          } catch { /* this row keeps its old stamp */ }
+        };
+      } catch { /* likewise */ }
+    }
+  }
+
+  /**
+   * The stamps in `touched` are durable: drop those touches. A hit recorded
+   * since the snapshot was taken carries a newer stamp and stays.
+   */
+  _forgetTouches(touched) {
+    for (const [hostname, touchedAt] of touched) {
+      if (this._bundleTouched.get(hostname) === touchedAt) this._bundleTouched.delete(hostname);
+    }
   }
 
   /**
@@ -423,7 +513,8 @@ export class RulesDB {
    * §5.8 — this runs on every page load, so it is strictly a read: a
    * `readonly` transaction does not queue behind the active-index rebuild's
    * write locks, and a cache hit costs no disk write. The LRU stamp goes to
-   * memory and reaches the row at the next prune. A record compiled under
+   * memory and reaches the row with a later write (`putPageBundle`, once the
+   * store is past its cap) or at the next prune. A record compiled under
    * another rule-data version is a miss and is left where it is: rows are
    * keyed by hostname, so the `putPageBundle` that follows the miss overwrites
    * it, and a stale row nobody revisits is never touched again, which puts it
@@ -485,11 +576,26 @@ export class RulesDB {
    * `readwrite` transaction as the evictions, off the page-load path. Under
    * the cap nothing is ranked, nothing is written and the touches are kept for
    * a pass that needs them.
+   *
+   * Whether the store is over the cap is a count, which reads no row. Ranking
+   * needs every row's stamp, and the only way to those is the rows themselves
+   * (250 of them are 2 MB), so they are read only once there is something to
+   * give up.
    */
   async prunePageBundles(maxEntries) {
     if (!Number.isInteger(maxEntries) || maxEntries <= 0) return 0;
 
     const db = await this.open();
+    const stored = await new Promise((resolve, reject) => {
+      const transaction = db.transaction([STORE_PAGE_BUNDLES], 'readonly');
+      const request = transaction.objectStore(STORE_PAGE_BUNDLES).count();
+      rejectOnAbortOrError(transaction, reject);
+
+      request.onsuccess = () => resolve(request.result || 0);
+      request.onerror = (event) => reject(event.target.error);
+    });
+    if (stored <= maxEntries) return 0;
+
     const records = await new Promise((resolve, reject) => {
       const transaction = db.transaction([STORE_PAGE_BUNDLES], 'readonly');
       const store = transaction.objectStore(STORE_PAGE_BUNDLES);

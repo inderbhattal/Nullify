@@ -55,7 +55,8 @@ const CONFIG = {
   BLOOM_FILL_THRESHOLD: 0.5,        // Rebuild bloom filter when fill ratio exceeds this
   BLOOM_BITS_PER_ITEM: 10,          // Bits per item for ~1% false positive rate
   DOMAIN_RULES_CACHE_MAX: 100,      // Max entries in LRU domain rules cache
-  PAGE_BUNDLE_DB_MAX: 250,          // Max page bundles in IndexedDB
+  PAGE_BUNDLE_DB_MAX: 250,          // Page bundles kept in IndexedDB by a pruning pass
+  PAGE_BUNDLE_DB_PRUNE_BATCH: 50,   // How far past that the store may run before a pass is started
   FILTER_UPDATE_INTERVAL_MINUTES: 1440,  // 24 hours — also the ceiling for a list's declared Expires
   FILTER_EXPIRES_FLOOR_MINUTES: 120,     // §4.5 (A2a) — floor for a list's declared Expires
   ACTIVE_INDEX_REBUILD_STALL_MS: 120_000, // §5.4 — release a rebuild that never settles
@@ -6301,8 +6302,16 @@ async function getCosmeticBundleForPage(hostname) {
       // rebuild's `domainRulesCache.clear()` has already run by then, so an
       // ungated write reseeds the memory cache the rebuild just emptied.
       setCachedDomainRules(hostname, bundle);
-      await db.putPageBundle(hostname, bundle, activeRuleDataVersion)
-        .then(() => db.prunePageBundles(CONFIG.PAGE_BUNDLE_DB_MAX))
+      // The write says how many rows the store holds. A pruning pass has to
+      // read all of them to rank them, so it is not started for every new
+      // hostname: the store runs a batch past its cap, and one pass brings it
+      // back down. Given the cap, the write also carries the uses recorded in
+      // memory to their rows once the store is past it, so that they do not
+      // wait for a pass this worker may not live to see.
+      await db.putPageBundle(hostname, bundle, activeRuleDataVersion, CONFIG.PAGE_BUNDLE_DB_MAX)
+        .then((stored) => (stored > CONFIG.PAGE_BUNDLE_DB_MAX + CONFIG.PAGE_BUNDLE_DB_PRUNE_BATCH
+          ? db.prunePageBundles(CONFIG.PAGE_BUNDLE_DB_MAX)
+          : 0))
         .catch(() => {});
     }
     return bundle;

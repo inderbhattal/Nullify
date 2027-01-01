@@ -1843,26 +1843,73 @@ function currentRebuildGeneration() {
   return _activeIndexRebuildGeneration;
 }
 
-/**
- * A rebuild the stall timer gave up on has settled after all. While it hung,
- * the chain moved on and later rebuilds ran beside it. Whichever of them wrote
- * last left its rows and its filter behind, and that can be the stalled one,
- * working from older sources: the store then holds a newer list's rules and
- * the filter does not know their hosts. One more rebuild, alone behind the
- * chain again, puts the index and the filter in step with what is stored now.
- */
-function rebuildAgainAfterStall() {
+// ── How many rebuilds one request can cause ──────────────────────────────
+// A rebuild that outlasts its limit stops holding the queue up (§5.4), so the
+// next one starts beside it. Two rebuilds writing side by side can leave the
+// store from one list and the filter from another, whichever way they
+// interleave, and the only thing that mends that is a rebuild that runs alone.
+// Such a repair must not be able to cause another, or a device on which every
+// rebuild outlasts the limit rebuilds for as long as the worker lives, emptying
+// the active rules and the page bundles each time. So:
+//   - a rebuild is timed from the moment its body starts, not from when it
+//     was queued: one that only waited behind a slow one is not slow;
+//   - a repair is wanted when a rebuild ends that did not run alone, and is
+//     no longer wanted once any rebuild has run alone from start to end;
+//   - the repair is queued only when nothing is running and nothing is
+//     waiting. It is then first in the queue, so its body starts alone, and
+//     the only thing that can start beside it later is a rebuild asked for
+//     from outside, after it;
+//   - hence every repair is preceded by a request from outside that came
+//     after the repair before it. That is also enforced, with a counter: a
+//     repair uses up the requests made since the last one, and is not queued
+//     when there were none.
+// n requests therefore cause at most 2n rebuilds whatever the timings, and a
+// request that nothing overlaps causes exactly one, however slow it is.
+
+// The bodies that are running: `{ overlapped }`, true once another body has
+// been running at the same time.
+const _rebuildBodies = new Set();
+// Rebuilds that are queued and whose body has not started.
+let _rebuildsWaiting = 0;
+// Two bodies have run side by side, and none has run alone since.
+let _rebuildRepairWanted = false;
+// Rebuilds asked for from outside the queue since the last repair was queued.
+let _rebuildRequestsSinceRepair = 0;
+
+function rebuildBodySettled(body) {
+  _rebuildBodies.delete(body);
+  // One that ran alone leaves the index as a single rebuild made it, whatever
+  // went on before. One that did not may have written over another's work.
+  _rebuildRepairWanted = body.overlapped;
+  if (!_rebuildRepairWanted || _rebuildBodies.size > 0 || _rebuildsWaiting > 0) return;
+  _rebuildRepairWanted = false;
+  if (_rebuildRequestsSinceRepair === 0) {
+    // By the reasoning above this cannot happen. If it does, the bound holds
+    // and the index waits for the next request or the next worker.
+    reportError('activeIndexRebuild:repairNotRepeated',
+      new Error('rebuilds overlapped with no request since the last repair; not rebuilding again'));
+    return;
+  }
+  _rebuildRequestsSinceRepair = 0;
   // Not waited for: nobody asked for this rebuild, and it reports its own end.
-  void queueActiveIndexRebuild().catch((err) => reportError('activeIndexRebuild:afterStall', err));
+  void enqueueActiveIndexRebuild().catch((err) => reportError('activeIndexRebuild:afterOverlap', err));
 }
 
 function queueActiveIndexRebuild() {
+  _rebuildRequestsSinceRepair += 1;
+  return enqueueActiveIndexRebuild();
+}
+
+function enqueueActiveIndexRebuild() {
   _activeIndexRebuildDepth++;
   _activeIndexRebuildGeneration++;
   scriptletStoreWriterStarted();
+  _rebuildsWaiting += 1;
 
+  // The limit in force when the rebuild was asked for.
+  const stallMs = CONFIG.ACTIVE_INDEX_REBUILD_STALL_MS;
+  const body = { overlapped: false };
   let released = false;
-  let stalled = false;
   let stallTimer = null;
   const release = () => {
     if (released) return;
@@ -1871,35 +1918,42 @@ function queueActiveIndexRebuild() {
     _activeIndexRebuildDepth--;
     _activeIndexRebuildGeneration++;
   };
+  let moveOn;
+  const unstick = new Promise((resolve) => { moveOn = resolve; });
 
   const run = _activeIndexRebuildChain
     .catch(() => {})
-    .then(() => rebuildActiveRuleIndexFromStoredSources())
+    .then(() => {
+      _rebuildsWaiting -= 1;
+      if (_rebuildBodies.size > 0) {
+        body.overlapped = true;
+        for (const other of _rebuildBodies) other.overlapped = true;
+      }
+      _rebuildBodies.add(body);
+      // §5.4 — the depth counter was decremented only in `.finally()`, so a
+      // rebuild that never settles (a hung IndexedDB transaction) pinned it
+      // above zero forever: page-bundle persistence stayed disabled and every
+      // future queued rebuild sat behind a chain link that never resolved.
+      // Time-box it, from here, where it starts.
+      stallTimer = setTimeout(() => {
+        stallTimer = null;
+        reportError(
+          'activeIndexRebuild:stalled',
+          new Error(`active index rebuild exceeded ${stallMs}ms`)
+        );
+        release();
+        moveOn();
+      }, stallMs);
+      // Node (test harness) only: a pending stall timer must not hold the
+      // process open. `unref` does not exist on Chrome's numeric timer ids.
+      stallTimer?.unref?.();
+      return rebuildActiveRuleIndexFromStoredSources();
+    })
     // Not in `release`: the stall timer calls that too, for a rebuild that
     // may still be writing.
     .finally(scriptletStoreWriterDone)
     .finally(release)
-    .finally(() => { if (stalled) rebuildAgainAfterStall(); });
-
-  // §5.4 — the depth counter was decremented only in `.finally()`, so a
-  // rebuild that never settles (a hung IndexedDB transaction) pinned it above
-  // zero forever: page-bundle persistence stayed disabled and every future
-  // queued rebuild sat behind a chain link that never resolved. Time-box it.
-  const unstick = new Promise((resolve) => {
-    stallTimer = setTimeout(() => {
-      stallTimer = null;
-      reportError(
-        'activeIndexRebuild:stalled',
-        new Error(`active index rebuild exceeded ${CONFIG.ACTIVE_INDEX_REBUILD_STALL_MS}ms`)
-      );
-      stalled = true;
-      release();
-      resolve();
-    }, CONFIG.ACTIVE_INDEX_REBUILD_STALL_MS);
-    // Node (test harness) only: a pending stall timer must not hold the
-    // process open. `unref` does not exist on Chrome's numeric timer ids.
-    stallTimer?.unref?.();
-  });
+    .finally(() => rebuildBodySettled(body));
 
   // The chain advances on whichever comes first, so a stuck rebuild cannot
   // block the queue permanently either.

@@ -133,11 +133,18 @@ export function contentHash(text) {
  *                reach the sites below it
  *   barriers     public suffixes below it, where a list rule's reach ends
  *   registrable  the registrable domain it belongs to (itself, when it has none)
- *   suffix       that domain's public suffix, or null
+ *   suffix       the public suffix an entity exclusion stands on for hosts
+ *                under this key, or null when there can be none
  *
  * `registrable` and `suffix` are derived exactly as `entityKeys` derives them,
  * so an entity exclusion resolved with `suffix` means what the worker's
- * `scopeCoversHostname` means by it.
+ * `scopeCoversHostname` means by it. A single label the list does not name
+ * (`localhost`, `internal`, any unlisted TLD) is itself the public suffix of
+ * every host below it, by the list's implicit `*` rule: `entityKeys` gives
+ * `private.localhost` the key `private.*`. So for such a key the suffix is
+ * the key, and `~private.*` on a rule for `localhost` keeps it off
+ * `private.localhost`. Answering "none" there dropped the exclusion, and the
+ * table ran the scriptlet on a host the rule protects.
  */
 function describeHost(host) {
   if (IPV4.test(host)) return { exact: false, barriers: [], registrable: host, suffix: null };
@@ -145,7 +152,7 @@ function describeHost(host) {
   const barriers = INTERIOR_PUBLIC_SUFFIXES.filter((suffix) => suffix.endsWith(`.${host}`));
   const chain = [...ancestorDomains(host)];
   if (chain.length !== 0 && !chain[chain.length - 1].includes('.')) chain.pop();
-  if (chain.length === 0) return { exact: false, barriers, registrable: host, suffix: null };
+  if (chain.length === 0) return { exact: false, barriers, registrable: host, suffix: host };
   const registrable = chain[chain.length - 1];
   return { exact: false, barriers, registrable, suffix: registrable.slice(registrable.indexOf('.') + 1) };
 }
@@ -164,7 +171,7 @@ function exclusionsBelow(host, suffix, excludedDomains, { exactOnly = false } = 
     let literal = excluded;
     if (excluded.endsWith('.*')) {
       // `name.*` covers a hostname through an ancestor `name.<its suffix>`.
-      // No suffix (an address, a single label, a public suffix): never.
+      // No suffix (an address, a listed public suffix): never.
       if (suffix === null) continue;
       literal = `${excluded.slice(0, -1)}${suffix}`;
     }

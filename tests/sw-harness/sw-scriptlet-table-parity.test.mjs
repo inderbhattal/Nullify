@@ -126,6 +126,9 @@ const SHAPES = [
   rule('aopr', ['nordland.no'], ['above a norwegian one']),
   rule('aopr', ['kawasaki.jp', 'city.kawasaki.jp'], ['wildcard base and its exception']),
   rule('aopr', ['192.168.1.10', 'localhost', 'detectors.localhost'], ['not a registrable name']),
+  // A single label the suffix list does not name is the public suffix of
+  // everything below it, so `name.*` means `name.<that label>` there.
+  rule('nostif', ['localhost', 'internal', 'corp'], ['entity exclusion below a single label'], ['private.*', 'x.y.*']),
   rule('aopr', ['google.*', 'www.google.*'], ['entity only']),
   rule('aopr', ['maps.google.com', 'google.*'], ['entity and literal']),
   rule('trusted-set-constant', ['example.com'], ['x', '{"a":1}']),
@@ -144,6 +147,8 @@ const SHAPE_HOSTS = [
   'kawasaki.jp', 'city.kawasaki.jp', 'x.city.kawasaki.jp', 'foo.kawasaki.jp', 'x.foo.kawasaki.jp',
   '192.168.1.10', 'localhost', 'detectors.localhost', 'x.detectors.localhost', 'google.com', 'www.google.de',
   'maps.google.com', 'maps.google.co.uk', 'ok.example', 'noxx.to', 'unrelated.test',
+  'private.localhost', 'a.private.localhost', 'open.localhost', 'internal', 'private.internal', 'open.internal',
+  'corp', 'private.corp', 'y.corp', 'x.y.corp', 'deep.x.y.corp',
 ];
 
 test('every shape of rule: the tables answer what the worker answers', async () => {
@@ -160,6 +165,29 @@ test('every shape of rule: the tables answer what the worker answers', async () 
     assert.deepEqual(result.differences, [], `at ${shardCount} shards`);
     assert.ok(result.withSpecs >= 30, `${result.withSpecs} hosts had something to compare`);
     assert.ok(result.lateOnly >= 4, 'and some had entity-scoped rules the tables rightly lack');
+  }
+  hooks.cancelPendingStatsPersistForTest();
+});
+
+test('an entity exclusion below a single-label host keeps the rule off the hosts it names', async () => {
+  // `describeHost` answered "no suffix" for such a key, every `name.*`
+  // exclusion was dropped with it, and the table ran the scriptlet on a host
+  // the rule excludes: the worker's `scopeCoversHostname('private.*',
+  // 'private.localhost')` is true.
+  const rules = [rule('nostif', ['localhost'], ['below a single label'], ['private.*'])];
+  const { hooks } = await loadServiceWorker({
+    awaitReady: true,
+    packagedSources: { easylist: { cosmetic: emptyCosmetic(), scriptlets: rules } },
+  });
+  const { shards } = compileScriptletTables({ listRules: await hooks.db.getAllScriptletRules(), mayRun: hooks.mayRunScriptlet });
+  const frame = makeFrame(shards);
+  const spec = '["nostif",["below a single label"]]';
+  assert.deepEqual(frame('localhost').specs, [spec]);
+  assert.deepEqual(frame('open.localhost').specs, [spec]);
+  assert.deepEqual(frame('private.localhost').specs, [], 'excluded, as the worker excludes it');
+  assert.deepEqual(frame('a.private.localhost').specs, []);
+  for (const host of ['localhost', 'open.localhost', 'private.localhost', 'a.private.localhost']) {
+    assert.deepEqual(frame(host).specs, (await workerAnswer(hooks, host)).early, host);
   }
   hooks.cancelPendingStatsPersistForTest();
 });

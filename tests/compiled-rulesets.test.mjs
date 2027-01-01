@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { MAX_PER_FILE, MAX_HOSTS_PER_MERGED_RULE } from '../scripts/build-rules.mjs';
+import { MAX_PER_FILE, MAX_HOSTS_PER_MERGED_RULE, hostLineOf } from '../scripts/build-rules.mjs';
 
 /**
  * Opens every compiled ruleset the manifest ships and checks the shapes Chrome
@@ -285,6 +285,19 @@ test('malware.json blocks navigations (has a main_frame block)', { skip }, () =>
     rules.some((r) => r.action?.type === 'block' && (r.condition?.resourceTypes || []).includes('main_frame')),
     'malware.json has no block rule covering main_frame',
   );
+});
+
+test('malware.json looks for no host or address as text', { skip }, () => {
+  // The list writes a host or an address alone on a line, and means the host.
+  // Compiled as a substring, `1.92.101.221` also blocked `21.92.101.221` and
+  // every URL with the digits in it, navigations included. A rules directory
+  // built before that reading changed still has 1,769 of them.
+  const entry = resources.find((r) => r.id === 'malware');
+  assert.ok(entry, 'manifest must declare the malware ruleset');
+  const asText = loadRules(entry)
+    .map((rule) => rule.condition?.urlFilter)
+    .filter((urlFilter) => typeof urlFilter === 'string' && hostLineOf(urlFilter) !== null);
+  assert.deepEqual(asText.slice(0, 5), [], `${asText.length} rules match a host as text`);
 });
 
 // ---------------------------------------------------------------------------

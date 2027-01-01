@@ -646,7 +646,10 @@ test('3.3: WASM, the build parser and the runtime fallback agree on drop-vs-emit
       failures.push(`${line}: WASM ${wasmEmits ? 'emits' : 'drops'} but the build ${buildEmits ? 'emits' : 'drops'}`);
     }
     // emit_runtime ⇒ emit_build: the fallback may be stricter, never looser.
-    if (runtimeEmits && !buildEmits) {
+    // One recorded exception: a line that is only a host is text to the
+    // user-filter compilers and `||host^` to the build, whose public-suffix
+    // guard then refuses `co.uk` (`build.hostLine` on the vector).
+    if (runtimeEmits && !buildEmits && !expect.build?.hostLine) {
       failures.push(`${line}: the runtime fallback emits where the build drops`);
     }
 

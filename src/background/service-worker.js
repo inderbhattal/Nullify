@@ -4483,7 +4483,7 @@ let RULESET_RULE_COUNTS = {
   'system-unbreak': 19,
   'ubo-unbreak': 1504,
   'anti-adblock': 1220,
-  'malware': 9515,
+  'malware': 9023,
   'ubo-filters': 3770,
   'ubo-filters_2': 0,
   'ubo-cookie-annoyances': 51,

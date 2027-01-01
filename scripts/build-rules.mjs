@@ -605,6 +605,73 @@ function splitPatternAndOptions(rawRule) {
 }
 
 /**
+ * The host a line names when the line is nothing but a host, or null.
+ *
+ * The malware list writes the hosts and addresses it lists one to a line:
+ * `1.92.101.221`, `bad.example.com`. uBlock Origin, which it is written for,
+ * reads a line that is only a hostname, with no option on it, as `||host^`.
+ * Read the ABP way, as text to look for anywhere in the URL, the address
+ * above also matches `21.92.101.221`, and the name any URL that mentions it.
+ *
+ * "Only a host" is kept narrow, so that a substring filter is never taken
+ * for one:
+ *   - an IPv4 address written as four decimal numbers, each 0 to 255 with no
+ *     leading zero (uBO reads an address as a hostname only when its last
+ *     number has two digits or more; to the list they are all addresses);
+ *   - or a name of two labels or more, each starting and ending with a letter
+ *     or a digit, whose last label is a suffix the public suffix list has.
+ * `adsbygoogle.js` and `pixel.gif` are therefore not hosts, and neither is
+ * `host.example`: nothing is registered under those endings. `.zip`, `.mov`,
+ * `.sh` and `.pl` are suffixes, so a line that is only `setup.zip` is a host;
+ * a filter for such a file is written with something else on it (`/setup.zip`).
+ *
+ * This is the one definition of it. `parseLine` rewrites such a line to
+ * `||host^`, and everything after it (`$badfilter` keys, the limit, the merge
+ * into `requestDomains`) sees only that spelling.
+ */
+const IPV4_OCTET = '(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)';
+const IPV4_ADDRESS = new RegExp(`^${IPV4_OCTET}(?:\\.${IPV4_OCTET}){3}$`);
+const HOST_LINE_LABEL = '[a-z0-9](?:[a-z0-9_-]{0,61}[a-z0-9])?';
+const HOST_LINE_NAME = new RegExp(`^(?:${HOST_LINE_LABEL}\\.)+([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)$`);
+
+function hostLineOf(text) {
+  if (typeof text !== 'string' || text.length > 253) return null;
+  if (IPV4_ADDRESS.test(text)) return text;
+  const name = text.toLowerCase();
+  const match = HOST_LINE_NAME.exec(name);
+  if (!match || !isPublicSuffix(match[1])) return null;
+  return name;
+}
+
+/**
+ * The host a filter names when its line is a host line: a host with nothing
+ * else on it, or with `$badfilter` and nothing else, which is the line that
+ * cancels a host line.
+ *
+ * What such a `$badfilter` cancels is what it cancels in uBO, which these
+ * lists are written for:
+ *   - A name, or an address whose last number has two digits or more, is a
+ *     hostname to uBO whether it is written `host` or `||host^`. They are one
+ *     filter: either spelling with `$badfilter` cancels either spelling.
+ *   - An address whose last number has one digit is text to uBO when it is
+ *     alone on its line (`HOST_LINE_UBO_TEXT`), and a hostname only when it
+ *     is written `||address^`. They are two filters there, so they are two
+ *     here (`canonicalNetworkKey`), although both compile to the same rule:
+ *       - `5.6.7.8$badfilter` cancels the line `5.6.7.8`, and the address is
+ *         no longer blocked;
+ *       - it does not cancel a filter written `||5.6.7.8^`, and
+ *         `||5.6.7.8^$badfilter` does not cancel the line.
+ *     uBO's unbreak list relies on that: `2.87.160.7$badfilter` followed by
+ *     `||2.87.160.7^` cancels the malware list's line and blocks the address
+ *     itself. Were the two one filter, the pair would cancel its own second
+ *     line and leave the address unblocked.
+ */
+const HOST_LINE_UBO_TEXT = /\.\d$/;
+function hostLineIn(pattern, optionsStr) {
+  return optionsStr === '' || optionsStr.trim() === 'badfilter' ? hostLineOf(pattern) : null;
+}
+
+/**
  * Parse a single filter line into a structured rule object.
  * Returns a rule, SKIP_SILENT (comment/blank), or `{ skip, reason }`.
  */
@@ -678,7 +745,10 @@ function parseLine(line) {
   const isException = line.startsWith('@@');
   const rawRule = isException ? line.slice(2) : line;
 
-  const [pattern, optionsStr] = splitPatternAndOptions(rawRule);
+  const [writtenPattern, optionsStr] = splitPatternAndOptions(rawRule);
+  // A line that is only a host names that host (see `hostLineOf`).
+  const lineHost = hostLineIn(writtenPattern, optionsStr);
+  const pattern = lineHost === null ? writtenPattern : `||${lineHost}^`;
 
   if (/(^|,)csp(=|,|$)/.test(optionsStr)) {
     // Neither direction is translated. Skipping the block form is merely a
@@ -791,6 +861,8 @@ function parseLine(line) {
     pattern,
     options,
     exception: isException,
+    ...(lineHost !== null && { hostLine: true }),
+    ...(lineHost !== null && HOST_LINE_UBO_TEXT.test(lineHost) && { textToUbo: true }),
   };
 }
 
@@ -2073,6 +2145,9 @@ function canonicalNetworkKey(parsed) {
     mc: o.matchCase === true,
     pop: o.popup === true,
     all: o.all === true,
+    // A bare address uBO reads as text is not the filter `||address^` to a
+    // `$badfilter`, though it compiles to the same rule (see `hostLineIn`).
+    ...(parsed.textToUbo === true && { text: true }),
   });
 }
 
@@ -2140,6 +2215,8 @@ function parseFilterList(text) {
   // the build resolves them once every list's rules are final.
   const redirectRuleCandidates = [];
   const skippedRecords = []; // [{ reason, line }]
+  // Lines that were only a host or an address, read as `||host^`.
+  let hostLines = 0;
 
   for (const line of text.split('\n')) {
     const parsed = parseLine(line);
@@ -2152,6 +2229,7 @@ function parseFilterList(text) {
 
     if (parsed.type === 'network') {
       networkRules.push(parsed);
+      if (parsed.hostLine) hostLines += 1;
     } else if (parsed.type === 'redirect-exception') {
       redirectExceptions.push({ parsed, line: line.trim() });
     } else if (parsed.type === 'redirect-rule') {
@@ -2188,6 +2266,7 @@ function parseFilterList(text) {
 
   return {
     networkRules: survivingNetworkRules,
+    hostLines,
     badfilterKeys,
     cosmeticRules,
     cosmeticExceptions,
@@ -3836,6 +3915,9 @@ async function buildFromVendoredLists(stagingDir) {
 
       const parsed = parseFilterList(text);
       log(`   Parsed ${list.id}: ${parsed.networkRules.length} network, ${parsed.cosmeticRules.length} cosmetic, ${parsed.scriptletRules.length} scriptlets, ${parsed.skippedRecords.length} skipped`);
+      if (parsed.hostLines > 0) {
+        log(`   🏷️  ${list.id}: ${parsed.hostLines} lines that are only a host or an address, read as ||host^`);
+      }
       loadedLists.push({ list, text, parsed });
     } catch (err) {
       failures.push(list.id);
@@ -4047,6 +4129,7 @@ async function buildFromVendoredLists(stagingDir) {
 
 export {
   parseLine,
+  hostLineOf,
   splitPatternAndOptions,
   estimateRegexNfaCost,
   MAX_REGEX_NFA_COST,

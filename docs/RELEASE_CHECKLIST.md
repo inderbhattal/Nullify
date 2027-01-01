@@ -145,6 +145,25 @@ pass is found before anybody opens a browser.)
       If the first entry is `false`, Chrome differs from Chromium's own
       tests: note the Chrome version. Nothing breaks, but the README and
       `scripts/build-rules.mjs` say otherwise and want correcting.
+- [ ] **A listed address is blocked as a host, and only as one.** The
+      malware list writes an address alone on a line; it compiled to text
+      looked for anywhere in a URL, and is now `||address^`. The address is
+      taken from the malware ruleset, whose rules reach a navigation (the
+      `address` above is an ad list's, and does not):
+
+      ```js
+      const listed = rules.find((r) => r.set === 'malware' && /^\|\|\d+\.\d+\.\d+\.\d+\^$/.test(r.condition.urlFilter ?? ''));
+      const addr = listed.condition.urlFilter.slice(2, -1);
+      [
+        await by(listed, `https://${addr}/`, 'main_frame'),
+        await by(listed, `https://${addr}:8443/x.exe`, 'main_frame'),              // any port
+        !(await by(listed, `https://example.org/log/${addr}.txt`, 'main_frame')),  // an address in a path is not that address
+        !(await by(listed, `https://example.org/?ip=${addr}`)),                    // nor in a query
+      ];
+      ```
+
+      A `false` in the last two is the old reading: the build that made
+      these rulesets predates the change.
 - [ ] **An excepted host stays excepted in that spelling.** Bare host
       exceptions are written as `requestDomains` rules for this reason:
 

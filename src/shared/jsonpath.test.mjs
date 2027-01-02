@@ -1,17 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import {
-  compile, compilePrunePath, compilePruner, isProtoPollutionKey, JSONPATH_LIMITS,
-} from './jsonpath.js';
+import { compile, isProtoPollutionKey, JSONPATH_LIMITS } from './jsonpath.js';
 
 /**
- * The expected values below were pinned by differentially executing uBO's own
- * `src/js/jsonpath.js` against this module: 34 expressions x 6 documents agreed
- * on both the resolved path set and the applied mutation, and 200k randomly
- * generated malformed expressions agreed on compile validity with zero throws.
- * If one of these assertions starts failing, this engine has drifted from uBO —
- * which means uBO's shipped rules no longer mean here what they mean there.
+ * What rules written for uBlock Origin rely on, as assertions: the expressions
+ * the lists ship, on request and response bodies shaped like the real ones,
+ * then each part of the language on its own. If one of these assertions starts
+ * failing, a shipped rule no longer means here what its author meant.
  */
 
 /* -------------------------------------------------------------------------- */
@@ -297,8 +293,8 @@ test('comparison operators follow uBO\'s truth table', () => {
 
 test('a comparison against a missing key is false, negated or not', () => {
   const doc = { a: { present: 'x' } };
-  // uBO short-circuits: `op !== undefined && hasOwn === false` -> no match. So a
-  // negated comparison is NOT the same as "key is absent or fails the test".
+  // A comparison on a member that does not exist does not hold, negated or
+  // not. So a negated comparison is NOT "the member is absent or fails the test".
   assert.equal(compile('.a[?.missing^="y"]').matches(doc), false);
   assert.equal(compile('.a[?!.missing^="y"]').matches(doc), false);
   // Whereas a negated *existence* predicate does match an absent key.
@@ -404,7 +400,7 @@ test('removal splices numeric array keys but deletes object keys', () => {
   assert.equal(compile('.map.b').apply(obj).changed, true);
   assert.deepEqual(obj.map, { a: 1 });
 
-  // Multiple array removals resolve back-to-front, so indices stay valid.
+  // Several elements of one array: each selected element goes, and no other.
   const many = { list: [1, 2, 3, 4] };
   assert.equal(compile('.list[*][?@>2]').ok, true);
   const p = compile('.list[0,2]');
@@ -430,7 +426,7 @@ test('= assigns, and only where the key already resolves', () => {
   const doc = { a: { b: 1 }, c: 2 };
   assert.equal(compile('.a.b=99').apply(doc).changed, true);
   assert.equal(doc.a.b, 99);
-  // uBO resolves before it writes: an absent key is not created.
+  // An absent member is not created.
   assert.equal(compile('.a.missing=99').apply(doc).changed, false);
   assert.equal(Object.hasOwn(doc.a, 'missing'), false);
 
@@ -444,7 +440,7 @@ test('+= merges shallowly by default and deeply on request', () => {
   const expr = '.ctx+={"nested":{"added":1}}';
   const shallow = { ctx: { nested: { kept: 1 }, other: 2 } };
   assert.equal(compile(expr).apply(shallow).changed, true);
-  // uBO replaces the whole subtree; `kept` is gone.
+  // A shallow merge replaces the whole subtree; `kept` is gone.
   assert.deepEqual(shallow.ctx, { nested: { added: 1 }, other: 2 });
 
   const deep = { ctx: { nested: { kept: 1 }, other: 2 } };
@@ -457,19 +453,28 @@ test('+= merges shallowly by default and deeply on request', () => {
   assert.deepEqual(fresh.ctx, { nested: { added: 1 } });
 });
 
-test('+= refuses non-object targets and non-object operands', () => {
+test('+= appends to an array, and leaves other targets and operands alone', () => {
+  // Onto an array: an object operand becomes one new element, an array
+  // operand's elements are appended one by one.
   const arr = { ctx: [1, 2] };
-  assert.equal(compile('.ctx+={"a":1}').apply(arr).changed, false);
+  assert.equal(compile('.ctx+={"a":1}').apply(arr).changed, true);
+  assert.deepEqual(arr.ctx, [1, 2, { a: 1 }]);
+  const list = { ctx: [1, 2] };
+  assert.equal(compile('.ctx+=[3,[4]]').apply(list).changed, true);
+  assert.deepEqual(list.ctx, [1, 2, 3, [4]]);
+
   const str = { ctx: 'text' };
   assert.equal(compile('.ctx+={"a":1}').apply(str).changed, false);
+  assert.equal(str.ctx, 'text');
   const obj = { ctx: {} };
   assert.equal(compile('.ctx+=[1,2]').apply(obj).changed, false);
   assert.equal(compile('.ctx+=5').apply(obj).changed, false);
+  assert.deepEqual(obj.ctx, {});
 });
 
 test('assigned and merged values are cloned, never aliased into the document', () => {
-  // uBO splices its compiled operand in by reference, so two applications share
-  // mutable state and a page script can corrupt the compiled rule. We clone.
+  // What is written is a copy: two applications share nothing, and a page
+  // script that edits one document cannot reach the next.
   const p = compile('.ctx+={"nested":{"n":1}}');
   const a = { ctx: {} };
   const b = { ctx: {} };
@@ -501,7 +506,7 @@ test('=repl() rewrites strings and ignores everything else', () => {
   assert.equal(doc.n, 7);
   assert.equal(compile('.o=repl({"regex":"x","replacement":"X"})').apply(doc).changed, false);
 
-  // `pattern` is the literal-string form; it is escaped, not compiled.
+  // `pattern` is literal text: every character stands for itself.
   const doc3 = { s: 'a.c' };
   assert.equal(compile('.s=repl({"pattern":"a.c","replacement":"X"})').apply(doc3).changed, true);
   assert.equal(doc3.s, 'X');
@@ -518,7 +523,7 @@ test('=call() invokes a method on the resolved owner and refuses globals', () =>
   p.apply(doc);
   assert.deepEqual(doc.list, [1, 2, 3]);
 
-  // No instance operand -> refused (uBO falls back to `self`; we never do).
+  // No instance -> the call is not made; there is no fallback to a global.
   const noInstance = compile('.target=call([null,"toString"])');
   assert.equal(noInstance.apply(doc).changed, false);
 
@@ -537,7 +542,7 @@ test('${now} is interpolated per apply, not baked in at compile', async () => {
   p.apply(b);
   assert.notEqual(a.t, b.t, 'each apply must read a fresh Date.now()');
   assert.equal(compile('.t="lact-${now}"').apply({ t: '' }).changed, true);
-  // Only string operands are interpolated (uBO does not walk into objects).
+  // Only a string operand is treated so; inside an object it stays as written.
   const obj = { t: {} };
   compile('.t={"v":"${now}"}').apply(obj);
   assert.equal(obj.t.v, '${now}');
@@ -601,19 +606,6 @@ test('=call() refuses proto-key method names', () => {
   const doc = { v: {} };
   assert.equal(compile('.v=call(["${val}","constructor"])').apply(doc).changed, false);
   assert.equal(compile('.v=call(["${val}","__proto__"])').apply(doc).changed, false);
-});
-
-test('the prune dialect refuses proto keys too', () => {
-  for (const bad of ['__proto__', 'a.__proto__', 'a.constructor.prototype', 'prototype.x']) {
-    const c = compilePrunePath(bad);
-    assert.equal(c.ok, false, bad);
-    assert.equal(c.error, 'proto-key', bad);
-  }
-  const doc = JSON.parse('{"a":{"__proto__":{"x":1},"safe":1}}');
-  const wildcard = compilePrunePath('a.*');
-  assert.equal(wildcard.prune(doc), true);
-  assert.deepEqual(Object.keys(doc.a).filter((k) => k !== '__proto__'), []);
-  assert.equal(({}).x, undefined);
 });
 
 /* -------------------------------------------------------------------------- */
@@ -784,104 +776,4 @@ test('the compiled surface is frozen and carries a stable contract', () => {
     assert.equal(compile(expr).action, action, expr);
   }
   assert.equal(compile('.a=nope(1)').error, 'unsupported-action');
-});
-
-/* -------------------------------------------------------------------------- */
-/* The json-prune dialect                                                      */
-/* -------------------------------------------------------------------------- */
-
-test('compilePrunePath resolves and removes uBO json-prune paths', () => {
-  const doc = () => ({
-    playerAds: [{ playerLegacyDesktopWatchAdsRenderer: {} }],
-    adPlacements: [{ adPlacementRenderer: {} }],
-    playerResponse: { adSlots: [{ id: 1 }], streamingData: { formats: [] } },
-  });
-
-  const p = compilePrunePath('playerAds');
-  assert.equal(p.ok, true);
-  const a = doc();
-  assert.equal(p.test(a), true);
-  assert.equal(p.prune(a), true);
-  assert.equal(Object.hasOwn(a, 'playerAds'), false);
-  assert.equal(p.prune(a), false, 'second prune finds nothing');
-
-  const nested = compilePrunePath('playerResponse.adSlots');
-  const b = doc();
-  assert.equal(nested.test(b), true);
-  assert.equal(nested.prune(b), true);
-  assert.equal(Object.hasOwn(b.playerResponse, 'adSlots'), false);
-  assert.equal(b.playerResponse.streamingData !== undefined, true);
-
-  assert.equal(compilePrunePath('nope.nope').test(doc()), false);
-  assert.equal(compilePrunePath('nope.nope').prune(doc()), false);
-});
-
-test('the prune dialect iterates with [], {} and *, and cuts with [-] and {-}', () => {
-  const arrayDoc = { items: [{ ad: 1, keep: 1 }, { keep: 2 }] };
-  assert.equal(compilePrunePath('items.[].ad').prune(arrayDoc), true);
-  assert.deepEqual(arrayDoc.items, [{ keep: 1 }, { keep: 2 }]);
-
-  const objDoc = { map: { a: { ad: 1 }, b: { keep: 1 } } };
-  assert.equal(compilePrunePath('map.{}.ad').prune(objDoc), true);
-  assert.deepEqual(objDoc.map, { a: {}, b: { keep: 1 } });
-
-  const starDoc = { map: { a: { ad: 1 }, b: { ad: 2 } } };
-  assert.equal(compilePrunePath('map.*.ad').prune(starDoc), true);
-  assert.deepEqual(starDoc.map, { a: {}, b: {} });
-
-  // [-] splices the whole element when the remainder resolves.
-  const spliceDoc = { items: [{ ad: 1 }, { keep: 1 }, { ad: 2 }] };
-  assert.equal(compilePrunePath('items.[-].ad').prune(spliceDoc), true);
-  assert.deepEqual(spliceDoc.items, [{ keep: 1 }]);
-
-  // {-} deletes the whole key when the remainder resolves.
-  const deleteDoc = { map: { a: { ad: 1 }, b: { keep: 1 } } };
-  assert.equal(compilePrunePath('map.{-}.ad').prune(deleteDoc), true);
-  assert.deepEqual(deleteDoc.map, { b: { keep: 1 } });
-
-  // A terminal `*` removes every own key.
-  const wipe = { map: { a: 1, b: 2 } };
-  assert.equal(compilePrunePath('map.*').prune(wipe), true);
-  assert.deepEqual(wipe.map, {});
-});
-
-test('compilePruner gates prune paths on needle paths', () => {
-  const doc = () => ({ adPlacements: [1], playerAds: [2], videoDetails: { videoId: 'x' } });
-
-  const gated = compilePruner('adPlacements playerAds', 'videoDetails.videoId');
-  assert.equal(gated.ok, true);
-  assert.deepEqual([...gated.paths], ['adPlacements', 'playerAds']);
-  assert.deepEqual([...gated.needles], ['videoDetails.videoId']);
-  const a = doc();
-  assert.equal(gated.mustProcess(a), true);
-  assert.equal(gated.prune(a), true);
-  assert.deepEqual(Object.keys(a), ['videoDetails']);
-
-  const blocked = compilePruner('adPlacements', 'videoDetails.missing');
-  const b = doc();
-  assert.equal(blocked.mustProcess(b), false);
-  assert.equal(blocked.prune(b), false);
-  assert.equal(b.adPlacements !== undefined, true);
-
-  assert.equal(compilePruner('').ok, false);
-  assert.equal(compilePruner('').error, 'no-prune-paths');
-  assert.equal(compilePruner('a..b').error, 'bad-prune-path');
-  assert.equal(compilePruner('a', '__proto__').error, 'proto-key');
-  assert.equal(Object.isFrozen(compilePruner('a')), true);
-});
-
-test('the prune dialect is bounded and total', () => {
-  const doc = { a: {} };
-  doc.a.self = doc;
-  assert.doesNotThrow(() => compilePrunePath('a.*.missing').prune(doc));
-
-  let deep = { leaf: 1 };
-  for (let i = 0; i < 40; i++) deep = { next: deep, sib: 1 };
-  const capped = compilePrunePath('next.*.leaf', { limits: { maxDepth: 3 } });
-  assert.equal(capped.prune(deep), false);
-
-  for (const doc2 of [undefined, null, 5, 'x', []]) {
-    assert.equal(compilePrunePath('a.b').prune(doc2), false);
-    assert.equal(compilePrunePath('a.b').test(doc2), false);
-  }
 });

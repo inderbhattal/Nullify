@@ -1,1298 +1,1479 @@
 /**
- * jsonpath.js — uBlock Origin's JSONPath dialect, as a standalone ESM module.
+ * jsonpath.js
  *
- * Ported from uBO's `src/js/jsonpath.js` (GPLv3, Raymond Hill) so that uBO's
- * shipped `quick-fixes.txt` / `experimental.txt` rules run against our engine
- * verbatim. The *semantics* are uBO's; the surface is ours. Divergences are
- * listed under "DELIBERATE DIVERGENCES" below — each one is either a safety
- * hardening or an additive extension, never a change to how a shipped rule
- * behaves.
+ * A path language over JSON-like documents, for the scriptlets that edit what
+ * a page parses, sends or receives. An expression from a filter list selects
+ * places in a document and says what to do there: remove them, assign to
+ * them, merge into them, rewrite a string, or call a method. The path
+ * language is uBlock Origin's, so that a rule written for uBlock Origin means
+ * here what it means there; the surface is this project's own.
  *
- * =============================================================================
- * EXPORT CONTRACT
- * =============================================================================
+ * The contract of this module is tests/jsonpath-corpus/SPEC.md, with the
+ * recorded cases beside it. The module is held to both.
  *
- * compile(expr, options?) -> CompiledPath
+ *   compile(expr, options?)   one expression, ready to use on any number of
+ *                             documents. Always a frozen object:
+ *                             { ok, error, expr, action, hasAction,
+ *                               matches(doc), evaluate(doc), apply(doc) }
+ *   isProtoPollutionKey(key)  the three member names no expression may use
+ *   JSONPATH_LIMITS           the default limits
  *
- *   Compiles one uBO JSONPath expression. Never throws. Never touches the DOM,
- *   globals, or chrome APIs.
+ * What it promises:
  *
- *   options = {
- *     v2?:        boolean  // force uBO's `v2:` mode (the `v2:` prefix does too)
- *     mergeMode?: 'shallow' | 'deep'   // `+=` semantics, default 'shallow' (uBO)
- *     allowCall?: boolean  // permit `=call([...])`, default true
- *     limits?:    Partial<typeof JSONPATH_LIMITS>
- *   }
+ *   - Nothing here throws. A malformed expression is refused with an error
+ *     code. A document that throws when it is read or written, or that takes
+ *     more work than the limits allow, fails that one call with a code, and
+ *     the compiled expression is as good for the next call as it was.
+ *   - It touches what it is handed and nothing else, and reads the clock in
+ *     one place (`${now}`).
+ *   - `__proto__`, `constructor` and `prototype` are refused as names, are
+ *     never members of a document, and are taken out of every operand: no
+ *     expression can write to, merge into or call through a prototype.
+ *   - Its cost is bounded. Looking at the members of a container is charged,
+ *     a unit a member, every time it is done, and no run looks at more
+ *     members than `maxNodes` (section "The selectors"). Two things the
+ *     units do not cover have bounds of their own: arrays that claim a
+ *     length they do not have (`admit`), and arrays written out as text
+ *     (`textOf`). What the language does with one value when it is asked
+ *     once (listing an object's names, comparing a text) is not counted.
+ *   - It runs inside pages, and a page can replace any built-in once this has
+ *     loaded. Everything called here is taken from the language while the
+ *     module is evaluated (the first section). After that no method is
+ *     looked up on a shared prototype, and no global is named but
+ *     `undefined` and `Infinity`, which nothing can replace.
+ *   - Nothing a page puts on `Object.prototype` or `Array.prototype` is run
+ *     on what the module keeps for itself, or changes a result: not under a
+ *     name, and not under an array index. A record of the module's has every
+ *     field it is ever asked for. No list of the module's is an array that
+ *     grows by assignment, which would ask the prototypes for a setter
+ *     under the new index: its lists are chains of records, typed arrays,
+ *     and arrays that have all their places from the start. And nothing is
+ *     read past its end, neither a list nor the text of an expression.
+ *     (There is one exception, and the document makes it, not the module:
+ *     the third of the places named next.)
  *
- *   CompiledPath (frozen) = {
- *     ok:        boolean   // false => the expression is malformed
- *     error:     string|null  // machine-readable code, see ERROR CODES
- *     expr:      string    // the expression as given
- *     action:    'remove'|'assign'|'merge'|'replace'|'call'|null
- *     hasAction: boolean   // false => `apply()` removes what the path resolves to
+ * Where the language itself runs something of the page's, the place says so.
+ * There are three: a getter or a proxy in the document; the method a
+ * `=call(…)` names; and a member of the document that the module goes to
+ * read or write and that is not there. A member is not there in two ways. It
+ * can be a hole in an array: an index below an array's length is an element
+ * whether or not anything was ever put there. Or the document took it away,
+ * or only claimed to have it, after it was listed: an accessor of the
+ * document deleted a member that had been listed, or shortened an array
+ * whose length had been taken, or a proxy lists a name it does not have.
+ * What is not there is read, and assigned to, as the language does it, which
+ * is through the prototypes of the container: a page that has put an
+ * accessor under that name or index there is run by it, and decides what is
+ * read or whether anything is written. It is handed the document's own
+ * container, and the value where one was to be written, and nothing the
+ * module keeps for itself. A document that JSON text can describe, which is
+ * what `JSON.parse` and a structured clone of its result give, has none of
+ * this and never gets there.
  *
- *     matches(doc) -> boolean
- *       True iff the expression resolves to at least one location in `doc`.
- *       Predicate-only expressions (`[?…]` with no trailing selector) therefore
- *       act as a boolean gate. False on any failure, budget overrun, or throw.
- *
- *     evaluate(doc) -> Array<Array<string|number>>
- *       The resolved locations, each as a key path *relative to the document*
- *       (uBO's leading `$` is stripped, so `[]` means "the document itself").
- *       Empty array on failure. Read-only view: it does not mutate `doc`.
- *
- *     apply(doc) -> { ok, changed, count, root, error }
- *       Mutates `doc` in place and returns:
- *         ok      - the operation ran to completion (no parse/budget/throw)
- *         changed - at least one location was written or removed
- *         count   - number of locations acted on
- *         root    - the resulting document. ALWAYS use this: an expression may
- *                   assign to or delete the root itself, in which case `root`
- *                   is the replacement value (or `null` after a root delete).
- *         error   - null, or an ERROR CODE
- *       With no trailing action the resolved locations are removed: array
- *       elements are spliced, object keys are deleted.
- *   }
- *
- * compilePrunePath(path, options?) -> CompiledPrunePath
- *
- *   The *other* uBO dialect: the dot-separated path language used by
- *   `json-prune` / `object-prune.fn` (uBO's `objectFindOwnerFn`). It is NOT the
- *   JSONPath dialect above — uBO keeps them separate and so do we.
- *
- *   CompiledPrunePath (frozen) = {
- *     ok, error, path,
- *     test(doc)  -> boolean   // does the path resolve? (uBO's needle check)
- *     prune(doc) -> boolean   // remove what it resolves to; true iff modified
- *   }
- *
- * compilePruner(rawPrunePaths, rawNeedlePaths?, options?) -> CompiledPruner
- *
- *   uBO's `objectPruneFn` core: space-separated prune paths, gated on
- *   space-separated needle paths that must ALL resolve first.
- *
- *   CompiledPruner (frozen) = {
- *     ok, error, paths, needles,
- *     mustProcess(doc) -> boolean   // all needles resolve
- *     prune(doc)       -> boolean   // true iff anything was removed
- *   }
- *
- * isProtoPollutionKey(key) -> boolean
- * JSONPATH_LIMITS -> frozen caps object (see BOUNDS)
- *
- * ERROR CODES (stable strings):
- *   'not-a-string' | 'empty-expression' | 'expression-too-long' |
- *   'parse-failed' | 'too-many-steps' | 'nesting-too-deep' |
- *   'proto-key' | 'bad-operand' | 'bad-regex' | 'regex-too-long' |
- *   'unsupported-action' | 'call-disabled' |
- *   'budget-exceeded' | 'apply-failed' | 'bad-prune-path' | 'no-prune-paths'
- *
- * =============================================================================
- * DIALECT (what uBO ships, and what we accept)
- * =============================================================================
- *
- *   Roots / axes
- *     $              document root (implicit when an expression starts with a
- *                    selector; `@` = current node inside a filter)
- *     .key           child
- *     ..key          recursive descent
- *     .*  / [*]      every child (array indices, or object own keys)
- *     ["a","b"]      key list; ['a'] quoted; [2] index; [-1] from the end
- *     ./re/          keys matching a regex
- *     {n};$ / {n,m};$  uBO's result-count quantifier
- *
- *   Iteration extensions (ours, see DIVERGENCES #5)
- *     []             every array element
- *     {}             every own key of a non-array object
- *     [-]            every array element; the *element* is the removal target
- *                    when the rest of the path resolves
- *     {-}            every own key; the *key* is the removal target when the
- *                    rest of the path resolves
- *
- *   Filters
- *     [?…]  [?!…]    predicate / negated predicate. The inner expression is
- *                    relative (`.key`, `..key`) or self (`@`, `@..key`).
- *
- *   Comparison operators (operand must be valid JSON, or 'single quoted')
- *     ==  !=  <  <=  >  >=       ^= (starts-with)  $= (ends-with)  *= (contains)
- *     =/pattern/  =/pattern/i    regex test against the stringified value
- *
- *   Actions (appended to the expression)
- *     (none)                     remove the resolved location
- *     =<json>                    assign
- *     +=<json object>            merge into the resolved object
- *     =repl({"regex":…,"flags":…,"replacement":…})   string replace
- *     =call([instance, method, …args])   `${obj}` `${key}` `${val}` interpolated
- *
- *   `${now}` inside a string operand is replaced with `Date.now()` at apply
- *   time (uBO replaces the first occurrence only — so do we).
- *
- * =============================================================================
- * SAFETY (non-negotiables)
- * =============================================================================
- *
- * Prototype pollution: `__proto__`, `constructor` and `prototype` are refused
- * as literal path segments at compile time ('proto-key'), skipped when a
- * wildcard/regex/`{}`/`[]` expansion produces them, refused during path
- * resolution, stripped from every parsed operand, and skipped by `+=` merge and
- * `=call` method lookup. This is strictly stricter than uBO, which has no guard
- * at all.
- *
- * Bounds: expression length, compiled step count and filter-nesting depth are
- * capped at compile time; traversal depth, visited-node count and result count
- * are capped per evaluation, with a WeakSet ancestor cycle guard (self-
- * referential documents terminate). Exceeding a runtime cap fails *closed* —
- * `apply()` returns `{ ok:false, changed:false, error:'budget-exceeded' }` and
- * mutates nothing — so a hostile payload can never leave a half-applied edit.
- *
- * Totality: nothing here throws. A malformed expression yields `ok:false` with
- * an error code; a throwing document yields `error:'apply-failed'`.
- *
- * =============================================================================
- * DELIBERATE DIVERGENCES FROM uBO
- * =============================================================================
- *
- * 1. Prototype-pollution guards (above). uBO has none.
- * 2. Bounds + cycle guard (above). uBO's descendant walk loops forever on a
- *    cyclic object and has no node budget.
- * 3. Values are deep-cloned on assign/merge. uBO splices its compiled operand
- *    *by reference* into the document, so two applications of one compiled
- *    expression share mutable state and a page can corrupt the compiled rule.
- * 4. `=call` never falls back to `self`/`globalThis` when the instance operand
- *    is absent — this module must not reach globals — and refuses non-object
- *    instances and proto-key method names. uBO does `entries[0] ?? self`.
- * 5. `[]`, `{}`, `[-]`, `{-}` are accepted as JSONPath segments. In uBO these
- *    token shapes are hard parse errors in the JSONPath dialect (they only
- *    exist in the separate `object-prune` dialect), so this is purely additive
- *    and cannot change any shipped rule.
- * 6. An unrecognised `=name(...)` action is a compile error ('unsupported-
- *    action'); uBO compiles it and then silently no-ops at apply time.
- * 7. `apply()` de-duplicates identical resolved locations before mutating. uBO
- *    can splice the same array index twice when a path resolves more than once.
- * 8. `mergeMode: 'deep'` is available as an opt-in. The default is uBO's
- *    shallow top-level key copy, because a deep merge would preserve subkeys
- *    that uBO replaces (e.g. `+={"adPlaybackContext":{…}}` against a body that
- *    already carries an `adPlaybackContext`).
- * 9. "Is it an object?" uses `typeof v === 'object' && v !== null` rather than
- *    uBO's `v instanceof Object`, so null-prototype objects are traversed
- *    instead of silently skipped. Strictly more permissive; JSON never produces
- *    them.
+ * The parts, in order: the built-ins; the reader, which turns an expression
+ * into selectors; the selectors, run over one document; the comparisons; the
+ * actions; `compile`.
  */
 
-/* eslint no-use-before-define: 0 */
+// ---------------------------------------------------------------------------
+// Built-ins, taken once
+// ---------------------------------------------------------------------------
 
-/** Keys that must never be traversed, expanded, assigned, or merged. */
+// A method is bound to `call` here, once, and is from then on a plain function
+// of its receiver: calling it looks nothing up, so a page that replaces
+// `String.prototype.slice` or `Function.prototype.call` later is neither
+// obeyed nor told.
+const uncurry = Function.prototype.bind.bind(Function.prototype.call);
+
+const reflectApply = Reflect.apply;
+const isArray = Array.isArray;
+const namesOf = Object.keys;
+const hasOwn = Object.hasOwn;
+const isEnumerable = uncurry(Object.prototype.propertyIsEnumerable);
+const create = Object.create;
+const defineProperty = Object.defineProperty;
+const freeze = Object.freeze;
+const parseJson = JSON.parse;
+const clock = Date.now;
+const NativeRegExp = RegExp;
+const NativeMap = Map;
+const NativeSet = Set;
+const NativeInt32Array = Int32Array;
+const NativeFloat64Array = Float64Array;
+const nativeExec = RegExp.prototype.exec;
+const regexpExec = uncurry(nativeExec);
+const regexpReplace = uncurry(RegExp.prototype[Symbol.replace]);
+const mapGet = uncurry(Map.prototype.get);
+const mapSet = uncurry(Map.prototype.set);
+const setHas = uncurry(Set.prototype.has);
+const setAdd = uncurry(Set.prototype.add);
+const setDelete = uncurry(Set.prototype.delete);
+const sortNumbers = uncurry(Object.getPrototypeOf(Float64Array.prototype).sort);
+const sourceOf = uncurry(Function.prototype.toString);
+const slice = uncurry(String.prototype.slice);
+const repeat = uncurry(String.prototype.repeat);
+const indexOf = uncurry(String.prototype.indexOf);
+const startsWith = uncurry(String.prototype.startsWith);
+const endsWith = uncurry(String.prototype.endsWith);
+const includes = uncurry(String.prototype.includes);
+
+// ---------------------------------------------------------------------------
+// The limits, the three keys, and what every part uses
+// ---------------------------------------------------------------------------
+
+export const JSONPATH_LIMITS = freeze({
+  maxExprLength: 4096,
+  maxSteps: 128,
+  maxFilterDepth: 16,
+  maxRegexLength: 256,
+  maxDepth: 256,
+  maxNodes: 250000,
+  maxResults: 10000,
+});
+
+/** Is this one of the three member names that lead to a prototype? */
 export function isProtoPollutionKey(key) {
   return key === '__proto__' || key === 'constructor' || key === 'prototype';
 }
 
+// Thrown, and caught before anything leaves the module: the first when an
+// expression is refused (`refuse` says why), the second when a document takes
+// the evaluation past a limit. Nothing a caller or a document throws can be
+// either of them.
+const REFUSED = freeze(create(null));
+const OVER_BUDGET = freeze(create(null));
+let refusal = '';
+
+function refuse(code) {
+  refusal = code;
+  throw REFUSED;
+}
+
+const isContainer = (value) => value !== null && typeof value === 'object';
+
 /**
- * Default caps. Every one of these is a hard stop, not a heuristic.
- * Override per-compile with `options.limits`.
+ * A setting of the caller's, if the caller made it. What an options object
+ * merely inherits is not a setting: a page can put `v2` on `Object.prototype`.
  */
-export const JSONPATH_LIMITS = Object.freeze({
-  /** Longest accepted expression, in characters. */
-  maxExprLength: 4096,
-  /** Total compiled steps, counting steps inside nested filters. */
-  maxSteps: 128,
-  /** How deeply `[?…]` filters may nest. */
-  maxFilterDepth: 16,
-  /** Longest accepted regex source, in characters. */
-  maxRegexLength: 256,
-  /** Deepest object/array nesting walked during evaluation. */
-  maxDepth: 256,
-  /** Total nodes visited per `evaluate()`/`apply()`/`prune()` call. */
-  maxNodes: 250000,
-  /** Most resolved locations one evaluation may produce. */
-  maxResults: 10000,
+const setting = (options, name) => (isContainer(options) && hasOwn(options, name) ? options[name] : undefined);
+
+/**
+ * Create a member, or overwrite one, as plain data. By definition and not by
+ * assignment: assigning a name or an index an object does not have runs
+ * whatever setter its prototypes have for it, and a description that is not
+ * bare would take `get` and `set` from `Object.prototype`.
+ */
+function put(object, name, value) {
+  const member = create(null);
+  member.value = value;
+  member.writable = true;
+  member.enumerable = true;
+  member.configurable = true;
+  defineProperty(object, name, member);
+}
+
+const ROOM = 32;
+
+/** A list with thirty-two places. */
+const room = () => [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+/**
+ * An array with `size` places, to fill and hand out. The places are there
+ * from the start, made by the language with the array: assigning to a place
+ * an array does not have yet asks its prototypes for a setter under that
+ * index, and assigning to one it has asks nobody.
+ */
+function listOf(size) {
+  if (size > ROOM) return parseJson(`[0${repeat(',0', size - 1)}]`);
+  const list = room();
+  list.length = size;
+  return list;
+}
+
+/** Take the three keys out of a parsed operand, at every depth. */
+function withoutProtoKeys(value) {
+  if (isArray(value)) {
+    for (let i = 0; i < value.length; i++) withoutProtoKeys(value[i]);
+  } else if (isContainer(value)) {
+    const names = namesOf(value);
+    for (let m = 0; m < names.length; m++) {
+      if (isProtoPollutionKey(names[m])) delete value[names[m]];
+      else withoutProtoKeys(value[names[m]]);
+    }
+  }
+  return value;
+}
+
+function jsonOperand(text, code) {
+  try {
+    return withoutProtoKeys(parseJson(text));
+  } catch {
+    return refuse(code);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// The reader: an expression becomes selectors
+// ---------------------------------------------------------------------------
+//
+// What it makes:
+//
+//   path     its first segment. Count conditions cut a path into segments,
+//            { first, last, end, fromRoot, min, max, next }: each but the
+//            last carries the bounds its selection has to meet before the
+//            next one starts again from the root.
+//   step     one selector. The steps of a segment are a chain (`next`) that
+//            ends in the segment's own END step. Every step has every field,
+//            so that none is ever looked for on a prototype:
+//              kind      ITEMS: names, indices and name patterns (a chain of
+//                        { value, next }), each selecting as it would alone
+//                        EACH: `.*` `[*]` `[]` `{}` `[-]` `{-}`
+//                        FILTER: `[?…]`, with its inner path
+//                        SELF: a lone `@` that is compared
+//                        END: nothing more to apply
+//              deep      it was written after `..`
+//              slot      where a run counts what it selects, or -1
+//              test      the comparison on a path's last selector, or null
+//              keep      false when `!` turned that comparison round
+//              absent    `!` without a comparison: select what is not there
+//
+// The reader holds its place in `at` and never reads past the end of the
+// text: an index past the end of a string is looked up on its prototypes.
+// Spaces are passed over where `skipSpaces` is called and nowhere else:
+// between selectors, around the items of a list, around a comparison, before
+// the action. A token (`[*]`, `{2,};$`, `[?!`) is written without any.
+
+const ITEMS = 0;
+const EACH = 1;
+const FILTER = 2;
+const SELF = 3;
+const END = 4;
+
+const MATCHES = '=~'; // the comparison written `=/pattern/`
+
+const peek = (reader, ahead = 0) => (reader.at + ahead < reader.text.length ? reader.text[reader.at + ahead] : '');
+const isDigit = (c) => c >= '0' && c <= '9';
+const isLower = (c) => c >= 'a' && c <= 'z';
+const isNameStart = (c) => isLower(c) || (c >= 'A' && c <= 'Z') || c === '_';
+
+function skipSpaces(reader) {
+  while (peek(reader) === ' ') reader.at += 1;
+}
+
+function expect(reader, char) {
+  if (peek(reader) !== char) refuse('parse-failed');
+  reader.at += 1;
+}
+
+/** Add to the size of the expression, which `maxSteps` bounds. */
+function weigh(reader, units) {
+  reader.size += units;
+  if (reader.size > reader.limits.maxSteps) refuse('too-many-steps');
+}
+
+const stepOf = (kind, deep, slot) => ({
+  kind, deep, slot, items: null, elements: false, members: false, mark: false, path: null, test: null, keep: true, absent: false, next: null,
 });
 
-/* -------------------------------------------------------------------------- */
-/* Step kinds (uBO's #ROOT/#CURRENT/#CHILDREN/#DESCENDANTS/#QUANTIFIER)        */
-/* -------------------------------------------------------------------------- */
-
-const MV_UNDEFINED = 0;
-const MV_ROOT = 1;
-const MV_CURRENT = 2;
-const MV_CHILDREN = 3;
-const MV_DESCENDANTS = 4;
-const MV_QUANTIFIER = 5;
-
-// Wildcard keys are sentinels rather than strings so that a quoted literal key
-// (e.g. `["[]"]`) can never be mistaken for an iteration segment.
-const ITER_ARRAY = Symbol('[]');
-const ITER_OBJECT = Symbol('{}');
-const ITER_ARRAY_CUT = Symbol('[-]');
-const ITER_OBJECT_CUT = Symbol('{-}');
-
-const RE_UNQUOTED_IDENTIFIER = /^[A-Za-z_][\w]*|^\*/;
-const RE_EXPR = /^\s*([!=^$*]=|[<>]=?)\s*(.+?)\]/;
-const RE_INDICE = /^-?\d+/;
-const RE_RVAL = /^=([a-z]+)\((.+)\)$/;
-const RE_QUANTIFIER = /^\{(\d+|\d+,\d+|\d+,|,\d+)\};\$/;
-const RE_REGEX_FLAGS = /^[i]/;
-
-const CHAR_QUOTE_D = 0x22;
-const CHAR_QUOTE_S = 0x27;
-const CHAR_ROOT = 0x24;
-const CHAR_AT = 0x40;
-const CHAR_BANG = 0x21;
-const CHAR_COMMA = 0x2C;
-const CHAR_MINUS = 0x2D;
-const CHAR_DOT = 0x2E;
-const CHAR_SLASH = 0x2F;
-const CHAR_ZERO = 0x30;
-const CHAR_NINE = 0x39;
-const CHAR_SEMI = 0x3B;
-const CHAR_LBRACKET = 0x5B;
-const CHAR_RBRACKET = 0x5D;
-const CHAR_BACKSLASH = 0x5C;
-const CHAR_LBRACE = 0x7B;
-const CHAR_SPACE = 0x20;
-
-function isObjectLike(v) {
-  return v !== null && typeof v === 'object';
-}
-
-/* -------------------------------------------------------------------------- */
-/* Parser                                                                     */
-/* -------------------------------------------------------------------------- */
-
 /**
- * Parser state shared across the recursive descent: budget counters plus the
- * first error code seen, so a failure reports *why* rather than just "invalid".
+ * A selector. `several` says it can select more than one location for each
+ * one it is applied to, as can anything after `..`. Only such a step needs a
+ * place where a run counts what it selects: one that selects at most one
+ * cannot select more than the step before it did. (With no results allowed
+ * at all, every step is counted.)
  */
-function newParseContext(query, v2, limits) {
-  return { query, v2, limits, steps: 0, depth: 0, error: null };
+function newStep(reader, kind, deep, several) {
+  let slot = -1;
+  if (several || deep || reader.limits.maxResults === 0) {
+    slot = reader.slots;
+    reader.slots += 1;
+  }
+  if (deep) reader.searches = true;
+  return stepOf(kind, deep, slot);
 }
 
-function fail(ctx, code) {
-  if (ctx.error === null) ctx.error = code;
-  return undefined;
+function itemsStep(reader, deep, items) {
+  const step = newStep(reader, ITEMS, deep, items.next !== null || typeof items.value === 'object');
+  step.items = items;
+  return step;
 }
 
-function countStep(ctx, n = 1) {
-  ctx.steps += n;
-  if (ctx.steps > ctx.limits.maxSteps) return fail(ctx, 'too-many-steps') ?? false;
-  return true;
+function eachStep(reader, deep, elements, members, mark) {
+  const step = newStep(reader, EACH, deep, true);
+  step.elements = elements;
+  step.members = members;
+  step.mark = mark;
+  return step;
+}
+
+function newSegment(fromRoot) {
+  const end = stepOf(END, false, -1);
+  return { first: end, last: null, end, fromRoot, min: 0, max: Infinity, next: null };
+}
+
+function append(segment, step) {
+  step.next = segment.end;
+  if (segment.last === null) segment.first = step;
+  else segment.last.next = step;
+  segment.last = step;
+}
+
+function lastSegment(path) {
+  let segment = path;
+  while (segment.next !== null) segment = segment.next;
+  return segment;
+}
+
+function allowedName(name) {
+  return isProtoPollutionKey(name) ? refuse('proto-key') : name;
+}
+
+function readBareName(reader) {
+  const text = reader.text;
+  const from = reader.at;
+  let at = from;
+  if (!isNameStart(peek(reader))) refuse('parse-failed');
+  do at += 1; while (at < text.length && (isNameStart(text[at]) || isDigit(text[at])));
+  reader.at = at;
+  return allowedName(slice(text, from, at));
 }
 
 /**
- * uBO's `#compile`: consume a (sub)expression starting at `i`, returning the
- * step list and the index where parsing stopped. `undefined` on failure.
+ * A quoted text, the reader on its opening quote. A backslash before the
+ * enclosing quote gives the quote; every other backslash stands for itself.
  */
-function parseExpression(ctx, i) {
-  const { query } = ctx;
-  if (query.length === 0) return fail(ctx, 'empty-expression');
-  if (ctx.depth > ctx.limits.maxFilterDepth) return fail(ctx, 'nesting-too-deep');
-
-  const steps = [];
-  let c = query.charCodeAt(i);
-  if (c === CHAR_ROOT) {
-    steps.push({ mv: MV_ROOT });
-    i += 1;
-  } else if (c === CHAR_AT) {
-    steps.push({ mv: MV_CURRENT });
-    i += 1;
-  } else {
-    steps.push({ mv: i === 0 ? MV_ROOT : MV_CURRENT });
-  }
-  if (countStep(ctx) === false) return undefined;
-
-  let mv = MV_UNDEFINED;
-  for (;;) {
-    if (i === query.length) break;
-    c = query.charCodeAt(i);
-    if (c === CHAR_SPACE) { i += 1; continue; }
-
-    // Dot accessor syntax.
-    if (c === CHAR_DOT) {
-      if (mv !== MV_UNDEFINED) return fail(ctx, 'parse-failed');
-      if (query.startsWith('..', i)) {
-        mv = MV_DESCENDANTS;
-        i += 2;
-      } else {
-        mv = MV_CHILDREN;
-        i += 1;
-      }
-      continue;
+function readQuoted(reader) {
+  const text = reader.text;
+  const quote = text[reader.at];
+  let value = '';
+  for (let i = reader.at + 1; i < text.length; i++) {
+    const c = text[i];
+    if (c === quote) {
+      reader.at = i + 1;
+      return value;
     }
-
-    // `;$` — uBO's shorthand for the `{1,};$` quantifier.
-    if (c === CHAR_SEMI) {
-      if (query.startsWith(';$', i) === false) return fail(ctx, 'parse-failed');
-      steps.push({ mv: MV_QUANTIFIER, min: 1, max: 1e6 }, { mv: MV_ROOT });
-      if (countStep(ctx, 2) === false) return undefined;
-      i += 2;
-      mv = MV_UNDEFINED;
-      continue;
-    }
-
-    if (c === CHAR_LBRACE) {
-      // Our `{}` / `{-}` iteration extension shadows nothing: neither shape is
-      // a legal quantifier, so uBO would reject both outright.
-      const braced = query.startsWith('{}', i) ? ITER_OBJECT
-        : query.startsWith('{-}', i) ? ITER_OBJECT_CUT
-          : undefined;
-      if (braced !== undefined) {
-        if (mv === MV_CHILDREN) return fail(ctx, 'parse-failed');
-        steps.push({ mv: mv || MV_CHILDREN, k: braced, cut: braced === ITER_OBJECT_CUT });
-        if (countStep(ctx) === false) return undefined;
-        i += braced === ITER_OBJECT_CUT ? 3 : 2;
-        mv = MV_UNDEFINED;
-        continue;
-      }
-      const match = RE_QUANTIFIER.exec(query.slice(i));
-      if (match === null) return fail(ctx, 'parse-failed');
-      const comma = match[1].indexOf(',');
-      let min;
-      let max;
-      if (comma === -1) {
-        min = parseInt(match[1], 10);
-        max = min;
-      } else {
-        min = parseInt(match[1].slice(0, comma), 10) || 0;
-        max = parseInt(match[1].slice(comma + 1), 10) || 1e6;
-      }
-      steps.push({ mv: MV_QUANTIFIER, min, max }, { mv: MV_ROOT });
-      if (countStep(ctx, 2) === false) return undefined;
-      i += match[0].length;
-      mv = MV_UNDEFINED;
-      continue;
-    }
-
-    if (c !== CHAR_LBRACKET) {
-      if (mv === MV_UNDEFINED) {
-        // No axis pending: whatever follows must be a comparison operator
-        // attached to the step we just emitted (`.a=="x"`). Anything else ends
-        // the path and is handed back to the caller as trailing text.
-        const step = steps[steps.length - 1];
-        if (step === undefined) return fail(ctx, 'parse-failed');
-        const j = parseComparison(ctx, step, i);
-        if (j) i = j;
-        break;
-      }
-      const r = consumeUnquotedIdentifier(ctx, i);
-      if (r === undefined) return undefined;
-      if (typeof r.s === 'string' && isProtoPollutionKey(r.s)) return fail(ctx, 'proto-key');
-      steps.push({ mv, k: r.s });
-      if (countStep(ctx) === false) return undefined;
-      i = r.i;
-      mv = MV_UNDEFINED;
-      continue;
-    }
-
-    // Bracket accessor syntax.
-    if (mv === MV_CHILDREN) return fail(ctx, 'parse-failed');
-
-    if (query.startsWith('[?', i)) {
-      const not = query.charCodeAt(i + 2) === CHAR_BANG ? 1 : 0;
-      ctx.depth += 1;
-      const r = parseExpression(ctx, i + 2 + not);
-      ctx.depth -= 1;
-      if (r === undefined) return undefined;
-      if (query.startsWith(']', r.i) === false) return fail(ctx, 'parse-failed');
-      if (not) r.steps[r.steps.length - 1].not = true;
-      steps.push({ mv: mv || MV_CHILDREN, steps: r.steps });
-      if (countStep(ctx) === false) return undefined;
-      i = r.i + 1;
-      mv = MV_UNDEFINED;
-      continue;
-    }
-
-    if (query.startsWith('[*]', i)) {
-      steps.push({ mv: mv || MV_CHILDREN, k: '*' });
-      if (countStep(ctx) === false) return undefined;
-      i += 3;
-      mv = MV_UNDEFINED;
-      continue;
-    }
-
-    // `[]` / `[-]` array iteration (extension — both are parse errors in uBO).
-    const bracketed = query.startsWith('[]', i) ? ITER_ARRAY
-      : query.startsWith('[-]', i) ? ITER_ARRAY_CUT
-        : undefined;
-    if (bracketed !== undefined) {
-      steps.push({ mv: mv || MV_CHILDREN, k: bracketed, cut: bracketed === ITER_ARRAY_CUT });
-      if (countStep(ctx) === false) return undefined;
-      i += bracketed === ITER_ARRAY_CUT ? 3 : 2;
-      mv = MV_UNDEFINED;
-      continue;
-    }
-
-    const r = consumeIdentifier(ctx, i + 1);
-    if (r === undefined) return undefined;
-    if (hasProtoKey(r.s)) return fail(ctx, 'proto-key');
-    steps.push({ mv: mv || MV_CHILDREN, k: r.s });
-    if (countStep(ctx) === false) return undefined;
-    i = r.i + 1;
-    mv = MV_UNDEFINED;
-  }
-
-  if (steps.length === 0) return fail(ctx, 'parse-failed');
-  if (mv !== MV_UNDEFINED) return fail(ctx, 'parse-failed');
-  return { steps, i };
-}
-
-function hasProtoKey(k) {
-  if (typeof k === 'string') return isProtoPollutionKey(k);
-  if (Array.isArray(k)) return k.some((a) => typeof a === 'string' && isProtoPollutionKey(a));
-  return false;
-}
-
-/** uBO's `#consumeIdentifier`: the inside of `[...]`. */
-function consumeIdentifier(ctx, i) {
-  const { query } = ctx;
-  const keys = [];
-  let needIdentifier = true;
-  while (i < query.length) {
-    const c0 = query.charCodeAt(i);
-    if (c0 === CHAR_RBRACKET) break;
-    if (c0 === CHAR_SPACE) { i += 1; continue; }
-    if (c0 === CHAR_COMMA) {
-      if (needIdentifier) return fail(ctx, 'parse-failed');
+    if (c === '\\' && i + 1 < text.length && text[i + 1] === quote) {
+      value += quote;
       i += 1;
-      needIdentifier = true;
-      continue;
+    } else {
+      value += c;
     }
-    if (c0 === CHAR_QUOTE_D || c0 === CHAR_QUOTE_S) {
-      const r = untilChar(query, c0, i + 1);
-      if (r === undefined) return fail(ctx, 'parse-failed');
-      keys.push(r.s);
-      i = r.i;
-      needIdentifier = false;
-      continue;
-    }
-    if (c0 === CHAR_MINUS || (c0 >= CHAR_ZERO && c0 <= CHAR_NINE)) {
-      const match = RE_INDICE.exec(query.slice(i));
-      if (match === null) return fail(ctx, 'parse-failed');
-      keys.push(parseInt(query.slice(i), 10));
-      i += match[0].length;
-      needIdentifier = false;
-      continue;
-    }
-    if (ctx.v2) return fail(ctx, 'parse-failed');
-    const r = consumeUnquotedIdentifier(ctx, i);
-    if (r === undefined) return undefined;
-    keys.push(r.s);
-    i = r.i;
-    needIdentifier = false;
   }
-  if (needIdentifier) return fail(ctx, 'parse-failed');
-  return { s: keys.length === 1 ? keys[0] : keys, i };
+  return refuse('parse-failed');
 }
 
-/** uBO's `#consumeUnquotedIdentifier`: a bare key, `*`, or a `/regex/`. */
-function consumeUnquotedIdentifier(ctx, i) {
-  const { query } = ctx;
-  if (query.charCodeAt(i) === CHAR_SLASH) {
-    const r = untilChar(query, CHAR_SLASH, i + 1);
-    if (r === undefined) return fail(ctx, 'parse-failed');
-    const re = buildRegex(ctx, r.s, undefined);
-    if (re === undefined) return undefined;
-    return { s: re, i: r.i };
+/** The digits here as a number, or -1 where there is none. */
+function readDigits(reader) {
+  if (!isDigit(peek(reader))) return -1;
+  let n = 0;
+  while (isDigit(peek(reader))) {
+    n = n * 10 + +peek(reader);
+    reader.at += 1;
   }
-  const match = RE_UNQUOTED_IDENTIFIER.exec(query.slice(i));
-  if (match === null) return fail(ctx, 'parse-failed');
-  return { s: match[0], i: i + match[0].length };
-}
-
-function buildRegex(ctx, source, flags) {
-  if (source.length > ctx.limits.maxRegexLength) return fail(ctx, 'regex-too-long');
-  try {
-    return new RegExp(source, flags);
-  } catch {
-    return fail(ctx, 'bad-regex');
-  }
-}
-
-/** uBO's `#untilChar`: read to the next unescaped `targetCharCode`. */
-function untilChar(query, targetCharCode, i) {
-  const len = query.length;
-  const parts = [];
-  let beg = i;
-  let end = i;
-  for (;;) {
-    if (end === len) return undefined;
-    const c = query.charCodeAt(end);
-    if (c === targetCharCode) {
-      parts.push(query.slice(beg, end));
-      end += 1;
-      break;
-    }
-    if (c === CHAR_BACKSLASH && (end + 1) < len) {
-      if (query.charCodeAt(end + 1) === targetCharCode) {
-        parts.push(query.slice(beg, end));
-        end += 1;
-        beg = end;
-      }
-    }
-    end += 1;
-  }
-  return { s: parts.join(''), i: end };
+  return n;
 }
 
 /**
- * uBO's `#compileExpr`: attach a comparison operator to `step`. Returns the new
- * index, or `undefined` when the text is not a comparison — which is *not* an
- * error: it just means the path ended and the rest is a trailing action.
+ * The pattern of a `/…/` whose opening slash is at `from`, the reader moved
+ * past its closing slash; or null, the reader where it was, when nothing
+ * closes it. A backslash takes the next character with it, whatever it is,
+ * and `\/` comes out as the slash it stands for.
  */
-function parseComparison(ctx, step, i) {
-  const { query } = ctx;
-  if (query.startsWith('=/', i)) {
-    const r = untilChar(query, CHAR_SLASH, i + 2);
-    if (r === undefined) return i;
-    const match = RE_REGEX_FLAGS.exec(query.slice(r.i));
-    const re = buildRegex(ctx, r.s, (match && match[0]) || undefined);
-    if (re === undefined) return undefined;
-    step.rval = re;
-    step.op = 're';
-    return match ? r.i + match[0].length : r.i;
-  }
-  const match = RE_EXPR.exec(query.slice(i));
-  if (match === null) return undefined;
-  const op = match[1];
-  const rval = match[2];
-  if (rval.charCodeAt(0) === CHAR_QUOTE_S) {
-    const r = untilChar(rval, CHAR_QUOTE_S, 1);
-    if (r === undefined) return undefined;
-    step.rval = r.s;
-    step.op = op;
-  } else {
-    let parsed;
-    try {
-      parsed = JSON.parse(rval);
-    } catch {
-      return undefined;
+function readPattern(reader, from) {
+  const text = reader.text;
+  let pattern = '';
+  for (let i = from + 1; i < text.length; i++) {
+    const c = text[i];
+    if (c === '/') {
+      reader.at = i + 1;
+      return pattern;
     }
-    step.rval = sanitizeValue(parsed, 0);
-    step.op = op;
-  }
-  return i + match[0].length - 1;
-}
-
-/* -------------------------------------------------------------------------- */
-/* Operand hygiene                                                            */
-/* -------------------------------------------------------------------------- */
-
-/**
- * Strip proto-pollution keys out of a parsed JSON operand, recursively.
- * `JSON.parse('{"__proto__":{…}}')` yields a real own `__proto__` property; if
- * that operand were later merged into a document it would poison the chain.
- */
-function sanitizeValue(v, depth) {
-  if (depth > 64 || !isObjectLike(v)) return v;
-  if (Array.isArray(v)) {
-    for (let i = 0; i < v.length; i++) v[i] = sanitizeValue(v[i], depth + 1);
-    return v;
-  }
-  for (const k of Object.keys(v)) {
-    if (isProtoPollutionKey(k)) {
-      delete v[k];
-      continue;
+    if (c === '\\' && i + 1 < text.length) {
+      i += 1;
+      pattern += text[i] === '/' ? '/' : c + text[i];
+    } else {
+      pattern += c;
     }
-    v[k] = sanitizeValue(v[k], depth + 1);
-  }
-  return v;
-}
-
-/** Deep clone a JSON value, so applying a compiled rule never aliases it. */
-function cloneValue(v, depth) {
-  if (depth > 64 || !isObjectLike(v)) return v;
-  if (Array.isArray(v)) return v.map((e) => cloneValue(e, depth + 1));
-  const out = {};
-  for (const k of Object.keys(v)) {
-    if (isProtoPollutionKey(k)) continue;
-    out[k] = cloneValue(v[k], depth + 1);
-  }
-  return out;
-}
-
-/* -------------------------------------------------------------------------- */
-/* Traversal                                                                  */
-/* -------------------------------------------------------------------------- */
-
-function newRunState(limits) {
-  return { nodes: 0, overflow: false, limits };
-}
-
-/**
- * uBO's `#getDescendants`, as a generator with a node budget, a depth cap and a
- * WeakSet ancestor cycle guard. Yields `{ obj, key, path }` in pre-order; `path`
- * is the live working array and MUST be copied by the consumer before yielding
- * control back.
- */
-function* walk(state, value, recursive) {
-  yield* walkInner(state, value, recursive, [], new WeakSet(), 0);
-}
-
-function* walkInner(state, value, recursive, path, seen, depth) {
-  if (!isObjectLike(value)) return;
-  if (depth > state.limits.maxDepth) {
-    state.overflow = true;
-    return;
-  }
-  if (seen.has(value)) return; // cycle: this node is already an ancestor
-  const keys = Array.isArray(value) ? value.keys() : Object.keys(value).values();
-  seen.add(value);
-  try {
-    for (const key of keys) {
-      if (typeof key === 'string' && isProtoPollutionKey(key)) continue;
-      state.nodes += 1;
-      if (state.nodes > state.limits.maxNodes) {
-        state.overflow = true;
-        return;
-      }
-      path.push(key);
-      yield { obj: value, key, path };
-      if (recursive) {
-        yield* walkInner(state, value[key], recursive, path, seen, depth + 1);
-      }
-      path.pop();
-    }
-  } finally {
-    seen.delete(value);
-  }
-}
-
-/** uBO's `#expandKey`. Returns an iterable of keys, or `undefined`. */
-function expandKey(owner, k) {
-  if (!isObjectLike(owner)) return undefined;
-  if (Array.isArray(k)) {
-    const out = [];
-    for (const a of k) {
-      const iter = expandKey(owner, a);
-      if (iter === undefined) continue;
-      out.push(...iter);
-    }
-    return out;
-  }
-  if (typeof k === 'number') {
-    if (Array.isArray(owner) === false) return undefined;
-    return [k >= 0 ? k : owner.length + k];
-  }
-  if (typeof k === 'symbol') {
-    if (k === ITER_ARRAY || k === ITER_ARRAY_CUT) {
-      return Array.isArray(owner) ? [...owner.keys()] : undefined;
-    }
-    if (Array.isArray(owner)) return undefined;
-    return ownKeys(owner);
-  }
-  if (k === '*') {
-    if (Array.isArray(owner)) return [...owner.keys()];
-    return ownKeys(owner);
-  }
-  if (k instanceof RegExp) {
-    const out = [];
-    for (const key of ownKeys(owner)) {
-      if (k.test(key) === false) continue;
-      out.push(key);
-    }
-    return out;
-  }
-  if (isProtoPollutionKey(k)) return [];
-  return [k];
-}
-
-function ownKeys(owner) {
-  return Object.keys(owner).filter((k) => isProtoPollutionKey(k) === false);
-}
-
-/** uBO's `#resolvePath`, with a proto guard on every hop. */
-function resolvePath(root, p) {
-  if (p.length === 0) return { value: root };
-  const n = p.length - 1;
-  let obj = root;
-  for (let i = 0; i < n; i++) {
-    const seg = p[i];
-    if (typeof seg === 'string' && isProtoPollutionKey(seg)) return {};
-    obj = obj[seg];
-    if (isObjectLike(obj) === false) return {};
-  }
-  const key = p[n];
-  if (typeof key === 'string' && isProtoPollutionKey(key)) return {};
-  return { obj, key, value: obj[key] };
-}
-
-/** uBO's `#evaluateExpr`: the operator truth table. */
-function evaluateExpr(step, owner, k) {
-  if (owner === undefined || owner === null) return undefined;
-  if (typeof k === 'string' && isProtoPollutionKey(k)) return undefined;
-  const hasOwn = owner[k] !== undefined || Object.hasOwn(owner, k);
-  if (step.op !== undefined && hasOwn === false) return undefined;
-  const target = step.not !== true;
-  const v = owner[k];
-  switch (step.op) {
-    case '==': return (v === step.rval) === target;
-    case '!=': return (v !== step.rval) === target;
-    case '<': return (v < step.rval) === target;
-    case '<=': return (v <= step.rval) === target;
-    case '>': return (v > step.rval) === target;
-    case '>=': return (v >= step.rval) === target;
-    case '^=': return `${v}`.startsWith(step.rval) === target;
-    case '$=': return `${v}`.endsWith(step.rval) === target;
-    case '*=': return `${v}`.includes(step.rval) === target;
-    case 're': return step.rval.test(`${v}`);
-    default: break;
-  }
-  return hasOwn === target;
-}
-
-/* -------------------------------------------------------------------------- */
-/* Evaluation                                                                 */
-/* -------------------------------------------------------------------------- */
-
-// A resolved location: `p` is the key path (leading '$' for the document root),
-// `cut` is the length of the prefix that a `[-]`/`{-}` segment nominated as the
-// removal target, or -1 when there is none.
-function entry(p, cut) {
-  return { p, cut };
-}
-
-function evaluateSteps(ctx, steps, pathin) {
-  let resultset = [];
-  if (Array.isArray(steps) === false) return resultset;
-  for (const step of steps) {
-    if (ctx.state.overflow) return [];
-    switch (step.mv) {
-      case MV_ROOT:
-        resultset = [entry(['$'], -1)];
-        break;
-      case MV_CURRENT: {
-        if (step.op) {
-          const { obj, key } = resolvePath(ctx.root, pathin.p);
-          if (obj === undefined) return [];
-          if (evaluateExpr(step, obj, key) !== true) break;
-        }
-        resultset = [pathin];
-        break;
-      }
-      case MV_CHILDREN:
-      case MV_DESCENDANTS: {
-        if (resultset.length === 0) break;
-        resultset = getMatches(ctx, resultset, step);
-        break;
-      }
-      case MV_QUANTIFIER: {
-        const { length } = resultset;
-        if (length < step.min || length > step.max) return [];
-        resultset = [];
-        break;
-      }
-      default:
-        break;
-    }
-  }
-  return resultset;
-}
-
-function pushResult(ctx, out, pathin, mid, k, step) {
-  if (out.length >= ctx.state.limits.maxResults) {
-    ctx.state.overflow = true;
-    return;
-  }
-  const p = mid.length !== 0 ? [...pathin.p, ...mid, k] : [...pathin.p, k];
-  let cut = pathin.cut;
-  if (step.cut === true && cut < 0) cut = p.length;
-  out.push(entry(p, cut));
-}
-
-/** uBO's `#getMatches`. */
-function getMatches(ctx, listin, step) {
-  const listout = [];
-  for (const pathin of listin) {
-    if (ctx.state.overflow) break;
-    const { value: owner } = resolvePath(ctx.root, pathin.p);
-    if (owner === undefined) continue;
-    if (step.steps) {
-      getMatchesFromExpr(ctx, pathin, step, owner, listout);
-      continue;
-    }
-    const iter = expandKey(owner, step.k);
-    if (iter) {
-      for (const k of iter) {
-        if (evaluateExpr(step, owner, k) !== true) continue;
-        pushResult(ctx, listout, pathin, [], k, step);
-      }
-    }
-    if (step.mv !== MV_DESCENDANTS) continue;
-    for (const { obj, key, path } of walk(ctx.state, owner, true)) {
-      const child = obj[key];
-      const iter2 = expandKey(child, step.k);
-      if (iter2 === undefined) continue;
-      for (const k of iter2) {
-        if (evaluateExpr(step, child, k) !== true) continue;
-        pushResult(ctx, listout, pathin, path, k, step);
-      }
-      if (ctx.state.overflow) break;
-    }
-  }
-  return listout;
-}
-
-/** uBO's `#getMatchesFromExpr` — the `[?…]` filter gate. */
-function getMatchesFromExpr(ctx, pathin, step, owner, out) {
-  const recursive = step.mv === MV_DESCENDANTS;
-  const v2 = ctx.v2 || recursive || Array.isArray(owner);
-  for (const { path } of walk(ctx.state, owner, recursive)) {
-    const q = v2 ? entry([...pathin.p, ...path], pathin.cut) : pathin;
-    const r = evaluateSteps(ctx, step.steps, q);
-    if (r.length === 0) continue;
-    if (out.length >= ctx.state.limits.maxResults) {
-      ctx.state.overflow = true;
-      return;
-    }
-    out.push(q);
-    if (v2 === false) break;
-  }
-}
-
-/* -------------------------------------------------------------------------- */
-/* Actions                                                                    */
-/* -------------------------------------------------------------------------- */
-
-function interpolate(rval) {
-  if (typeof rval !== 'string') return rval;
-  return rval.replace('${now}', `${Date.now()}`);
-}
-
-function mergeInto(lval, rval, deep, depth) {
-  for (const k of Object.keys(rval)) {
-    if (isProtoPollutionKey(k)) continue;
-    const incoming = rval[k];
-    if (
-      deep && depth < 64 &&
-      isObjectLike(incoming) && Array.isArray(incoming) === false &&
-      isObjectLike(lval[k]) && Array.isArray(lval[k]) === false
-    ) {
-      mergeInto(lval[k], incoming, deep, depth + 1);
-      continue;
-    }
-    lval[k] = cloneValue(incoming, 0);
-  }
-}
-
-/**
- * uBO's `#modifyVal`. Returns true when the document was actually changed —
- * uBO returns nothing, but callers need to know whether to re-serialize.
- */
-function modifyVal(compiled, options, obj, key) {
-  const { modify } = compiled;
-  const rval = interpolate(compiled.rval);
-  switch (modify) {
-    case undefined:
-      obj[key] = cloneValue(rval, 0);
-      return true;
-    case '+': {
-      if (isObjectLike(rval) === false || Array.isArray(rval)) return false;
-      const lval = obj[key];
-      if (isObjectLike(lval) === false) return false;
-      if (Array.isArray(lval)) return false;
-      mergeInto(lval, rval, options.mergeMode === 'deep', 0);
-      return true;
-    }
-    case 'call': {
-      if (options.allowCall === false) return false;
-      if (Array.isArray(rval) === false) return false;
-      const args = rval.slice();
-      if (args.length < 2) return false;
-      for (let i = 0; i < args.length; i++) {
-        if (args[i] === '${obj}') args[i] = obj;
-        else if (args[i] === '${key}') args[i] = key;
-        else if (args[i] === '${val}') args[i] = obj[key];
-      }
-      const instance = args[0];
-      const method = args[1];
-      // Divergence #4: no `?? self` fallback — this module never reaches globals.
-      if (isObjectLike(instance) === false && typeof instance !== 'function') return false;
-      if (typeof method !== 'string' || isProtoPollutionKey(method)) return false;
-      const fn = instance[method];
-      if (typeof fn !== 'function') return false;
-      fn.apply(instance, args.slice(2));
-      return true;
-    }
-    case 'repl': {
-      const lval = obj[key];
-      if (typeof lval !== 'string') return false;
-      if (compiled.re === undefined) {
-        compiled.re = null;
-        try {
-          compiled.re = rval.regex !== undefined
-            ? new RegExp(rval.regex, rval.flags)
-            : new RegExp(String(rval.pattern).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
-        } catch { /* leave null: the operand is not a usable pattern */ }
-      }
-      if (compiled.re === null) return false;
-      const next = lval.replace(compiled.re, rval.replacement);
-      if (next === lval) return false;
-      obj[key] = next;
-      return true;
-    }
-    default:
-      return false;
-  }
-}
-
-/* -------------------------------------------------------------------------- */
-/* Public: compile()                                                          */
-/* -------------------------------------------------------------------------- */
-
-const ACTION_BY_MODIFY = {
-  undefined: 'assign',
-  '+': 'merge',
-  repl: 'replace',
-  call: 'call',
-};
-
-function invalid(expr, error) {
-  return Object.freeze({
-    ok: false,
-    error,
-    expr: typeof expr === 'string' ? expr : '',
-    action: null,
-    hasAction: false,
-    matches: () => false,
-    evaluate: () => [],
-    apply: (doc) => ({ ok: false, changed: false, count: 0, root: doc, error }),
-  });
-}
-
-/**
- * Compile a uBO JSONPath expression. Never throws.
- *
- * @param {string} expr
- * @param {{v2?:boolean, mergeMode?:'shallow'|'deep', allowCall?:boolean,
- *          limits?:object}} [options]
- * @returns {Readonly<object>} CompiledPath — see the module header.
- */
-export function compile(expr, options = {}) {
-  if (typeof expr !== 'string') return invalid(expr, 'not-a-string');
-  const limits = { ...JSONPATH_LIMITS, ...(options.limits || {}) };
-  const opts = {
-    mergeMode: options.mergeMode === 'deep' ? 'deep' : 'shallow',
-    allowCall: options.allowCall !== false,
-  };
-  if (expr.length === 0) return invalid(expr, 'empty-expression');
-  if (expr.length > limits.maxExprLength) return invalid(expr, 'expression-too-long');
-
-  let compiled;
-  try {
-    compiled = compileQuery(expr, options, limits, opts);
-  } catch {
-    return invalid(expr, 'parse-failed');
-  }
-  if (compiled.error !== null) return invalid(expr, compiled.error);
-
-  const run = (doc) => {
-    const root = { $: doc };
-    const state = newRunState(limits);
-    const ctx = { root, state, v2: compiled.v2 };
-    const paths = evaluateSteps(ctx, compiled.steps, entry([], -1));
-    if (state.overflow) return { overflow: true, paths: [], root };
-    return { overflow: false, paths, root };
-  };
-
-  const api = {
-    ok: true,
-    error: null,
-    expr,
-    action: compiled.rval === undefined ? 'remove' : ACTION_BY_MODIFY[String(compiled.modify)],
-    hasAction: compiled.rval !== undefined,
-
-    evaluate(doc) {
-      try {
-        const { overflow, paths } = run(doc);
-        if (overflow) return [];
-        // Strip uBO's leading '$' so callers see document-relative paths.
-        return paths.map((e) => e.p.slice(1));
-      } catch {
-        return [];
-      }
-    },
-
-    matches(doc) {
-      try {
-        const { overflow, paths } = run(doc);
-        return overflow === false && paths.length !== 0;
-      } catch {
-        return false;
-      }
-    },
-
-    apply(doc) {
-      try {
-        const { overflow, paths, root } = run(doc);
-        if (overflow) {
-          return { ok: false, changed: false, count: 0, root: doc, error: 'budget-exceeded' };
-        }
-        if (paths.length === 0) {
-          return { ok: true, changed: false, count: 0, root: doc, error: null };
-        }
-        // Divergence #7: collapse duplicate targets so one array index is never
-        // spliced twice. Discovery order is preserved and we mutate back-to-
-        // front, which keeps sibling indices valid across splices.
-        const seen = new Set();
-        const targets = [];
-        for (const e of paths) {
-          const p = (e.cut >= 0 && compiled.rval === undefined) ? e.p.slice(0, e.cut) : e.p;
-          if (p.length === 0) continue;
-          const id = p.join(' ');
-          if (seen.has(id)) continue;
-          seen.add(id);
-          targets.push(p);
-        }
-        let changed = false;
-        let count = 0;
-        let i = targets.length;
-        while (i--) {
-          const { obj, key } = resolvePath(root, targets[i]);
-          if (obj === undefined) continue;
-          if (compiled.rval !== undefined) {
-            if (modifyVal(compiled, opts, obj, key)) {
-              changed = true;
-              count += 1;
-            }
-          } else if (Array.isArray(obj) && typeof key === 'number') {
-            if (key >= 0 && key < obj.length) {
-              obj.splice(key, 1);
-              changed = true;
-              count += 1;
-            }
-          } else if (Object.hasOwn(obj, key)) {
-            delete obj[key];
-            changed = true;
-            count += 1;
-          }
-        }
-        return { ok: true, changed, count, root: root.$ ?? null, error: null };
-      } catch {
-        return { ok: false, changed: false, count: 0, root: doc, error: 'apply-failed' };
-      }
-    },
-  };
-  return Object.freeze(api);
-}
-
-/** uBO's `compile()`: parse the path, then the trailing action. */
-function compileQuery(expr, options, limits, opts) {
-  let query = expr;
-  const v2 = options.v2 === true || query.startsWith('v2:');
-  if (query.startsWith('v2:')) query = query.slice(3);
-
-  const ctx = newParseContext(query, v2, limits);
-  const r = parseExpression(ctx, 0);
-  if (r === undefined) return { error: ctx.error || 'parse-failed' };
-  // A trailing comparison can fail *softly* (uBO treats "not an operator" as
-  // "the path ended here"), but a genuine error recorded along the way — a bad
-  // regex, an over-long pattern — must still surface.
-  if (ctx.error !== null) return { error: ctx.error };
-
-  const out = { steps: r.steps, v2, modify: undefined, rval: undefined, re: undefined, error: null };
-  if (r.i !== query.length) {
-    let val;
-    if (query.startsWith('=', r.i)) {
-      const match = RE_RVAL.exec(query.slice(r.i));
-      if (match) {
-        out.modify = match[1];
-        val = match[2];
-      } else {
-        val = query.slice(r.i + 1);
-      }
-    } else if (query.startsWith('+=', r.i)) {
-      out.modify = '+';
-      val = query.slice(r.i + 2);
-    }
-    if (val === undefined) return { error: 'parse-failed' };
-    if (out.modify !== undefined && Object.hasOwn(ACTION_BY_MODIFY, out.modify) === false) {
-      // Divergence #6: uBO compiles unknown `=name(...)` actions and no-ops.
-      return { error: 'unsupported-action' };
-    }
-    if (out.modify === 'call' && opts.allowCall === false) return { error: 'call-disabled' };
-    try {
-      out.rval = sanitizeValue(JSON.parse(val), 0);
-    } catch {
-      return { error: 'bad-operand' };
-    }
-  }
-  return out;
-}
-
-/* -------------------------------------------------------------------------- */
-/* Public: the json-prune dialect (uBO's objectFindOwnerFn / objectPruneFn)    */
-/* -------------------------------------------------------------------------- */
-
-const PRUNE_ITER = new Set(['[]', '{}', '*']);
-
-function validatePrunePath(path, limits) {
-  if (typeof path !== 'string') return 'not-a-string';
-  if (path.length === 0) return 'bad-prune-path';
-  if (path.length > limits.maxExprLength) return 'expression-too-long';
-  const segments = path.split('.');
-  if (segments.length > limits.maxSteps) return 'too-many-steps';
-  for (const seg of segments) {
-    if (seg.length === 0) return 'bad-prune-path';
-    if (isProtoPollutionKey(seg)) return 'proto-key';
   }
   return null;
 }
 
-/**
- * uBO's `objectFindOwnerFn`, bounded and proto-guarded.
- * @returns {boolean} whether the path resolved (or, with `prune`, modified).
- */
-function findOwner(state, root, path, prune, depth) {
-  let owner = root;
-  let chain = path;
+function toRegExp(reader, pattern, flags) {
+  if (pattern.length > reader.limits.maxRegexLength) refuse('regex-too-long');
+  try {
+    return new NativeRegExp(pattern, flags);
+  } catch {
+    return refuse('bad-regex');
+  }
+}
+
+/** A `/pattern/` that names members, the reader on its opening slash. */
+function readNamePattern(reader) {
+  const pattern = readPattern(reader, reader.at);
+  return pattern === null ? refuse('parse-failed') : toRegExp(reader, pattern, '');
+}
+
+/** One item of a bracketed list: a quoted name or an index and, outside v2, a bare name or a name pattern. */
+function readItem(reader) {
+  const c = peek(reader);
+  if (c === '"' || c === "'") return allowedName(readQuoted(reader));
+  if (c === '-' || isDigit(c)) {
+    if (c === '-') reader.at += 1;
+    const index = readDigits(reader);
+    if (index === -1) refuse('parse-failed');
+    return c === '-' ? 0 - index : index;
+  }
+  if (reader.v2) refuse('parse-failed');
+  return c === '/' ? readNamePattern(reader) : readBareName(reader);
+}
+
+/** `[?…]`, the reader on its `?`. */
+function readFilter(reader, deep) {
+  reader.at += 1;
+  reader.nesting += 1;
+  if (reader.nesting > reader.limits.maxFilterDepth) refuse('nesting-too-deep');
+  const negated = peek(reader) === '!';
+  if (negated) reader.at += 1;
+  const path = readPath(reader, true);
+  expect(reader, ']');
+  reader.nesting -= 1;
+
+  // `!` belongs to the inner path's last selector and turns its test round:
+  // a comparison then keeps what it would drop, and a name or an index that
+  // is not compared selects where the member is not there. A comparison with
+  // a regular expression is left as it is, and so is every end of a path
+  // that has no such test to turn.
+  const last = lastSegment(path).last;
+  if (negated && last !== null) {
+    if (last.test !== null) last.keep = last.test.op === MATCHES;
+    else last.absent = last.kind === ITEMS;
+  }
+  const step = newStep(reader, FILTER, deep, true);
+  step.path = path;
+  return step;
+}
+
+/** Whatever opens with `[`: a filter, `[]`, `[*]`, `[-]`, or a list. */
+function readBracket(reader, deep) {
+  weigh(reader, 1);
+  reader.at += 1;
+  const c = peek(reader);
+  if (c === '?') return readFilter(reader, deep);
+  if (c === ']') {
+    reader.at += 1;
+    return eachStep(reader, deep, true, false, false);
+  }
+  if ((c === '*' || c === '-') && peek(reader, 1) === ']') {
+    reader.at += 2;
+    return eachStep(reader, deep, true, c === '*', c === '-');
+  }
+  let first = null;
+  let last = null;
   for (;;) {
-    if (isObjectLike(owner) === false) return false;
-    if (depth > state.limits.maxDepth) {
-      state.overflow = true;
-      return false;
+    skipSpaces(reader);
+    const item = { value: readItem(reader), next: null };
+    if (last === null) first = item;
+    else last.next = item;
+    last = item;
+    skipSpaces(reader);
+    if (peek(reader) === ']') break;
+    expect(reader, ',');
+  }
+  reader.at += 1;
+  return itemsStep(reader, deep, first);
+}
+
+/** `{}` or `{-}`, the reader on the brace. */
+function readBrace(reader, deep) {
+  weigh(reader, 1);
+  const mark = peek(reader, 1) === '-';
+  reader.at += mark ? 2 : 1;
+  expect(reader, '}');
+  return eachStep(reader, deep, false, true, mark);
+}
+
+/** What a `.` or a `..` introduces, the reader on the first dot. */
+function readDotted(reader) {
+  reader.at += 1;
+  const deep = peek(reader) === '.';
+  if (deep) reader.at += 1;
+  skipSpaces(reader);
+  const c = peek(reader);
+  if (deep && c === '[') return readBracket(reader, true);
+  if (deep && c === '{') return readBrace(reader, true);
+  weigh(reader, 1);
+  if (c === '*') {
+    reader.at += 1;
+    return eachStep(reader, deep, true, true, false);
+  }
+  return itemsStep(reader, deep, { value: c === '/' ? readNamePattern(reader) : readBareName(reader), next: null });
+}
+
+/**
+ * The comparison that may end a path, or null. `allowed` says whether the
+ * path has come to something that can be compared: a selector that names
+ * members or, in a filter, a lone `@`.
+ */
+function readComparison(reader, inFilter, allowed) {
+  const c = peek(reader);
+  const next = peek(reader, 1);
+  if (c === '=' && next === '/') {
+    // Only with its closing slash is this a comparison. Without one it is
+    // left to be read as an action, whose operand it then fails to be.
+    const pattern = readPattern(reader, reader.at + 1);
+    if (pattern !== null) {
+      if (!allowed) refuse('parse-failed');
+      const ignoreCase = peek(reader) === 'i';
+      if (ignoreCase) reader.at += 1;
+      return { op: MATCHES, operand: toRegExp(reader, pattern, ignoreCase ? 'i' : '') };
     }
-    state.nodes += 1;
-    if (state.nodes > state.limits.maxNodes) {
-      state.overflow = true;
-      return false;
-    }
-    const pos = chain.indexOf('.');
-    if (pos === -1) {
-      if (isProtoPollutionKey(chain)) return false;
-      if (prune === false) return Object.hasOwn(owner, chain);
-      let modified = false;
-      if (chain === '*') {
-        for (const key of Object.keys(owner)) {
-          if (isProtoPollutionKey(key)) continue;
-          delete owner[key];
-          modified = true;
+  }
+  // The others end at a `]`, so only a filter's path can carry one.
+  if (!inFilter) return null;
+  let op = c;
+  if (next === '=' && (c === '=' || c === '!' || c === '<' || c === '>' || c === '^' || c === '$' || c === '*')) op += next;
+  else if (c !== '<' && c !== '>') return null;
+  if (!allowed) refuse('parse-failed');
+  reader.at += op.length;
+  const close = indexOf(reader.text, ']', reader.at);
+  if (close === -1) refuse('parse-failed');
+  skipSpaces(reader);
+  let operand;
+  if (peek(reader) === "'") {
+    operand = readQuoted(reader);
+    skipSpaces(reader);
+    if (reader.at !== close) refuse('parse-failed');
+  } else {
+    operand = jsonOperand(slice(reader.text, reader.at, close), 'parse-failed');
+    reader.at = close;
+  }
+  // The operand is brought once to what its operator compares with: the
+  // value as it is for `==` and `!=`; for the others an object as the text
+  // the language orders it by and writes it as, and for the three that
+  // compare texts everything else as text as well.
+  if (op !== '==' && op !== '!=') {
+    if (isContainer(operand)) operand = '[object Object]';
+    if (op === '^=' || op === '$=' || op === '*=') operand = `${operand}`;
+  }
+  return { op, operand };
+}
+
+/**
+ * A path: where it starts, its selectors and count conditions, and the
+ * comparison that may end it. In a filter it stops before the closing `]`;
+ * at the top it stops where the action begins.
+ */
+function readPath(reader, inFilter) {
+  weigh(reader, 1);
+  const path = newSegment(!inFilter);
+  let segment = path;
+  let comparable = false; // the path has come to something a comparison can follow
+  let searched = false; // this segment has a `..`
+  let repeats = false; // this segment can select one location twice
+
+  skipSpaces(reader);
+  if (peek(reader) === '$') {
+    reader.at += 1;
+    path.fromRoot = true;
+  } else if (peek(reader) === '@') {
+    if (!inFilter) refuse('parse-failed');
+    reader.at += 1;
+    comparable = true;
+  }
+  for (;;) {
+    skipSpaces(reader);
+    const c = peek(reader);
+    const next = peek(reader, 1);
+    let step;
+    if (c === '.') {
+      step = readDotted(reader);
+    } else if (c === '[') {
+      step = readBracket(reader, false);
+    } else if (c === '{' && (next === '}' || (next === '-' && peek(reader, 2) === '}'))) {
+      step = readBrace(reader, false);
+    } else if (c === '{' || c === ';') {
+      // A count condition, `{n};$` `{n,m};$` `{n,};$` `{,m};$` or `;$`: the
+      // selection so far has to number that many, and the path starts again
+      // from the root. Where no selector stands before it, the selection is
+      // the one location the segment starts at.
+      weigh(reader, 2);
+      let min = 1;
+      let max = Infinity;
+      if (c === '{') {
+        reader.at += 1;
+        const low = readDigits(reader);
+        let high = low;
+        if (peek(reader) === ',') {
+          reader.at += 1;
+          high = readDigits(reader);
         }
-      } else if (Object.hasOwn(owner, chain)) {
-        delete owner[chain];
-        modified = true;
+        if (low === -1 && high === -1) refuse('parse-failed');
+        expect(reader, '}');
+        min = low === -1 ? 0 : low;
+        max = high === -1 ? Infinity : high;
       }
-      return modified;
+      expect(reader, ';');
+      expect(reader, '$');
+      segment.min = min;
+      segment.max = max;
+      segment.next = newSegment(true);
+      segment = segment.next;
+      comparable = false;
+      searched = false;
+      repeats = false;
+      continue;
+    } else {
+      break;
     }
-    const prop = chain.slice(0, pos);
-    const next = chain.slice(pos + 1);
-    if (isProtoPollutionKey(prop)) return false;
-    let found = false;
-    if (prop === '[-]' && Array.isArray(owner)) {
-      let i = owner.length;
-      while (i--) {
-        if (findOwner(state, owner[i], next, false, depth + 1) === false) continue;
-        owner.splice(i, 1);
-        found = true;
+    append(segment, step);
+    comparable = step.kind !== FILTER;
+    // One location is selected twice only where a list names a member
+    // twice, or where a search has selected a location and another inside
+    // it: a second search then finds from both what is below both, and a
+    // filter keeps the one and selects it again among the other's members.
+    if ((searched && (step.deep || step.kind === FILTER)) || (step.kind === ITEMS && step.items.next !== null)) repeats = true;
+    if (step.deep) searched = true;
+  }
+
+  const test = readComparison(reader, inFilter, comparable);
+  if (test !== null) {
+    if (segment.last === null) append(segment, newStep(reader, SELF, false, false));
+    segment.last.test = test;
+  }
+  skipSpaces(reader);
+  if (!inFilter) reader.repeats = repeats;
+  return path;
+}
+
+/** The limits for one expression: the defaults, but for each the caller set to a whole number that is not negative. */
+function limitsFor(options) {
+  const asked = setting(options, 'limits');
+  if (!isContainer(asked)) return JSONPATH_LIMITS;
+  const limit = (name) => {
+    const value = hasOwn(asked, name) ? asked[name] : -1;
+    return typeof value === 'number' && value >= 0 && value % 1 === 0 ? value : JSONPATH_LIMITS[name];
+  };
+  return {
+    maxExprLength: limit('maxExprLength'),
+    maxSteps: limit('maxSteps'),
+    maxFilterDepth: limit('maxFilterDepth'),
+    maxRegexLength: limit('maxRegexLength'),
+    maxDepth: limit('maxDepth'),
+    maxNodes: limit('maxNodes'),
+    maxResults: limit('maxResults'),
+  };
+}
+
+/**
+ * The regular expression a `repl` operand asks for, or null when the operand
+ * asks for nothing that can be done: it is not an object, has no string
+ * `replacement`, has neither a string `regex` nor a string `pattern`, or
+ * names an expression the language rejects.
+ */
+function replacerFor(operand) {
+  const text = (name) => (isContainer(operand) && hasOwn(operand, name) && typeof operand[name] === 'string' ? operand[name] : null);
+  let source = text('regex');
+  const flags = (source !== null && text('flags')) || '';
+  if (source === null) {
+    // `pattern` is literal text: every character the language would read as
+    // syntax is escaped, and the rest stands for itself as it is.
+    const literal = text('pattern');
+    if (literal === null) return null;
+    source = '';
+    for (let i = 0; i < literal.length; i++) source += includes('\\^$.*+?()[]{}|', literal[i]) ? `\\${literal[i]}` : literal[i];
+  }
+  if (text('replacement') === null) return null;
+  let regex;
+  try {
+    regex = new NativeRegExp(source, flags);
+  } catch {
+    return null;
+  }
+  // Replacing reads `exec` and the flags from the expression as it goes, and
+  // would find them on `RegExp.prototype`, where a page can put its own. The
+  // expression is given them as members of its own, so what is read is what
+  // was taken when this module loaded. (`global` and `unicode` are what V8
+  // reads, `flags` what the language now says to read.)
+  put(regex, 'exec', nativeExec);
+  put(regex, 'flags', flags);
+  put(regex, 'global', includes(flags, 'g'));
+  put(regex, 'unicode', includes(flags, 'u') || includes(flags, 'v'));
+  return regex;
+}
+
+/**
+ * Read a whole expression: the `v2:` prefix, the path, the action. Returns
+ * the program the rest of the module runs, or refuses.
+ */
+function readExpression(expr, options) {
+  if (typeof expr !== 'string') refuse('not-a-string');
+  const limits = limitsFor(options);
+  if (expr.length > limits.maxExprLength) refuse('expression-too-long');
+  const prefixed = startsWith(expr, 'v2:');
+  const reader = {
+    text: expr,
+    at: prefixed ? 3 : 0,
+    v2: prefixed || setting(options, 'v2') === true,
+    limits,
+    size: 0,
+    nesting: 0,
+    slots: 0,
+    searches: false,
+    repeats: false,
+  };
+  // An expression that says nothing is a mistake in a list, not a wish to
+  // remove the root: that is written `$`.
+  skipSpaces(reader);
+  if (reader.at === expr.length) refuse('empty-expression');
+  const path = readPath(reader, false);
+
+  let action = 'remove';
+  let operand;
+  let source = ''; // the operand as it was written
+  if (reader.at < expr.length) {
+    if (peek(reader) === '+' && peek(reader, 1) === '=') {
+      action = 'merge';
+      source = slice(expr, reader.at + 2);
+    } else if (peek(reader) === '=') {
+      action = 'assign';
+      source = slice(expr, reader.at + 1);
+      // A named action is lower-case letters and a parenthesis that closes
+      // on the last character of the expression. The name is judged before
+      // the operand is read; anything else after `=` is a value to assign.
+      let n = 0;
+      while (n < source.length && isLower(source[n])) n += 1;
+      if (n !== 0 && n < source.length && source[n] === '(' && source[source.length - 1] === ')') {
+        const name = slice(source, 0, n);
+        if (name === 'call' && setting(options, 'allowCall') === false) refuse('call-disabled');
+        if (name !== 'call' && name !== 'repl') refuse('unsupported-action');
+        action = name === 'call' ? 'call' : 'replace';
+        source = slice(source, n + 1, source.length - 1);
       }
-      return found;
+    } else {
+      refuse('parse-failed');
     }
-    if (prop === '{-}' && isObjectLike(owner)) {
-      for (const key of Object.keys(owner)) {
-        if (isProtoPollutionKey(key)) continue;
-        if (findOwner(state, owner[key], next, false, depth + 1) === false) continue;
-        delete owner[key];
-        found = true;
+    operand = jsonOperand(source, 'bad-operand');
+  }
+
+  const program = {
+    path,
+    reporting: lastSegment(path).end,
+    v2: reader.v2,
+    slots: reader.slots,
+    searches: reader.searches,
+    repeats: reader.repeats,
+    maxDepth: limits.maxDepth,
+    maxNodes: limits.maxNodes,
+    maxResults: limits.maxResults,
+    action,
+    operand,
+    // A container is parsed again for every place it is written to: the
+    // copies then share nothing, with each other or with this program.
+    source: isContainer(operand) ? source : '',
+    stampAt: -1, // where a string to assign has its `${now}`
+    deep: setting(options, 'mergeMode') === 'deep',
+    regex: null,
+    replacement: '',
+    idle: false, // the action does nothing, whatever it is applied to
+  };
+  if (action === 'assign' && typeof operand === 'string') {
+    program.stampAt = indexOf(operand, '${now}');
+  } else if (action === 'merge') {
+    program.idle = !isContainer(operand);
+  } else if (action === 'replace') {
+    program.regex = replacerFor(operand);
+    program.idle = program.regex === null;
+    if (!program.idle) program.replacement = operand.replacement;
+  } else if (action === 'call') {
+    program.idle = !isArray(operand) || operand.length < 2;
+  }
+  return program;
+}
+
+// ---------------------------------------------------------------------------
+// The selectors, run over one document
+// ---------------------------------------------------------------------------
+//
+// A run is one `matches`, `evaluate` or `apply`. It goes through the document
+// depth first: `select` applies the selectors from one of them on to one
+// location and answers how many locations the last of them selects. That
+// gives the order the lists of the description have, selector by selector,
+// without building the lists.
+//
+// Work. Looking at the members of a container is a unit a member, every time
+// it is done, and is paid for before it is done (`spend`): by a search for
+// every container it comes to, by `.*` and its kin, by a filter for its
+// candidates or for the object it tests, by a name pattern. Whatever a
+// search applies at a container it has listed looks at what is paid for
+// already. A name or an index goes straight to its member and costs
+// nothing. So no run looks at more members than `maxNodes`, however the
+// document is made: one large object held in many places is paid for in
+// each of them.
+//
+// What a run keeps:
+//
+//   work       the units spent so far, against `maxNodes`
+//   written    the array elements written as text so far (see `textOf`)
+//   selected   per counted step, how many locations it has selected, against
+//              `maxResults`
+//   trail      where paths are wanted, the location in hand: its name or
+//              index, how deep it is, and the location it is a member of
+//              (`from`), up to the root
+//   open       the containers the searches under way are inside of, the
+//              outermost thirty-two of them; `deeper` has the rest. One that
+//              is there already is its own ancestor, and is not entered. It
+//              is one account for all of them, whichever of the two a
+//              container is kept in: a search that runs while another is
+//              under way stays out of what the other is inside of. (Only an
+//              inner path that starts from the root has an account of its
+//              own: `countPath`.)
+//   mark       the member the first `[-]` or `{-}` on the way selected
+//   reporting  the END step whose selection is the result: that of the last
+//              segment of the expression's own path. Every other path is
+//              only counted
+//   paths      for `evaluate`: the locations selected, each written out,
+//              the last one first
+//   hits       for `apply`: the locations selected, the last one first
+//   once       for `apply`, where a location can be selected twice: the
+//              locations recorded so far, found by their names and indices
+//              from the location up to the root
+//
+// Reading a member of the document can run the page's code: a getter or a
+// proxy of the document and, where the member is not there when it is read
+// (the head of this file says how that comes about), an accessor on a
+// prototype of the container. That is the document's to do; whatever it
+// throws ends the run, and `matches`, `evaluate` and `apply` turn that into
+// their answer for a failure.
+
+// The root, on a trail.
+const ROOT = freeze({ name: undefined, from: null, depth: 0 });
+
+// The key under which `once` keeps that a location itself was recorded: no name and no index is this.
+const RECORDED = freeze(create(null));
+
+function begin(program, doc, listing, acting) {
+  // Only some paths can select a location twice, and only then is it worth
+  // remembering what was selected. Removing needs no memory: a member is
+  // removed once whichever way it was reached.
+  const remembering = acting && program.repeats && program.action !== 'remove';
+  return {
+    root: doc,
+    v2: program.v2,
+    maxDepth: program.maxDepth,
+    maxNodes: program.maxNodes,
+    maxResults: program.maxResults,
+    work: 0,
+    written: 0,
+    selected: program.slots === 0 ? null : new NativeInt32Array(program.slots),
+    trail: listing || remembering ? ROOT : null,
+    open: program.searches ? room() : null,
+    opened: 0,
+    deeper: null,
+    markOwner: null,
+    markName: undefined,
+    reporting: listing || acting ? program.reporting : null,
+    listing,
+    paths: null,
+    found: 0,
+    hits: null,
+    cutting: acting && program.action === 'remove',
+    once: remembering ? new NativeMap() : null,
+  };
+}
+
+function spend(run, units) {
+  run.work += units;
+  if (run.work > run.maxNodes) throw OVER_BUDGET;
+}
+
+/** The location in hand is part of the result. */
+function report(run, owner, name) {
+  if (run.listing) {
+    const path = listOf(run.trail.depth);
+    for (let at = run.trail; at.depth !== 0; at = at.from) path[at.depth - 1] = at.name;
+    run.paths = { path, before: run.paths };
+    run.found += 1;
+    return;
+  }
+  if (run.once !== null) {
+    let known = run.once;
+    for (let at = run.trail; at.depth !== 0; at = at.from) {
+      let further = mapGet(known, at.name);
+      if (further === undefined) {
+        further = new NativeMap();
+        mapSet(known, at.name, further);
       }
-      return found;
+      known = further;
     }
-    if (
-      (prop === '[]' && Array.isArray(owner)) ||
-      (prop === '{}' && isObjectLike(owner)) ||
-      (prop === '*' && isObjectLike(owner))
-    ) {
-      for (const key of Object.keys(owner)) {
-        if (isProtoPollutionKey(key)) continue;
-        if (findOwner(state, owner[key], next, prune, depth + 1) === false) continue;
-        found = true;
-      }
-      return found;
+    if (mapGet(known, RECORDED) === true) return;
+    mapSet(known, RECORDED, true);
+  }
+  const marked = run.cutting && run.markOwner !== null;
+  run.hits = { owner: marked ? run.markOwner : owner, name: marked ? run.markName : name, before: run.hits };
+}
+
+/**
+ * How many locations a path selects, with `current` as the current location.
+ * A count condition is decided on a whole selection, so the segments run one
+ * after the other, each but the first from the root.
+ *
+ * A filter's inner path can start from the root while a search is under way
+ * somewhere below it. What that search is inside of is nothing to a search
+ * that sets out from the root again: it gets a list of open containers of its
+ * own, and the other is put back when it is done.
+ */
+function countPath(run, path, current) {
+  for (let segment = path; ; segment = segment.next) {
+    for (let step = segment.first; step.kind !== END; step = step.next) {
+      if (step.slot !== -1) run.selected[step.slot] = 0;
     }
-    if (PRUNE_ITER.has(prop) || prop === '[-]' || prop === '{-}') return false;
-    if (Object.hasOwn(owner, prop) === false) return false;
-    owner = owner[prop];
-    chain = next;
-    depth += 1;
+    let count;
+    if (segment.fromRoot && run.opened !== 0) {
+      const open = run.open;
+      const opened = run.opened;
+      const deeper = run.deeper;
+      run.open = room();
+      run.opened = 0;
+      run.deeper = null;
+      count = select(run, segment.first, run.root, null, undefined);
+      run.open = open;
+      run.opened = opened;
+      run.deeper = deeper;
+    } else {
+      count = select(run, segment.first, segment.fromRoot ? run.root : current, null, undefined);
+    }
+    if (segment.next === null) return count;
+    if (count < segment.min || count > segment.max) return 0;
   }
 }
 
 /**
- * Compile one json-prune-dialect path (`a.b.[-].c`, `a.*.b`, `a.{}.b`, …).
- * @returns {Readonly<object>} CompiledPrunePath — see the module header.
+ * Apply `step` and the steps after it to one location: `value`, which is
+ * member `name` of `owner` (the root has no owner). Answers how many
+ * locations the last step selects.
  */
-export function compilePrunePath(path, options = {}) {
-  const limits = { ...JSONPATH_LIMITS, ...(options.limits || {}) };
-  const error = validatePrunePath(path, limits);
-  if (error !== null) {
-    return Object.freeze({
-      ok: false, error, path: typeof path === 'string' ? path : '',
-      test: () => false, prune: () => false,
+function select(run, step, value, owner, name) {
+  if (step.kind === END) {
+    if (step === run.reporting) report(run, owner, name);
+    return 1;
+  }
+  return step.deep ? search(run, step, value, 0) : selectAt(run, step, value, owner, name, null, -1);
+}
+
+/** `step` has selected a location: it counts against `maxResults`, and the steps after it go on from there. */
+function onward(run, step, value, owner, name) {
+  if (step.slot !== -1) {
+    run.selected[step.slot] += 1;
+    if (run.selected[step.slot] > run.maxResults) throw OVER_BUDGET;
+  }
+  return select(run, step.next, value, owner, name);
+}
+
+/** `step` has come to member `name` of `owner`: the member is selected unless the step's comparison drops it. */
+function into(run, step, owner, name, value) {
+  if (step.test !== null && holds(run, step.test, value) !== step.keep) return 0;
+  const from = run.trail;
+  if (from === null) return onward(run, step, value, owner, name);
+  run.trail = { name, from, depth: from.depth + 1 };
+  const count = onward(run, step, value, owner, name);
+  run.trail = from;
+  return count;
+}
+
+/**
+ * How many elements an array says it has, asked once where a walk depends on
+ * it. A proxy that stands for an array can answer differently every time it
+ * is asked, and with anything; an answer that is not a count counts as none.
+ */
+function lengthOf(list) {
+  const length = list.length;
+  return typeof length === 'number' && length >= 0 && length % 1 === 0 ? length : 0;
+}
+
+/**
+ * A page can have an array say it is four thousand million elements long for
+ * the price of one assignment (`list.length = 4e9`). Walking it is paid for
+ * like any walk, which ends it under the limits as they come. And whatever
+ * the limits are: before `[*]` or its kin walk an array, and before a removal
+ * closes one up, an array is asked whether it holds as much as it says, once
+ * `claimed` is more than the largest document the default limits cover has
+ * locations. For a walk that is the array's own length. Closing up is not
+ * paid for as work, so there it is the lengths of all the arrays the removal
+ * has to close up, added together: many short arrays with little in them
+ * must not cost what one long one may not.
+ */
+function admit(list, length, claimed) {
+  if (claimed > JSONPATH_LIMITS.maxNodes && namesOf(list).length < length) throw OVER_BUDGET;
+}
+
+/** Is `name` a member of `object`: a property of its own, and one `Object.keys` lists? */
+const hasMember = (object, name) => hasOwn(object, name) && isEnumerable(object, name);
+
+function isAmong(names, name) {
+  for (let m = 0; m < names.length; m++) if (names[m] === name) return true;
+  return false;
+}
+
+function hasMembers(names) {
+  for (let m = 0; m < names.length; m++) if (!isProtoPollutionKey(names[m])) return true;
+  return false;
+}
+
+/**
+ * Apply `step` at one location, `here`. A search has paid for looking at the
+ * members of the container it is at: it hands in how many it paid for
+ * (`paid`) and, for an object, the names it listed (`listed`), and those are
+ * the members that are looked at. From anywhere else `paid` is -1 and
+ * `listed` null, and what looks at the members here pays for it here. (The
+ * three forbidden names are looked at to be passed over, and are paid for
+ * like the rest.)
+ */
+function selectAt(run, step, here, owner, name, listed, paid) {
+  if (step.kind === SELF) return holds(run, step.test, here) === step.keep ? onward(run, step, here, owner, name) : 0;
+  if (!isContainer(here)) return 0;
+  const list = isArray(here);
+  let count = 0;
+
+  if (step.kind === ITEMS) {
+    for (let item = step.items; item !== null; item = item.next) {
+      const wanted = item.value;
+      if (typeof wanted === 'object') {
+        // A name pattern is tried on every member of an object.
+        if (list) continue;
+        const names = listed === null ? namesOf(here) : listed;
+        if (paid === -1) spend(run, names.length);
+        for (let m = 0; m < names.length; m++) {
+          if (!isProtoPollutionKey(names[m]) && regexpExec(wanted, names[m]) !== null) count += into(run, step, here, names[m], here[names[m]]);
+        }
+        continue;
+      }
+      // A name goes straight to its member. An index is looked for in arrays
+      // and nowhere else; on anything else it is passed over, and `!` does
+      // not change that. Where `!` asks for what is absent, a member that is
+      // not there is counted; there is nothing to go on to.
+      let at = wanted;
+      let exists = false;
+      if (typeof wanted === 'number') {
+        if (!list) continue;
+        const length = lengthOf(here);
+        if (wanted < 0) at = length + wanted;
+        exists = at >= 0 && at < length;
+      } else if (!list) {
+        exists = listed === null ? hasMember(here, wanted) : isAmong(listed, wanted);
+      }
+      if (exists === step.absent) continue;
+      count += exists ? into(run, step, here, at, here[at]) : 1;
+    }
+    return count;
+  }
+
+  if (step.kind === FILTER && !run.v2 && !list) {
+    // An object is tested as itself, once, whether or not it passes; the
+    // test is charged for the members it has. One without members never
+    // passes, and costs nothing.
+    const names = namesOf(here);
+    if (!hasMembers(names)) return 0;
+    spend(run, names.length);
+    return countPath(run, step.path, here) !== 0 ? onward(run, step, here, owner, name) : 0;
+  }
+  if (step.kind === EACH && !(list ? step.elements : step.members)) return 0;
+
+  // Every member in turn: `.*` and its kin select each, a filter selects
+  // those its inner path selects something from. Every index below an
+  // array's length is an element, whether or not anything was ever put there.
+  const names = list || listed !== null ? listed : namesOf(here);
+  const size = paid !== -1 ? paid : list ? lengthOf(here) : names.length;
+  if (paid === -1) spend(run, size);
+  if (list && step.kind === EACH) admit(here, size, size);
+  const marking = step.mark && run.markOwner === null;
+  if (marking) run.markOwner = here;
+  for (let m = 0; m < size; m++) {
+    const member = list ? m : names[m];
+    if (!list && isProtoPollutionKey(member)) continue;
+    const value = here[member];
+    if (step.kind === FILTER && countPath(run, step.path, value) === 0) continue;
+    if (marking) run.markName = member;
+    count += into(run, step, here, member, value);
+  }
+  if (marking) run.markOwner = null;
+  return count;
+}
+
+/**
+ * A search: apply `step` at `here` and at every container below it, a
+ * container before the containers inside it. Every member it comes to is a
+ * unit of work, a container more than `maxDepth` levels below the start ends
+ * the run, and a container that is its own ancestor is not entered again.
+ *
+ * A filter is not applied container by container. Every location the search
+ * comes to is a candidate of its own, judged as it is come to and so before
+ * anything inside it.
+ */
+function search(run, step, here, level) {
+  if (!isContainer(here)) return 0;
+  const list = isArray(here);
+  const names = list ? null : namesOf(here);
+  const size = list ? lengthOf(here) : names.length;
+  spend(run, size);
+  const filter = step.kind === FILTER;
+  const from = run.trail;
+
+  // Most documents are not nested deeper than the list has room for. Those
+  // that are have the rest looked up in a set, not looked through.
+  //
+  // A search can start at a container that a search around it is inside of:
+  // a filter's candidate, or what an earlier `..` of the path selected, can
+  // be one. In the list such a container then stands a second time, and the
+  // place taken here is the place given up below. The set has it once, so it
+  // is taken out below only if it was put in here: the search around is
+  // still inside it. (Further down there is nothing to ask: a container that
+  // is there already is not gone into.)
+  let added = false;
+  if (run.opened < ROOM) {
+    run.open[run.opened] = here;
+  } else {
+    if (run.deeper === null) run.deeper = new NativeSet();
+    added = level !== 0 || !setHas(run.deeper, here);
+    if (added) setAdd(run.deeper, here);
+  }
+  run.opened += 1;
+
+  // The container is in the account before the selector is applied to it:
+  // what is selected here is inside it, and a search that goes on from there
+  // stays out of it like out of every other one this search is inside of.
+  let count = filter ? 0 : selectAt(run, step, here, null, undefined, names, size);
+  for (let m = 0; m < size; m++) {
+    const member = list ? m : names[m];
+    if (!list && isProtoPollutionKey(member)) continue;
+    const value = here[member];
+    if (filter && countPath(run, step.path, value) !== 0) count += into(run, step, here, member, value);
+    if (!isContainer(value)) continue;
+    let above = run.opened < ROOM ? run.opened : ROOM;
+    while (above !== 0 && run.open[above - 1] !== value) above -= 1;
+    if (above !== 0 || (run.opened > ROOM && setHas(run.deeper, value))) continue;
+    if (level >= run.maxDepth) throw OVER_BUDGET;
+    if (from !== null) run.trail = { name: member, from, depth: from.depth + 1 };
+    count += search(run, step, value, level + 1);
+    run.trail = from;
+  }
+  run.opened -= 1;
+  if (added) setDelete(run.deeper, here);
+  return count;
+}
+
+// ---------------------------------------------------------------------------
+// Comparisons
+// ---------------------------------------------------------------------------
+
+/**
+ * A value written as text: what a template literal gives for anything JSON
+ * can hold. It is written here and not by the language, which would ask the
+ * value's prototype for `toString` (and that one for `join`), where a page
+ * can answer: an array is its elements joined by commas, null and undefined
+ * among them as nothing, and any other container is `[object Object]`. An
+ * array met inside itself is written as nothing, as the language does.
+ * `within` is the chain of arrays being written around this value.
+ *
+ * Writing an array out is not work as the limits count it, but it is not
+ * free either: arrays can hold one another many times over, or claim a
+ * length they do not have. One run writes at most as many elements as the
+ * largest document the default limits cover has locations.
+ */
+function textOf(run, value, within) {
+  if (typeof value === 'string') return value;
+  if (typeof value === 'function') return sourceOf(value);
+  if (!isContainer(value)) return `${value}`;
+  if (!isArray(value)) return '[object Object]';
+  for (let around = within; around !== null; around = around.within) if (around.list === value) return '';
+  const inside = { list: value, within };
+  let text = '';
+  const length = lengthOf(value);
+  for (let i = 0; i < length; i++) {
+    run.written += 1;
+    if (run.written > JSONPATH_LIMITS.maxNodes) throw OVER_BUDGET;
+    if (i !== 0) text += ',';
+    const element = value[i];
+    if (element !== null && element !== undefined) text += textOf(run, element, inside);
+  }
+  return text;
+}
+
+/** What the language orders a value by: the value, or its text where it is a container or a function. */
+const orderable = (run, value) => (isContainer(value) || typeof value === 'function' ? textOf(run, value, null) : value);
+
+/** Does the comparison hold for this value? */
+function holds(run, test, value) {
+  const operand = test.operand;
+  switch (test.op) {
+    case '==': return value === operand;
+    case '!=': return value !== operand;
+    case '<': return orderable(run, value) < operand;
+    case '<=': return orderable(run, value) <= operand;
+    case '>': return orderable(run, value) > operand;
+    case '>=': return orderable(run, value) >= operand;
+    case '^=': return startsWith(textOf(run, value, null), operand);
+    case '$=': return endsWith(textOf(run, value, null), operand);
+    case '*=': return includes(textOf(run, value, null), operand);
+    default: return regexpExec(operand, textOf(run, value, null)) !== null;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Actions
+// ---------------------------------------------------------------------------
+
+/** What an action writes or passes on: the operand, in a copy of its own wherever it is a container. */
+function operandCopy(program) {
+  if (program.source !== '') return withoutProtoKeys(parseJson(program.source));
+  if (program.stampAt === -1) return program.operand;
+  return slice(program.operand, 0, program.stampAt) + clock() + slice(program.operand, program.stampAt + 6);
+}
+
+/**
+ * Remove every location the run has recorded; how many went. A member of an
+ * object is deleted unless it is gone already. An array is closed up in one
+ * pass, once, over the indices its elements had when they were selected, in
+ * whatever order and however often they were selected. So the arrays come
+ * first: each is found out (`losing`), asked whether it may be closed up at
+ * all while nothing has been removed yet, and told how many of its elements
+ * were selected; then the indices are gathered and gone through in rising
+ * order.
+ *
+ * Closing up reads the places an array has by its length and assigns to
+ * them. (A place that is not there, a hole or one the document has taken
+ * away since the length was taken, is read and assigned to as the language
+ * does it: the third of the places the head of this file names.)
+ */
+function removeSelected(run) {
+  const losing = new NativeMap(); // array → its record
+  let records = null; // the records, in a chain
+  let recent = null; // the record of the hit before: those of one `[*]` share it
+  let claimed = 0; // what the arrays say they hold, added together
+  for (let hit = run.hits; hit !== null; hit = hit.before) {
+    const owner = hit.owner;
+    if (!isArray(owner)) continue;
+    let record = recent !== null && recent.list === owner ? recent : mapGet(losing, owner);
+    if (record === undefined) {
+      const length = lengthOf(owner);
+      claimed += length;
+      admit(owner, length, claimed);
+      record = { list: owner, length, selected: 0, left: 0, lowest: Infinity, rising: true, indices: null, next: records };
+      records = record;
+      mapSet(losing, owner, record);
+    }
+    // The hits come last selected first. A selection that went up the array
+    // comes down it here, and its indices need no sorting.
+    if (hit.name > record.lowest) record.rising = false;
+    record.lowest = hit.name;
+    record.selected += 1;
+    recent = record;
+  }
+
+  let count = 0;
+  recent = null;
+  for (let hit = run.hits; hit !== null; hit = hit.before) {
+    const owner = hit.owner;
+    if (owner === null) {
+      // The root: nothing holds it, so it is the run's answer that loses it.
+      run.root = null;
+      count = 1;
+    } else if (isArray(owner)) {
+      const record = recent !== null && recent.list === owner ? recent : mapGet(losing, owner);
+      if (record.indices === null) {
+        record.indices = new NativeFloat64Array(record.selected);
+        record.left = record.selected;
+      }
+      record.left -= 1;
+      record.indices[record.left] = hit.name;
+      recent = record;
+    } else if (hasOwn(owner, hit.name)) {
+      delete owner[hit.name];
+      count += 1;
+    }
+  }
+
+  for (let record = records; record !== null; record = record.next) {
+    const list = record.list;
+    const indices = record.rising ? record.indices : sortNumbers(record.indices);
+    let next = 0; // the next index to go
+    let kept = indices[0];
+    for (let read = kept; read < record.length; read++) {
+      while (next < record.selected && indices[next] < read) next += 1;
+      if (next < record.selected && indices[next] === read) continue;
+      list[kept] = list[read];
+      kept += 1;
+    }
+    if (kept < record.length) {
+      count += record.length - kept;
+      list.length = kept;
+    }
+  }
+  return count;
+}
+
+/** `+=` on what is at one location; whether it was carried out. */
+function merge(target, operand, deep) {
+  if (isArray(target)) {
+    if (isArray(operand)) for (let i = 0; i < operand.length; i++) put(target, lengthOf(target), operand[i]);
+    else put(target, lengthOf(target), operand);
+    return true;
+  }
+  if (!isContainer(target) || isArray(operand)) return false;
+  const names = namesOf(operand);
+  for (let m = 0; m < names.length; m++) {
+    const incoming = operand[names[m]];
+    const existing = deep && hasOwn(target, names[m]) ? target[names[m]] : null;
+    if (isContainer(existing) && !isArray(existing) && isContainer(incoming) && !isArray(incoming)) merge(existing, incoming, deep);
+    else put(target, names[m], incoming);
+  }
+  return true;
+}
+
+/**
+ * `=call(…)` at one location; whether the call was made. `items` is the
+ * operand, copied for this call: the instance, the method's name, the
+ * arguments.
+ */
+function call(items, owner, name, value) {
+  for (let a = 0; a < items.length; a++) {
+    if (items[a] === '${val}') {
+      items[a] = value;
+    } else if (items[a] === '${obj}' || items[a] === '${key}') {
+      if (owner === null) return false; // the root is held by nothing, under no name
+      items[a] = items[a] === '${obj}' ? owner : name;
+    }
+  }
+  const instance = items[0];
+  if (!isContainer(instance) && typeof instance !== 'function') return false;
+  if (typeof items[1] !== 'string' || isProtoPollutionKey(items[1])) return false;
+  // The method is looked up on the instance as the call is made, wherever
+  // the instance keeps it: it is the page's own method the rule asks for.
+  const method = instance[items[1]];
+  if (typeof method !== 'function') return false;
+  const args = { __proto__: null, length: items.length - 2 };
+  for (let a = 2; a < items.length; a++) args[a - 2] = items[a];
+  reflectApply(method, instance, args);
+  return true;
+}
+
+/**
+ * Assign, merge, replace or call at every location the run has recorded, the
+ * last one selected first; how many were changed. A location that is no
+ * longer there when its turn comes is passed over: no action creates one.
+ */
+function actOnSelected(program, run) {
+  let count = 0;
+  for (let hit = run.hits; hit !== null; hit = hit.before) {
+    const owner = hit.owner;
+    const name = hit.name;
+    if (owner !== null && !(isArray(owner) ? name < lengthOf(owner) : hasOwn(owner, name))) continue;
+    const value = owner === null ? run.root : owner[name];
+    let written;
+    if (program.action === 'assign') {
+      written = operandCopy(program);
+    } else if (program.action === 'replace') {
+      if (typeof value !== 'string') continue;
+      program.regex.lastIndex = 0;
+      written = regexpReplace(program.regex, value, program.replacement);
+      if (written === value) continue;
+    } else {
+      const done = program.action === 'merge'
+        ? merge(value, operandCopy(program), program.deep)
+        : call(operandCopy(program), owner, name, value);
+      if (done) count += 1;
+      continue;
+    }
+    // The member is there, so assigning to it is answered by the member
+    // itself and not by a prototype. (Unless it is not there after all: a
+    // hole in an array, or a member the document has taken away, or only
+    // claimed to have, by now. That is the exception the head of this file
+    // names.)
+    if (owner === null) run.root = written;
+    else owner[name] = written;
+    count += 1;
+  }
+  return count;
+}
+
+// ---------------------------------------------------------------------------
+// The surface
+// ---------------------------------------------------------------------------
+
+function matches(program, doc) {
+  try {
+    return countPath(begin(program, doc, false, false), program.path, doc) !== 0;
+  } catch {
+    return false;
+  }
+}
+
+function evaluate(program, doc) {
+  try {
+    const run = begin(program, doc, true, false);
+    countPath(run, program.path, doc);
+    const paths = listOf(run.found);
+    let at = run.found;
+    for (let found = run.paths; found !== null; found = found.before) {
+      at -= 1;
+      paths[at] = found.path;
+    }
+    return paths;
+  } catch {
+    return [];
+  }
+}
+
+function apply(program, doc) {
+  try {
+    // The whole selection is made before anything is written: a limit can
+    // only be passed while nothing has been changed yet.
+    const run = begin(program, doc, false, true);
+    countPath(run, program.path, doc);
+    let count = 0;
+    if (program.action === 'remove') count = removeSelected(run);
+    else if (!program.idle) count = actOnSelected(program, run);
+    return { ok: true, changed: count !== 0, count, root: run.root, error: null };
+  } catch (thrown) {
+    return { ok: false, changed: false, count: 0, root: doc, error: thrown === OVER_BUDGET ? 'budget-exceeded' : 'apply-failed' };
+  }
+}
+
+/**
+ * Compile one expression.
+ *
+ * @param {string} expr
+ * @param {{v2?: boolean, mergeMode?: string, allowCall?: boolean, limits?: object}} [options]
+ * @returns {Readonly<{ok: boolean, error: string|null, expr: string, action: string|null, hasAction: boolean,
+ *   matches: (doc: unknown) => boolean, evaluate: (doc: unknown) => Array<Array<string|number>>,
+ *   apply: (doc: unknown) => {ok: boolean, changed: boolean, count: number, root: unknown, error: string|null}}>}
+ */
+export function compile(expr, options) {
+  let program;
+  try {
+    program = readExpression(expr, options);
+  } catch (thrown) {
+    // Anything that is not a refusal of ours (options that throw when they
+    // are read, an expression nested deeper than the stack) is a refusal too.
+    const error = thrown === REFUSED ? refusal : 'parse-failed';
+    return freeze({
+      ok: false,
+      error,
+      expr: typeof expr === 'string' ? expr : '',
+      action: null,
+      hasAction: false,
+      matches: () => false,
+      evaluate: () => [],
+      apply: (doc) => ({ ok: false, changed: false, count: 0, root: doc, error }),
     });
   }
-  const run = (doc, prune) => {
-    try {
-      const state = newRunState(limits);
-      const found = findOwner(state, doc, path, prune, 0);
-      return state.overflow ? false : found;
-    } catch {
-      return false;
-    }
-  };
-  return Object.freeze({
+  return freeze({
     ok: true,
     error: null,
-    path,
-    test: (doc) => run(doc, false),
-    prune: (doc) => run(doc, true),
-  });
-}
-
-/**
- * uBO's `objectPruneFn` core: space-separated prune paths gated on
- * space-separated needle paths.
- *
- * @param {string} rawPrunePaths
- * @param {string} [rawNeedlePaths]
- * @returns {Readonly<object>} CompiledPruner — see the module header.
- */
-export function compilePruner(rawPrunePaths, rawNeedlePaths = '', options = {}) {
-  const split = (s) => (typeof s === 'string' ? s.trim().split(/\s+/).filter(Boolean) : []);
-  const pruneRaw = split(rawPrunePaths);
-  const needleRaw = pruneRaw.length !== 0 ? split(rawNeedlePaths) : [];
-  const bad = (error) => Object.freeze({
-    ok: false, error, paths: [], needles: [], mustProcess: () => false, prune: () => false,
-  });
-  if (pruneRaw.length === 0) return bad('no-prune-paths');
-
-  const paths = [];
-  const needles = [];
-  for (const p of pruneRaw) {
-    const c = compilePrunePath(p, options);
-    if (c.ok === false) return bad(c.error);
-    paths.push(c);
-  }
-  for (const p of needleRaw) {
-    const c = compilePrunePath(p, options);
-    if (c.ok === false) return bad(c.error);
-    needles.push(c);
-  }
-  const mustProcess = (doc) => {
-    if (isObjectLike(doc) === false) return false;
-    for (const n of needles) {
-      if (n.test(doc) === false) return false;
-    }
-    return true;
-  };
-  return Object.freeze({
-    ok: true,
-    error: null,
-    paths: Object.freeze(pruneRaw.slice()),
-    needles: Object.freeze(needleRaw.slice()),
-    mustProcess,
-    prune(doc) {
-      if (mustProcess(doc) === false) return false;
-      let modified = false;
-      for (const p of paths) {
-        if (p.prune(doc)) modified = true;
-      }
-      return modified;
-    },
+    expr,
+    action: program.action,
+    hasAction: program.action !== 'remove',
+    matches: (doc) => matches(program, doc),
+    evaluate: (doc) => evaluate(program, doc),
+    apply: (doc) => apply(program, doc),
   });
 }

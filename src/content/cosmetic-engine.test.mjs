@@ -405,12 +405,12 @@ test('characterData observation is enabled iff a text-matching rule exists (§5.
   installDom();
 
   const textEngine = engine();
-  textEngine.init({ generic: ['div:has-text(Promoted)'], domainSpecific: [] }, true);
+  textEngine.init({ generic: ['div:has-text(Promoted)'], domainSpecific: [] });
   assert.equal(StubMutationObserver.lastInstance.options.characterData, true);
   textEngine.stopObserver();
 
   const attrEngine = engine();
-  attrEngine.init({ generic: ['div:matches-attr(data-x=1)'], domainSpecific: [] }, true);
+  attrEngine.init({ generic: ['div:matches-attr(data-x=1)'], domainSpecific: [] });
   assert.equal(StubMutationObserver.lastInstance.options.characterData, false);
   attrEngine.stopObserver();
 });
@@ -536,7 +536,7 @@ test('init() starts the observer before the first procedural scan (§3.3)', () =
   installDom({ queryResults: { div: [el] } });
 
   e = engine();
-  e.init({ generic: ['div:has-text(Ad)'], domainSpecific: [] }, true);
+  e.init({ generic: ['div:has-text(Ad)'], domainSpecific: [] });
 
   // Prior code scanned first, so any mutation racing that scan was never
   // recorded as a dirty root and its stale verdict stuck.
@@ -609,23 +609,105 @@ test(':style() on <body> is refused only when the declaration blanks the page (�
   assert.equal(written.display, undefined);
 });
 
+test(':STYLE() in capitals restyles and does not hide, as :style() does', () => {
+  const written = {};
+  const p = domEl({ tagName: 'P', style: { setProperty: (prop, value) => { written[prop] = value; } } });
+  installDom({ queryResults: { p: [p] } });
+  const e = engine();
+  e.init({ generic: [], domainSpecific: ['p:STYLE(color: red)', 'p:Style(margin: 0)'], exceptions: [] });
+
+  assert.deepEqual(written, { color: 'red', margin: '0' }, 'precondition: the operator is read whatever its case');
+  // Prior code: whether a rule had ended in a restyle was asked of its text,
+  // and in lower case only. `p:STYLE(…)` restyled the element and then hid it.
+  assert.equal(e._hideQueue.has(p), false);
+  assert.equal(e._hiddenCount, 0);
+  e.stopObserver();
+
+  // Didn't re-break: a rule without the operator still hides.
+  const ad = domEl({ textContent: 'Ad' });
+  installDom({ queryResults: { div: [ad] } });
+  const hides = engine();
+  hides.init({ generic: [], domainSpecific: ['div:has-text(Ad)'], exceptions: [] });
+  assert.equal(hides._hideQueue.has(ad), true);
+  hides.stopObserver();
+});
+
+test(':style() on <body>: `! important` with a space is still a hide, and still refused (§4.23)', () => {
+  const e = engine();
+  const doc = installDom();
+  const written = {};
+  doc.body.style = { setProperty: (p, v) => { written[p] = v; } };
+
+  // CSS allows white space after the `!`, and lists use it (`0px! important`).
+  // Prior code compared `none ! important` with `none`, found them different,
+  // and handed the declaration to `setProperty`. That call happens to reject
+  // the value, so nothing was blanked; the refusal, though, is one predicate
+  // shared with the service worker, which writes the same declarations into
+  // a style sheet where `! important` is read as what it says.
+  e._applyOp(doc.body, 'style', 'display: none ! important', 'body:style(display: none ! important)');
+  e._applyOp(doc.body, 'style', 'height:0px! Important', 'body:style(height:0px! Important)');
+  assert.deepEqual(written, {});
+
+  // Didn't over-refuse: the same spelling on a declaration that restores.
+  e._applyOp(doc.body, 'style', 'overflow: auto ! important', 'body:style(overflow: auto ! important)');
+  assert.deepEqual(Object.keys(written), ['overflow']);
+});
+
 // ---------------------------------------------------------------------------
 // §5.15 — `_recordCacheAccess` was the dominant cost of a procedural run:
 // indexOf + splice on a 500-entry array, once per element per operator step.
 // ---------------------------------------------------------------------------
 
 test('LRU bookkeeping is O(1) per access, not a 500-entry array scan (§5.15)', () => {
+  // What is asserted is the work itself, not how long it took. This test used
+  // to time 250,000 accesses and require them under 200 ms: true of the code,
+  // and false of a busy machine, where the same code took 210 to 380 ms.
+  const KEYS = 500;
+  const ACCESSES = 5000;
   const e = engine();
-  for (let k = 0; k < 500; k++) e._matchCache.set(`has-text|arg${k}`, new WeakMap());
+  const work = { get: 0, delete: 0, set: 0, walks: 0 };
+  const cache = new (class extends Map {
+    get(key) { work.get += 1; return super.get(key); }
+    delete(key) { work.delete += 1; return super.delete(key); }
+    set(key, value) { work.set += 1; return super.set(key, value); }
+    keys() { work.walks += 1; return super.keys(); }
+    values() { work.walks += 1; return super.values(); }
+    entries() { work.walks += 1; return super.entries(); }
+    forEach(...args) { work.walks += 1; return super.forEach(...args); }
+    [Symbol.iterator]() { work.walks += 1; return super[Symbol.iterator](); }
+  })();
+  e._matchCache = cache;
+  const order = [];
+  for (let k = 0; k < KEYS; k++) {
+    cache.set(`has-text|arg${k}`, new WeakMap());
+    order.push(`has-text|arg${k}`);
+  }
+  for (const count of Object.keys(work)) work[count] = 0;
 
-  const started = process.hrtime.bigint();
-  for (let i = 0; i < 250000; i++) e._recordCacheAccess(`has-text|arg${i % 500}`);
-  const ms = Number(process.hrtime.bigint() - started) / 1e6;
+  for (let i = 0; i < ACCESSES; i++) {
+    const key = `has-text|arg${(i * 7) % KEYS}`;
+    e._recordCacheAccess(key);
+    // The test's own model of "least recently used first": a list, moved by hand.
+    order.splice(order.indexOf(key), 1);
+    order.push(key);
+  }
 
-  // Measured on the prior implementation: 432–485 ms. Map insertion order
-  // brings it to ~20 ms; the bound leaves an order of magnitude of headroom
-  // for a loaded CI box while still failing the array scan.
-  assert.ok(ms < 200, `LRU bookkeeping took ${ms.toFixed(1)}ms for 250k accesses`);
+  // One lookup, one removal and one insertion for an access, whatever the
+  // number of keys, and never a walk over them. The prior implementation
+  // searched and spliced a 500-entry array each time.
+  assert.deepEqual(work, { get: ACCESSES, delete: ACCESSES, set: ACCESSES, walks: 0 });
+  // The cache's own order is the order of use...
+  assert.deepEqual([...Map.prototype.keys.call(cache)], order);
+  // ...and the engine keeps no second record of it that grows with the keys.
+  for (const [name, value] of Object.entries(e)) {
+    const size = Array.isArray(value) ? value.length : (value instanceof Set || (value instanceof Map && value !== cache) ? value.size : 0);
+    assert.ok(size < KEYS, `engine.${name} holds ${size} entries after ${KEYS} keys were cached`);
+  }
+  // So the first key is the one to give up (`_evictCacheIfNeeded`).
+  e._cacheAccessLimit = KEYS - 1;
+  e._evictCacheIfNeeded();
+  assert.equal(cache.has(order[0]), false);
+  assert.equal(cache.has(order[1]), true);
 });
 
 test('a rule step reorders the LRU once, not once per element (§5.15)', () => {
@@ -670,7 +752,7 @@ test('a text operator nested in :has() still enables characterData (§5.18)', ()
   const e = engine();
   // Prior code checked only top-level `step.op`, so this very common uBO shape
   // reported `_hasTextRules === false` and the §5.28 fix never applied to it.
-  e.init({ generic: ['div:has(span:has-text(Ad))'], domainSpecific: [] }, true);
+  e.init({ generic: ['div:has(span:has-text(Ad))'], domainSpecific: [] });
   assert.equal(e._hasTextRules, true);
   assert.equal(StubMutationObserver.lastInstance.options.characterData, true);
   e.stopObserver();
@@ -727,7 +809,7 @@ test('a malformed procedural rule is dropped at ingestion, not half-applied (§5
   globalThis.MutationObserver = StubMutationObserver;
   installDom();
   const e = engine();
-  e.init({ generic: ['div:has-text(Ad', 'div:has-text(Ad)'], domainSpecific: [] }, true);
+  e.init({ generic: ['div:has-text(Ad', 'div:has-text(Ad)'], domainSpecific: [] });
 
   assert.equal(e._proceduralRules.length, 1);
   assert.equal(e._proceduralRules[0].selector, 'div:has-text(Ad)');
@@ -766,12 +848,12 @@ test('3.2: :matches-media()/:shadow()/:matches-prop()/:others()/:remove-*() are 
     'div:remove-class(cls)',
   ];
   // `div:semantic(x)` in string form rode the same hand-kept literal (§5.20).
-  e.init({ generic: rules, domainSpecific: ['div:semantic(x)'] }, true);
+  e.init({ generic: rules, domainSpecific: ['div:semantic(x)'] });
 
   // Prior code: none of these was a known operator, so `div:shadow(.x)` and
-  // its siblings were pushed to `_cssSelectors` — and, on the SW/WASM path,
-  // comma-joined into a declaration the browser then discarded whole.
-  assert.deepEqual(e._cssSelectors, []);
+  // its siblings were taken for CSS — and, on the SW/WASM path, comma-joined
+  // into a declaration the browser then discarded whole. Every one of them
+  // is a rule of the engine's: none was passed over as a plain selector.
   assert.deepEqual(e._proceduralRules.map((r) => r.selector), [...rules, 'div:semantic(x)']);
   assert.deepEqual(e._proceduralRules.map((r) => r.plan[1].op), [...UNIMPLEMENTED_OPS, 'semantic']);
 
@@ -830,9 +912,12 @@ test('3.2 (didn\'t re-break): native pseudo-classes stay CSS and known operators
   e.init({
     generic: ['.plain-ad', 'div:has(.x)', 'div:not(:is(.a, .b))', 'li:nth-child(2n+1)'],
     domainSpecific: ['div:has-text(Ad)', 'div:upward(2)', 'div:if-not(.keep)', 'div:matches-css(width: 1px)'],
-  }, true);
+  });
 
-  assert.deepEqual(e._cssSelectors, ['.plain-ad', 'div:has(.x)', 'div:not(:is(.a, .b))', 'li:nth-child(2n+1)']);
+  // The four with nothing but native pseudo-classes are CSS, which is not the
+  // engine's to apply: they became no rule of its own.
+  assert.deepEqual(e._proceduralRules.map((r) => r.selector),
+    ['div:has-text(Ad)', 'div:upward(2)', 'div:if-not(.keep)', 'div:matches-css(width: 1px)']);
   assert.deepEqual(e._proceduralRules.map((r) => r.plan[1].op), ['has-text', 'upward', 'if-not', 'matches-css']);
   e.stopObserver();
 });
@@ -900,7 +985,7 @@ test('3.2: :remove-attr() strips the named attribute and hides nothing', () => {
   const el = treeEl('div', { attrs: { 'data-ad': '1', 'data-track-id': 'x', role: 'x' } });
   installDom({ queryResults: { div: [el] } });
   const e = engine();
-  e.init({ generic: ['div:remove-attr(data-ad)'], domainSpecific: [] }, true);
+  e.init({ generic: ['div:remove-attr(data-ad)'], domainSpecific: [] });
 
   // Prior code: `remove-attr` fell through to the fail-closed default.
   assert.equal(el.hasAttribute('data-ad'), false);
@@ -920,7 +1005,7 @@ test('3.2: :remove-class() strips one class and hides nothing', () => {
   const html = treeEl('html', { className: 'show-intro-popup other' });
   installDom({ queryResults: { 'html.show-intro-popup': [html] } });
   const e = engine();
-  e.init({ generic: ['html.show-intro-popup:remove-class(show-intro-popup)'], domainSpecific: [] }, true);
+  e.init({ generic: ['html.show-intro-popup:remove-class(show-intro-popup)'], domainSpecific: [] });
 
   assert.equal(html.classList.contains('show-intro-popup'), false);
   assert.equal(html.classList.contains('other'), true);
@@ -950,7 +1035,7 @@ test('3.2: :others() keeps every subject of a selector-list base and their paths
   const t = othersFixture();
   installTree(t, { 'p.s1, p.s2': [t.s1, t.s2] });
   const e = engine();
-  e.init({ generic: [], domainSpecific: ['p.s1, p.s2:others()'] }, true);
+  e.init({ generic: [], domainSpecific: ['p.s1, p.s2:others()'] });
 
   // A per-element complement would have hidden p.s2 (and div.c) while
   // evaluating p.s1, and vice versa — the set-level reading keeps both.
@@ -968,7 +1053,7 @@ test('3.2: :others() never touches the document scaffolding', () => {
   const t = othersFixture();
   installTree(t, { 'p.s2': [t.s2] });
   const e = engine();
-  e.init({ generic: ['p.s2:others()'], domainSpecific: [] }, true);
+  e.init({ generic: ['p.s2:others()'], domainSpecific: [] });
 
   for (const root of [t.html, t.head, t.body]) {
     assert.equal(e._hideQueue.has(root), false, root.tagName);
@@ -993,7 +1078,7 @@ test('3.2: :others() skips and reports once above the element budget', () => {
   console.warn = (msg) => warnings.push(String(msg));
   try {
     const e = engine();
-    e.init({ generic: ['p.s2:others()'], domainSpecific: [] }, true);
+    e.init({ generic: ['p.s2:others()'], domainSpecific: [] });
     e._applyAllProcedural();
     e._applyAllProcedural();
     assert.equal(e._hideQueue.size, 0);
@@ -1020,7 +1105,7 @@ test('3.2: a trailing step after an action operator is rejected at ingestion', (
   globalThis.MutationObserver = StubMutationObserver;
   installDom();
   const e = engine();
-  e.init({ generic: ['div:remove-attr(x):upward(1)', 'div:others() span'], domainSpecific: [] }, true);
+  e.init({ generic: ['div:remove-attr(x):upward(1)', 'div:others() span'], domainSpecific: [] });
   assert.equal(e._proceduralRules.length, 0);
   e.stopObserver();
 });
@@ -1123,54 +1208,358 @@ test('5.10: a marker the page stamps itself does not switch hiding off', () => {
   assert.equal(e._hiddenCount, 1);
 });
 
-test('5.10: injected style ids are not fixed strings', async () => {
-  const rules = { generic: ['.plain-ad'], domainSpecific: [], exceptions: ['.keep'] };
+test('the engine adds no style element to a page, whatever it is handed', () => {
+  // The engine once carried two sheets of its own, a hide sheet and a sheet of
+  // `revert` rules for exceptions, injected as <style> elements when `init()`
+  // was called without its second argument. The content script has passed
+  // that argument on every page since the service worker took the CSS over
+  // (its user-origin sheet is in no list a page can read), so the two sheets
+  // were reachable from tests only. They are gone, and so is the argument:
+  // a plain selector handed to the engine is not the engine's business.
   const mounted = installStyleSink(installDom());
   const e = engine();
-  e.init(rules); // `proceduralOnly` off: the engine injects its own sheets
-  assert.equal(mounted.length, 2);
-  const [hide, exception] = mounted;
-
-  // Prior code: the same two names on every page, so
-  // `document.getElementById('__adblock_cosmetic_styles__')` both detected the
-  // blocker and handed the page the sheet to remove.
-  assert.notEqual(hide.id, '__adblock_cosmetic_styles__');
-  assert.notEqual(exception.id, '__adblock_exception_styles__');
-
-  // One token per document: a second module instance is what a second
-  // document's content script gets, and it rolls its own.
-  const other = await import('./cosmetic-engine.js?a-second-document');
-  const otherMounted = installStyleSink(installDom());
-  const otherEngine = new other.CosmeticEngine();
-  otherEngine.init(rules);
-  assert.equal(otherMounted.length, 2);
-  for (const node of otherMounted) {
-    assert.equal(mounted.some((m) => m.id === node.id), false, `"${node.id}" is the same in every document`);
-  }
-
-  for (const { id } of [...mounted, ...otherMounted]) {
-    assert.doesNotMatch(id, /adblock|nullify/i);
-    // Still a usable id: non-empty, and never starting with a digit.
-    assert.match(id, /^[a-z][0-9a-z]*$/);
-  }
+  // Prior code, called like this: two <style> elements in <head>.
+  e.init({ generic: ['.plain-ad'], domainSpecific: ['.site-ad'], exceptions: ['.keep'] });
+  assert.equal(mounted.length, 0);
+  assert.equal(e._proceduralRules.length, 0, 'and a plain selector is no procedural rule either');
+  assert.equal('_injectCSS' in e, false);
+  assert.equal('_injectExceptionCSS' in e, false);
   e.stopObserver();
-  otherEngine.stopObserver();
 });
 
-test('5.10 (didn\'t re-break): re-injection replaces the engine\'s own sheets and keeps their order', () => {
-  const mounted = installStyleSink(installDom());
+test('the engine still honors the exceptions it is handed (didn\'t re-break)', () => {
+  const excepted = domEl({ className: 'keep', matches: (sel) => sel === '.keep', textContent: 'Ad' });
+  const plain = domEl({ textContent: 'Ad' });
+  installDom({ queryResults: { div: [excepted, plain] } });
   const e = engine();
-  e._injectCSS(['.a']);
-  e._injectExceptionCSS(['.keep']);
-  const ids = mounted.map((node) => node.id);
+  e.init({ generic: [], domainSpecific: ['div:has-text(Ad)', 'span:has-text(Ad)'], exceptions: ['.keep', 'span:has-text(Ad)'] });
+  // An exception that names a rule drops the rule; one that matches an element spares the element.
+  assert.deepEqual(e._proceduralRules.map((rule) => rule.selector), ['div:has-text(Ad)']);
+  assert.equal(e._hideQueue.has(plain), true);
+  assert.equal(e._hideQueue.has(excepted), false);
+  e.stopObserver();
+});
 
-  // The tokens are rolled once and held in module scope, so a re-injection
-  // lands under the same ids instead of stacking a second pair of sheets.
-  e._injectCSS(['.b']);
-  e._injectExceptionCSS(['.keep-too']);
-  assert.equal(mounted.length, 2);
-  assert.deepEqual(mounted.map((node) => node.id), ids);
-  // The hide sheet stays first and the exception sheet last, so it still wins.
-  assert.match(mounted[0].textContent, /^\.b\{display:none!important/);
-  assert.match(mounted[1].textContent, /^\.keep-too\{display:revert!important/);
+// ---------------------------------------------------------------------------
+// `attributeHides` — hiding by an attribute whose name the service worker drew
+// for this document, and whose rule is in the user-origin sheet it inserted.
+// The engine used to hide with an inline style only: readable by the page as
+// the element's `style` attribute, and undone for good by one
+// `style.removeProperty('display')`, because an element the engine has hidden
+// is never looked at again.
+// ---------------------------------------------------------------------------
+
+const TOKEN = 'k4x9q2m7ab';
+
+/** An element whose attributes and inline style writes can be read back. */
+function attrEl(overrides = {}) {
+  const attrs = new Map();
+  const styled = {};
+  const styleWrites = [];
+  let writes = 0;
+  return domEl({
+    attrs,
+    styled,
+    styleWrites,
+    attributeWrites: () => writes,
+    hasAttribute: (name) => attrs.has(name),
+    getAttribute: (name) => (attrs.has(name) ? attrs.get(name) : null),
+    setAttribute: (name, value) => { writes += 1; attrs.set(name, String(value)); },
+    removeAttribute: (name) => { attrs.delete(name); },
+    style: { setProperty: (prop, value, priority) => { styled[prop] = `${value} !${priority}`; styleWrites.push(prop); } },
+    ...overrides,
+  });
+}
+
+/**
+ * Stand in for the timers, so that the engine's debounced run can be made to
+ * happen now. Returns a function that runs everything that is waiting.
+ */
+function installTimers(t) {
+  const real = { setTimeout: globalThis.setTimeout, clearTimeout: globalThis.clearTimeout };
+  let waiting = new Map();
+  let ids = 0;
+  globalThis.setTimeout = (fn) => { waiting.set(++ids, fn); return ids; };
+  globalThis.clearTimeout = (id) => { waiting.delete(id); };
+  t.after(() => { Object.assign(globalThis, real); });
+  return () => {
+    const due = [...waiting.values()];
+    waiting = new Map();
+    for (const fn of due) fn();
+    return due.length;
+  };
+}
+
+/** Count what the engine reports as blocked from here on (its report timer empties its own counter). */
+function countReports(t) {
+  const real = globalThis.chrome;
+  let reported = 0;
+  globalThis.chrome = {
+    runtime: {
+      sendMessage: (message) => {
+        if (message?.type === 'CONTENT_BLOCKED') reported += message.payload.count;
+        return Promise.resolve({});
+      },
+    },
+  };
+  t.after(() => { globalThis.chrome = real; });
+  return () => reported;
+}
+
+class RecordingObserver {
+  static instances = [];
+  constructor(callback) {
+    this.callback = callback;
+    this.options = null;
+    this.connected = false;
+    RecordingObserver.instances.push(this);
+  }
+  observe(_target, options) { this.options = options; this.connected = true; }
+  disconnect() { this.connected = false; }
+}
+
+/** Install the observer double; returns the list every observer the engine makes is added to. */
+function installObservers() {
+  RecordingObserver.instances = [];
+  globalThis.MutationObserver = RecordingObserver;
+  return RecordingObserver.instances;
+}
+const watchingToken = (observers) => observers.filter((o) => o.connected && o.options?.attributeFilter?.includes(TOKEN));
+
+/** The page takes the attribute off, and the observer is told, as a browser tells it. */
+function pageRemoves(observer, el) {
+  el.removeAttribute(TOKEN);
+  observer.callback([{ type: 'attributes', attributeName: TOKEN, target: el }]);
+}
+
+test('attributeHides: with a token an element is hidden by the attribute, and its style is not touched', () => {
+  installDom();
+  installObservers();
+  const flush = installFlushableRaf();
+  const e = new CosmeticEngine({ hideToken: TOKEN });
+  const el = attrEl();
+
+  e._hideElement(el, 'div:has-text(Ad)');
+  assert.equal(flush(), true, 'the hide was flushed');
+
+  // Prior code: no attribute, and `display` and `visibility` written inline.
+  assert.deepEqual([...el.attrs], [[TOKEN, '']]);
+  assert.deepEqual(el.styled, {});
+  // The counters and the dedupe are what they were.
+  assert.equal(e._hiddenCount, 1);
+  e._hideElement(el, 'div:has-text(Ad)');
+  assert.equal(e._hiddenCount, 1);
+  e.stopObserver();
+});
+
+test('attributeHides (didn\'t re-break): without a token an element is hidden exactly as before', () => {
+  for (const options of [undefined, {}, { hideToken: null }, { hideToken: undefined }]) {
+    installDom();
+    const observers = installObservers();
+    const flush = installFlushableRaf();
+    const e = options === undefined ? new CosmeticEngine() : new CosmeticEngine(options);
+    const el = attrEl();
+
+    e._hideElement(el, '.ad');
+    flush();
+
+    assert.deepEqual([...el.attrs], []);
+    assert.deepEqual(el.styled, { display: 'none !important', visibility: 'hidden !important' });
+    // The two writes, in the order they were always made: a page that
+    // watches `style` sees one record after the other.
+    assert.deepEqual(el.styleWrites, ['display', 'visibility']);
+    assert.equal(observers.length, 0, 'and nothing is observed on its account');
+    e.stopObserver();
+  }
+});
+
+test('attributeHides: a token that is not of the shape the worker draws is not used', () => {
+  // The name goes straight into `setAttribute`. Anything but ten characters of
+  // the worker's alphabet, with its digit in second place, is not a name the
+  // worker made, and the engine then hides the way that needs no name.
+  for (const bad of ['', 'onclick', 'spellcheck', 'style', 'K4x9q2m7ab', 'k4x9q2m7a', 'k4x9q2m7abc', '4kx9q2m7ab', 'k4x9 2m7ab', 'k4x9q2m7a]', 42, {}, ['k4x9q2m7ab']]) {
+    installDom();
+    installObservers();
+    const flush = installFlushableRaf();
+    const e = new CosmeticEngine({ hideToken: bad });
+    const el = attrEl();
+    e._hideElement(el, '.ad');
+    flush();
+    assert.deepEqual([...el.attrs], [], `token ${JSON.stringify(bad)}`);
+    assert.deepEqual(el.styled, { display: 'none !important', visibility: 'hidden !important' });
+    e.stopObserver();
+  }
+});
+
+test('attributeHides: an element the page takes the token off is asked of the rules again, and not hidden unasked', (t) => {
+  const runTimers = installTimers(t);
+  const reported = countReports(t);
+  const node = attrEl({ textContent: 'Sponsored' });
+  installDom({ queryResults: { div: [node] } });
+  const observers = installObservers();
+  const flush = installFlushableRaf();
+  const e = new CosmeticEngine({ hideToken: TOKEN });
+  e.init({ generic: [], domainSpecific: ['div:has-text(Sponsored)'], exceptions: [] });
+  flush();
+  assert.equal(node.hasAttribute(TOKEN), true, 'precondition: hidden by the token');
+  const [observer] = watchingToken(observers);
+  assert.ok(observer, 'the token is watched once something is hidden by it');
+  assert.deepEqual(observer.options, { attributes: true, attributeFilter: [TOKEN], subtree: true });
+
+  // The page reuses the node for other content, and rebuilds its attributes.
+  node.textContent = 'An article the reader came for';
+  pageRemoves(observer, node);
+  // A put-back that does not ask: the token is on the node again before the
+  // page's next statement runs, and the article is hidden for good, since an
+  // element the engine has hidden is never looked at again.
+  assert.equal(node.hasAttribute(TOKEN), false, 'not put back unasked');
+  assert.equal(runTimers() > 0, true, 'a run of the rules was scheduled');
+  flush();
+  assert.equal(node.hasAttribute(TOKEN), false, 'no rule matches it now: it stays as the page left it');
+  assert.equal(node.attributeWrites(), 1);
+
+  // The node is an ad again (the tree observer reports such a change; here it is reported by hand).
+  node.textContent = 'Sponsored';
+  e._markDirty(node);
+  e._scheduleProceduralRun();
+  runTimers();
+  flush();
+  assert.equal(node.hasAttribute(TOKEN), true, 'a rule matches it again: hidden again');
+  // Counted when it was first hidden, and not a second time.
+  runTimers();
+  assert.equal(reported(), 1);
+  e.stopObserver();
+});
+
+test('attributeHides: an ad the page strips the token off is hidden again at the next run, four times in any second', (t) => {
+  const runTimers = installTimers(t);
+  const reported = countReports(t);
+  let now = 10_000;
+  t.mock.method(performance, 'now', () => now);
+  const ad = attrEl({ textContent: 'Sponsored' });
+  installDom({ queryResults: { div: [ad] } });
+  const observers = installObservers();
+  const flush = installFlushableRaf();
+  const e = new CosmeticEngine({ hideToken: TOKEN });
+  e.init({ generic: [], domainSpecific: ['div:has-text(Sponsored)'], exceptions: [] });
+  flush();
+  const [observer] = watchingToken(observers);
+  /** The page takes the token off; the rules are asked; the frame is drawn. */
+  const strip = () => { pageRemoves(observer, ad); runTimers(); flush(); return ad.hasAttribute(TOKEN); };
+
+  // Prior code (and the inline style today): taken off once, visible for good.
+  assert.equal(strip(), true, 'hidden again');
+  now += 100;
+  assert.equal(strip(), true);
+  now += 100;
+  assert.equal(strip(), true);
+  now += 100;
+  assert.equal(strip(), true, 'the fourth time in the second too');
+  now += 100;
+  assert.equal(strip(), false, 'not the fifth');
+  // Released, not forgotten: once a second has passed since the first of the
+  // four, the next run hides it again without the page doing anything.
+  now = 10_000 + 999;
+  e._scheduleProceduralRun(); runTimers(); flush();
+  assert.equal(ad.hasAttribute(TOKEN), false, 'not inside the second');
+  now = 10_000 + 1000;
+  e._scheduleProceduralRun(); runTimers(); flush();
+  assert.equal(ad.hasAttribute(TOKEN), true, 'a second after the first of the four');
+  // The window slides: three of the last four are still inside it, so one
+  // more now is the fourth, and the next is refused. No boundary lets eight
+  // through in a row.
+  assert.equal(strip(), false);
+  now += 100;                      // 10,100 + 1000: the second of the first four has left the window
+  e._scheduleProceduralRun(); runTimers(); flush();
+  assert.equal(ad.hasAttribute(TOKEN), true);
+  assert.equal(strip(), false);
+  runTimers();
+  assert.equal(reported(), 1, 'and all of it was one hide to the counters');
+  e.stopObserver();
+});
+
+test('attributeHides: the engine\'s own writes, and elements it did not hide, cause no write', () => {
+  installDom();
+  const observers = installObservers();
+  const flush = installFlushableRaf();
+  const e = new CosmeticEngine({ hideToken: TOKEN });
+  const el = attrEl();
+  const stranger = attrEl();
+  e._hideElement(el, 'div:has-text(Ad)');
+  flush();
+  const [observer] = watchingToken(observers);
+  const writesAfterHide = el.attributeWrites();
+  assert.equal(writesAfterHide, 1);
+
+  // The record a browser delivers for the engine's own `setAttribute`: the
+  // attribute is there. Answering it with another write would be a loop.
+  observer.callback([{ type: 'attributes', attributeName: TOKEN, target: el }]);
+  observer.callback([{ type: 'attributes', attributeName: TOKEN, target: el }]);
+  assert.equal(el.attributeWrites(), writesAfterHide);
+
+  // The page plays with the name on an element of its own.
+  stranger.setAttribute(TOKEN, '');
+  const strangerWrites = stranger.attributeWrites();
+  pageRemoves(observer, stranger);
+  assert.equal(stranger.attributeWrites(), strangerWrites);
+  assert.equal(stranger.hasAttribute(TOKEN), false);
+  // And none of it made the engine run its rules again: only an element of
+  // its own that has lost the token is a reason for that.
+  assert.equal(e._proceduralDebounce, null);
+  e.stopObserver();
+});
+
+test('attributeHides: the token is not a reason for the engine\'s other observers to run', () => {
+  const ad = attrEl({ textContent: 'Ad' });
+  installDom({ queryResults: { div: [ad], '[data-state]': [] } });
+  const observers = installObservers();
+  const flush = installFlushableRaf();
+  const e = new CosmeticEngine({ hideToken: TOKEN });
+  e.init({ generic: [], domainSpecific: ['div:has-text(Ad)', '[data-state]:watch-attr(data-state):has-text(x)'], exceptions: [] });
+  flush();
+  assert.equal(ad.hasAttribute(TOKEN), true, 'precondition: the rule hid the element by the token');
+
+  const others = observers.filter((o) => !o.options?.attributeFilter?.includes(TOKEN));
+  assert.equal(others.length, 2, 'the tree observer and the watch-attr observer');
+  for (const observer of others) {
+    // Neither is told about an attribute unless a rule named it.
+    const told = observer.options.attributes === true
+      && (observer.options.attributeFilter === undefined || observer.options.attributeFilter.includes(TOKEN));
+    assert.equal(told, false, JSON.stringify(observer.options));
+  }
+  assert.deepEqual(others.find((o) => o.options.attributes).options.attributeFilter, ['data-state']);
+  e.stopObserver();
+});
+
+test('attributeHides: the token is no longer watched once the document goes away', () => {
+  installDom();
+  const observers = installObservers();
+  const flush = installFlushableRaf();
+  const e = new CosmeticEngine({ hideToken: TOKEN });
+  const el = attrEl();
+  e._hideElement(el, 'div:has-text(Ad)');
+  flush();
+  assert.equal(watchingToken(observers).length, 1);
+
+  e.stopObserver();
+  assert.equal(watchingToken(observers).length, 0);
+  // A hide that was still queued does not start it again.
+  const late = attrEl();
+  e._hideElement(late, 'div:has-text(Ad)');
+  flush();
+  assert.equal(watchingToken(observers).length, 0);
+});
+
+test('attributeHides (didn\'t re-break): :remove() still removes, token or not', () => {
+  installDom();
+  installObservers();
+  const flush = installFlushableRaf();
+  const e = new CosmeticEngine({ hideToken: TOKEN });
+  let removed = 0;
+  const el = attrEl({ parentElement: domEl(), remove: () => { removed += 1; } });
+  e._removeElement(el, 'div:remove()');
+  flush();
+  assert.equal(removed, 1);
+  assert.deepEqual([...el.attrs], []);
+  e.stopObserver();
 });

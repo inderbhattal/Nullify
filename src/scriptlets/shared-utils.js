@@ -6,6 +6,29 @@
  * escaping, and matching behavior.
  */
 
+// Taken as the bundle loads. A page, or a rule of ours, can replace every one
+// of these afterwards, and what this file does for the other scriptlets (the
+// toString mask above all) must not go through the replacement.
+const ReflectApply = Reflect.apply;
+const ProxyCtor = Proxy;
+const createObject = Object.create;
+const getOwnDescriptor = Reflect.getOwnPropertyDescriptor;
+const defineOwn = Reflect.defineProperty;
+const hasOwn = Object.prototype.hasOwnProperty;
+const weakMapGet = WeakMap.prototype.get;
+const weakMapSet = WeakMap.prototype.set;
+
+/**
+ * The argument at `index` of a call, or undefined when the call has none
+ * there. Reading `args[0]` of an empty list is a property read like any other:
+ * nothing is there, so it goes to Array.prototype, where a page can have put a
+ * getter. The native a wrapper stands in front of reads no argument it was not
+ * given, and neither may the wrapper.
+ */
+export function argAt(args, index) {
+  return index < args.length ? args[index] : undefined;
+}
+
 /**
  * A pattern is a regex literal only when it both starts AND ends with `/` and
  * anything after the closing slash is a valid flag. Checking only "contains a
@@ -68,27 +91,36 @@ export function patternToRegex(pattern, flags = undefined, verbatim = false) {
  * no-op: `!bergblock` then blocks only URLs containing the three characters
  * `!be…`, i.e. nothing.
  *
- * @returns {{matchAll?: boolean, re?: RegExp, pattern?: string, expect: boolean}}
+ * Every field a reader looks at is the object's own, whichever kind of
+ * pattern it is: a field that was simply absent would be read from
+ * Object.prototype, where a page can put a `re` that never matches or a
+ * `matchAll` that always does.
+ *
+ * @returns {{matchAll: boolean, re: RegExp|undefined, pattern: string|undefined, expect: boolean}}
  */
 // Unlike `patternToRegex`, flags are stripped of `g`/`y` even when the caller
 // asked for them: the result is consumed by `testPattern`, which calls
 // `.test()` repeatedly on a long-lived regex without rewinding lastIndex.
 export function initPattern(pattern, options = {}) {
   if (typeof pattern !== 'string' || pattern === '') {
-    return { matchAll: true, expect: true };
+    return { matchAll: true, re: undefined, pattern: undefined, expect: true };
   }
-  const expect = options.canNegate !== true || pattern.startsWith('!') === false;
+  // The options are an object the caller wrote out: what it left out is not
+  // to be read from Object.prototype either.
+  const canNegate = ReflectApply(hasOwn, options, ['canNegate']) && options.canNegate === true;
+  const flags = ReflectApply(hasOwn, options, ['flags']) ? options.flags : undefined;
+  const expect = canNegate !== true || pattern.startsWith('!') === false;
   if (expect === false) pattern = pattern.slice(1);
   const literal = REGEX_LITERAL.exec(pattern);
   if (literal) {
     try {
-      return { re: new RegExp(literal[1], stripStatefulFlags(literal[2] || options.flags || '')), expect };
+      return { matchAll: false, re: new RegExp(literal[1], stripStatefulFlags(literal[2] || flags || '')), pattern: undefined, expect };
     } catch { /* fall through */ }
   }
-  if (options.flags !== undefined) {
-    return { re: new RegExp(escapeRegex(pattern), stripStatefulFlags(options.flags)), expect };
+  if (flags !== undefined) {
+    return { matchAll: false, re: new RegExp(escapeRegex(pattern), stripStatefulFlags(flags)), pattern: undefined, expect };
   }
-  return { pattern, expect };
+  return { matchAll: false, re: undefined, pattern, expect };
 }
 
 /** Companion to `initPattern`: test a haystack, honouring the `!` inversion. */
@@ -417,20 +449,25 @@ function installToStringMask() {
   // `Function.prototype.toString` after we installed ours.
   if (installedToString !== null && Function.prototype.toString === installedToString) return true;
   const nativeToString = nativeFunctionToString;
-  const proxiedToString = new Proxy(nativeToString, {
-    apply(target, thisArg, args) {
-      let fn = thisArg;
-      for (;;) {
-        const inner = nativeSources.get(fn);
-        if (inner === undefined) break;
-        fn = inner;
-      }
-      return Reflect.apply(target, fn, args);
-    },
-  });
+  // The handler has no prototype, so a trap it does not have is not found on
+  // Object.prototype (a page's `get` there would be handed the native
+  // `toString`, which prints every wrapper as what it is). And it calls
+  // nothing by name: a rule can hook `WeakMap.prototype.get` or
+  // `Reflect.apply`, and would otherwise be asked about every `toString`.
+  const traps = createObject(null);
+  traps.apply = (target, thisArg, args) => {
+    let fn = thisArg;
+    for (;;) {
+      const inner = ReflectApply(weakMapGet, nativeSources, [fn]);
+      if (inner === undefined) break;
+      fn = inner;
+    }
+    return ReflectApply(target, fn, args);
+  };
+  const proxiedToString = new ProxyCtor(nativeToString, traps);
   // …including for `Function.prototype.toString` itself, so
   // `fn.toString.toString()` reports native source rather than this proxy.
-  nativeSources.set(proxiedToString, nativeToString);
+  ReflectApply(weakMapSet, nativeSources, [proxiedToString, nativeToString]);
   try {
     Function.prototype.toString = proxiedToString;
   } catch { /* frozen prototype — wrappers keep their own source */ }
@@ -467,17 +504,39 @@ function installToStringMask() {
 export function maskNative(wrapper, native) {
   if (typeof wrapper !== 'function' || typeof native !== 'function') return null;
   let masked = installToStringMask();
-  nativeSources.set(wrapper, native);
-  for (const key of ['name', 'length']) {
-    const desc = Object.getOwnPropertyDescriptor(native, key);
-    if (desc === undefined) continue;
-    try {
-      Object.defineProperty(wrapper, key, desc);
-    } catch {
-      masked = false; // a frozen wrapper keeps its own name and arity
-    }
-  }
+  ReflectApply(weakMapSet, nativeSources, [wrapper, native]);
+  // A frozen wrapper keeps its own name and arity.
+  if (copyOwnProperty(native, wrapper, 'name') === false) masked = false;
+  if (copyOwnProperty(native, wrapper, 'length') === false) masked = false;
   return masked ? wrapper : null;
+}
+
+/**
+ * Give `to` the own property `key` of `from`, as it is. The descriptor that is
+ * handed over has no prototype: the one the engine returns inherits from
+ * Object.prototype, and with a `get` or a `value` a page has put there it
+ * describes an accessor and a value at once, which is refused.
+ *
+ * @returns {boolean} false when it could not be defined.
+ */
+function copyOwnProperty(from, to, key) {
+  const desc = getOwnDescriptor(from, key);
+  if (desc === undefined) return true;
+  const definition = createObject(null);
+  if (ReflectApply(hasOwn, desc, ['value'])) {
+    definition.value = desc.value;
+    definition.writable = desc.writable;
+  } else {
+    definition.get = desc.get;
+    definition.set = desc.set;
+  }
+  definition.enumerable = desc.enumerable;
+  definition.configurable = desc.configurable;
+  try {
+    return defineOwn(to, key, definition) === true;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -494,15 +553,14 @@ export function maskNative(wrapper, native) {
 export function proxyApply(owner, prop, handler) {
   const fn = owner?.[prop];
   if (typeof fn !== 'function') return null;
-  const proxied = new Proxy(fn, {
-    apply(target, thisArg, callArgs) {
-      return handler({
-        thisArg,
-        callArgs,
-        reflect: () => Reflect.apply(target, thisArg, callArgs),
-      });
-    },
+  // No prototype for the handler, and nothing called by name: see the mask.
+  const traps = createObject(null);
+  traps.apply = (target, thisArg, callArgs) => handler({
+    thisArg,
+    callArgs,
+    reflect: () => ReflectApply(target, thisArg, callArgs),
   });
+  const proxied = new ProxyCtor(fn, traps);
   maskNative(proxied, fn); // best effort: an unmasked wrapper still intercepts
   try {
     owner[prop] = proxied;
@@ -568,7 +626,7 @@ export function wrapInstanceGetter(proto, prop, transform) {
   }).get;
   maskNative(getter, nativeGetter); // best effort: see maskNative
   try {
-    Object.defineProperty(proto, prop, { ...desc, get: getter, configurable: true });
+    Object.defineProperty(proto, prop, { __proto__: null, ...desc, get: getter, configurable: true });
   } catch {
     return false;
   }
@@ -620,11 +678,12 @@ export function defineNativeGetter(target, prop, read) {
   } else {
     // Nothing native to copy from — name it the way the platform would.
     try {
-      Object.defineProperty(getter, 'name', { value: `get ${prop}`, configurable: true });
+      Object.defineProperty(getter, 'name', { __proto__: null, value: `get ${prop}`, configurable: true });
     } catch { /* frozen */ }
   }
   try {
     Object.defineProperty(target, prop, {
+      __proto__: null,
       get: getter,
       set: native?.set,
       enumerable: native?.enumerable ?? true,

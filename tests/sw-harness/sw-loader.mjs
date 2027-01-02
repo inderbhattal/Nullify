@@ -30,7 +30,19 @@
  *   - `packagedSources` serves a `rules/filter-sources.json` payload so the
  *     cosmetic/scriptlet index can actually be built in-harness; without it
  *     every list fetch fails and the index is empty, which makes "the index
- *     went silently dead" unobservable.
+ *     went silently dead" unobservable. `packagedSourcesText` serves the same
+ *     file as text that is parsed when the worker asks for it, which is what
+ *     Chrome does: an object handed over ready-made hides what the parse costs.
+ *   - `packagedSourcesVersion` serves `rules/filter-sources.version.json`,
+ *     the record the rules build writes beside the sources. Left out, the file
+ *     does not exist, as in a package built before it did, and the worker
+ *     hashes the sources themselves. `'auto'` serves a digest of the sources
+ *     being served; an object is served as given; a function is called per
+ *     request and may throw (a file that is not JSON).
+ *   - `legacyRules` (`{ cosmetic, scriptlets }`) serves rules/cosmetic-rules.json
+ *     and rules/scriptlet-rules.json, which the worker indexes when a package
+ *     has no filter sources. Read per request, so a test can change them.
+ *   - The returned `fetches` lists every URL the worker asked for, in order.
  *   - `wasm` answers the worker's request for `nullify_core_bg.wasm`
  *     (REVIEW-2026-12 W1/T1). `'real'` serves the built artifact, so the
  *     worker takes its primary, WASM-up path; a `Uint8Array` serves those
@@ -41,6 +53,7 @@
  *     every later worker in that file has it too — order tests accordingly.
  */
 
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 
 import { makeChromeStub } from './chrome-stub.mjs';
@@ -80,6 +93,9 @@ export async function loadServiceWorker({
   awaitReady = false,
   cold = false,
   packagedSources = null,
+  packagedSourcesText = null,
+  packagedSourcesVersion = null,
+  legacyRules = null,
   wasm = null,
 } = {}) {
   const chromeStub = stub ?? makeChromeStub();
@@ -100,13 +116,38 @@ export async function loadServiceWorker({
     ? new Promise((resolve) => { releaseCold = resolve; })
     : null;
 
+  const fetches = [];
+  const versionRecord = packagedSourcesVersion === 'auto'
+    ? sourcesVersionRecord(packagedSourcesText ?? (packagedSources ? JSON.stringify(packagedSources) : null))
+    : packagedSourcesVersion;
+
   globalThis.fetch = async (url) => {
+    fetches.push(String(url));
     // A cold worker is one whose critical startup has not run. Blocking the
     // very first fetch (the WASM asset) freezes startup at stage 0 with every
     // memory cache still empty.
     if (coldGate) await coldGate;
+    if (versionRecord != null && String(url).endsWith('filter-sources.version.json')) {
+      return {
+        ok: true,
+        json: async () => (typeof versionRecord === 'function' ? versionRecord(String(url)) : versionRecord),
+      };
+    }
+    // The sources are served as a file is: parsed on `json()`, and as bytes on
+    // `arrayBuffer()`, which is what the worker hashes when it has no record.
+    // The bytes of an object handed over ready-made are those of its JSON,
+    // the same text an `'auto'` record is the digest of.
+    if (packagedSourcesText != null && String(url).endsWith('filter-sources.json')) {
+      return { ok: true, json: async () => JSON.parse(packagedSourcesText), arrayBuffer: async () => bytesOf(packagedSourcesText) };
+    }
     if (packagedSources && String(url).includes('filter-sources.json')) {
-      return { ok: true, json: async () => packagedSources };
+      return { ok: true, json: async () => packagedSources, arrayBuffer: async () => bytesOf(JSON.stringify(packagedSources)) };
+    }
+    if (legacyRules && String(url).endsWith('rules/cosmetic-rules.json')) {
+      return { ok: true, json: async () => structuredClone(legacyRules.cosmetic) };
+    }
+    if (legacyRules && String(url).endsWith('rules/scriptlet-rules.json')) {
+      return { ok: true, json: async () => structuredClone(legacyRules.scriptlets) };
     }
     if (wasm && String(url).endsWith('nullify_core_bg.wasm')) {
       const source = typeof wasm === 'function' ? await wasm(String(url)) : wasm;
@@ -143,9 +184,24 @@ export async function loadServiceWorker({
   };
 
   return {
-    chrome: chromeStub, idb: idbStub, sw, hooks, teardown,
+    chrome: chromeStub, idb: idbStub, sw, hooks, teardown, fetches,
     releaseCold: () => releaseCold(),
   };
+}
+
+/**
+ * The record the rules build writes for a filter-sources.json with this text
+ * (scripts/build-rules.mjs, `writeFilterSourcesVersion`), or null for none.
+ */
+/** The UTF-8 bytes of a text, as the ArrayBuffer a fetch response hands out. */
+function bytesOf(text) {
+  const bytes = Buffer.from(text, 'utf8');
+  return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+}
+
+export function sourcesVersionRecord(text) {
+  if (typeof text !== 'string') return null;
+  return { sha256: createHash('sha256').update(text).digest('hex'), bytes: Buffer.byteLength(text) };
 }
 
 /** Await `predicate()` becoming truthy across a bounded number of ticks. */

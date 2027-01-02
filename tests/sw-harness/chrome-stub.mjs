@@ -187,7 +187,7 @@ function validateDnrRuleSchema(rule) {
   }
 }
 
-export function makeChromeStub({ extensionId = 'nullify-test-id' } = {}) {
+export function makeChromeStub({ extensionId = 'nullify-test-id', userScripts: userScriptsMode = 'available' } = {}) {
   const calls = new CallLog();
   const listenerEvents = [];
 
@@ -196,7 +196,10 @@ export function makeChromeStub({ extensionId = 'nullify-test-id' } = {}) {
   // callback-based (invoked async) when one is — src/shared/storage.js uses
   // the callback form, the service worker's storage.session usage the
   // promise form.
-  const storageArea = (initial = {}) => {
+  // `area` ('local', 'session', 'sync') goes into every call this area logs,
+  // beside the `api` name the three share, so a test can tell a write of the
+  // session copy of the statistics from a write to disk.
+  const storageArea = (area, initial = {}) => {
     let data = { ...initial };
     // §7.2 — a held read models the window every woken service worker starts
     // in: listeners are already firing while the restore/refresh reads are
@@ -205,7 +208,7 @@ export function makeChromeStub({ extensionId = 'nullify-test-id' } = {}) {
     let readGate = null;
     const settle = (result, cb, gate) => {
       if (typeof cb === 'function') {
-        if (gate) gate.then(() => cb(result));
+        if (gate) void gate.then(() => cb(result));
         else queueMicrotask(() => cb(result));
         return undefined;
       }
@@ -222,6 +225,10 @@ export function makeChromeStub({ extensionId = 'nullify-test-id' } = {}) {
     // directly — exactly the shape src/shared/storage.js reads.
     const READ_FAULT_MESSAGE = 'An unexpected error occurred';
     let pendingReadFault = null;
+    // One read held on its own, armed by `_holdNextRead`.
+    let pendingHeldRead = null;
+    // One-shot write fault, armed by `_failNextWrite`.
+    let pendingWriteFault = null;
     const normalizeKeys = (keys) => {
       if (keys == null) return [];
       if (typeof keys === 'string') return [keys];
@@ -238,7 +245,7 @@ export function makeChromeStub({ extensionId = 'nullify-test-id' } = {}) {
             runtime.lastError = null;
           }
         };
-        if (gate) gate.then(fire);
+        if (gate) void gate.then(fire);
         else queueMicrotask(fire);
         return undefined;
       }
@@ -269,15 +276,28 @@ export function makeChromeStub({ extensionId = 'nullify-test-id' } = {}) {
           return gate;
         };
       },
+      /**
+       * Hold the answer of the next `get` whose key list satisfies the
+       * predicate, and of no other, until the returned function is called.
+       * The answer is what storage held when the read was made: a write that
+       * lands meanwhile is not in it, which is how two overlapping reads of
+       * one key come to disagree. One-shot.
+       */
+      _holdNextRead(predicate = () => true) {
+        let open;
+        const gate = new Promise((resolve) => { open = resolve; });
+        pendingHeldRead = { predicate, gate };
+        return () => { open(); return gate; };
+      },
       get: (keys, cb) => {
         if (pendingReadFault && pendingReadFault.predicate(normalizeKeys(keys))) {
           const fault = pendingReadFault;
           pendingReadFault = null;
           fault.fired = true;
-          calls.push({ api: 'storage.get', keys, failed: true });
+          calls.push({ api: 'storage.get', area, keys, failed: true });
           return failRead(cb, readGate);
         }
-        calls.push({ api: 'storage.get', keys });
+        calls.push({ api: 'storage.get', area, keys });
         let out;
         if (keys == null) out = { ...data };
         else if (typeof keys === 'string') out = { [keys]: data[keys] };
@@ -291,23 +311,45 @@ export function makeChromeStub({ extensionId = 'nullify-test-id' } = {}) {
             out[k] = k in data ? data[k] : def;
           }
         }
+        if (pendingHeldRead && pendingHeldRead.predicate(normalizeKeys(keys))) {
+          const { gate } = pendingHeldRead;
+          pendingHeldRead = null;
+          return settle(structuredClone(out), cb, gate);
+        }
         return withReadCallback(out, cb);
       },
+      /**
+       * Make the next `set` whose keys satisfy the predicate fail the way a
+       * read does, with `runtime.lastError` set, and store nothing. One-shot.
+       * Returns `() => fired`.
+       */
+      _failNextWrite(predicate = () => true) {
+        const fault = { predicate, fired: false };
+        pendingWriteFault = fault;
+        return () => fault.fired;
+      },
       set: (entries, cb) => {
-        calls.push({ api: 'storage.set', entries });
+        if (pendingWriteFault && pendingWriteFault.predicate(Object.keys(entries))) {
+          const fault = pendingWriteFault;
+          pendingWriteFault = null;
+          fault.fired = true;
+          calls.push({ api: 'storage.set', area, entries, failed: true });
+          return failRead(cb, null);
+        }
+        calls.push({ api: 'storage.set', area, entries });
         // Clone like real chrome.storage does — storing live references lets
         // later in-memory mutations silently rewrite "persisted" state.
         Object.assign(data, structuredClone(entries));
         return withCallback(undefined, cb);
       },
       remove: (keys, cb) => {
-        calls.push({ api: 'storage.remove', keys });
+        calls.push({ api: 'storage.remove', area, keys });
         const list = Array.isArray(keys) ? keys : [keys];
         for (const k of list) delete data[k];
         return withCallback(undefined, cb);
       },
       clear: (cb) => {
-        calls.push({ api: 'storage.clear' });
+        calls.push({ api: 'storage.clear', area });
         data = {};
         return withCallback(undefined, cb);
       },
@@ -436,6 +478,69 @@ export function makeChromeStub({ extensionId = 'nullify-test-id' } = {}) {
     },
     async removeCSS(injection) {
       calls.push({ api: 'scripting.removeCSS', target: injection.target });
+    },
+  };
+
+  // ---- chrome.userScripts ----
+  // Three states a worker can meet. 'available': the user has allowed user
+  // scripts. 'absent': the namespace is undefined (Chrome 138+ with the
+  // per-extension toggle off) — the stub is built without it, and a test puts
+  // `stub._userScripts` back to model the toggle being switched on.
+  // 'refusing': the namespace exists and every call rejects; flip `_refusing`
+  // to move between the two. 'throwing': reading `chrome.userScripts` itself
+  // throws, which is what Chrome before 138 does without Developer mode; flip
+  // `_throwing`.
+  const userScripts = {
+    _registered: new Map(), // id -> script
+    _refusing: userScriptsMode === 'refusing',
+    _throwing: userScriptsMode === 'throwing',
+    _enter(api, detail) {
+      calls.push({ api: `userScripts.${api}`, ...detail });
+      if (userScripts._refusing) {
+        throw new Error("The 'userScripts' API is only available for users in developer mode.");
+      }
+    },
+    async getScripts({ ids = null } = {}) {
+      const all = [...userScripts._registered.values()];
+      const out = (ids ? all.filter((s) => ids.includes(s.id)) : all).map((s) => structuredClone(s));
+      // How much code this read carried across the API boundary.
+      const codeBytes = out.reduce((n, s) => n + (s.js || []).reduce((m, src) => m + (src.code?.length || 0), 0), 0);
+      userScripts._enter('getScripts', { ids, returned: out.length, codeBytes });
+      return out;
+    },
+    async register(scripts) {
+      userScripts._enter('register', { ids: scripts.map((s) => s.id) });
+      for (const script of scripts) {
+        if (userScripts._registered.has(script.id)) throw new Error(`Duplicate script ID '${script.id}'`);
+        if (!Array.isArray(script.matches) || script.matches.length === 0) throw new Error('matches must be specified');
+        if (!Array.isArray(script.js) || script.js.length === 0) throw new Error('js must be a non-empty array');
+        for (const source of script.js) {
+          if ((typeof source.code === 'string') === (typeof source.file === 'string')) {
+            throw new Error('Exactly one of file or code must be specified');
+          }
+        }
+      }
+      for (const script of scripts) userScripts._registered.set(script.id, structuredClone(script));
+    },
+    async update(scripts) {
+      userScripts._enter('update', { ids: scripts.map((s) => s.id) });
+      for (const script of scripts) {
+        if (!userScripts._registered.has(script.id)) throw new Error(`Nonexistent script ID '${script.id}'`);
+      }
+      for (const script of scripts) {
+        userScripts._registered.set(script.id, { ...userScripts._registered.get(script.id), ...structuredClone(script) });
+      }
+    },
+    async unregister({ ids = null } = {}) {
+      userScripts._enter('unregister', { ids });
+      if (ids === null) {
+        userScripts._registered.clear();
+        return;
+      }
+      for (const id of ids) {
+        if (!userScripts._registered.has(id)) throw new Error(`Nonexistent script ID '${id}'`);
+      }
+      for (const id of ids) userScripts._registered.delete(id);
     },
   };
 
@@ -582,6 +687,9 @@ export function makeChromeStub({ extensionId = 'nullify-test-id' } = {}) {
   };
 
   // ---- chrome.action ----
+  // A call without `tabId` sets the extension's default, which every tab
+  // shows unless it has a value of its own; in `_badges` it sits under the
+  // key `undefined`.
   const action = {
     _badges: new Map(), // tabId -> { text, color }
     async setBadgeText({ text, tabId }) {
@@ -595,6 +703,21 @@ export function makeChromeStub({ extensionId = 'nullify-test-id' } = {}) {
       const entry = action._badges.get(tabId) || {};
       entry.color = color;
       action._badges.set(tabId, entry);
+    },
+    /** What the toolbar shows on a tab: its own values, else the defaults. */
+    _shown(tabId) {
+      const own = action._badges.get(tabId) || {};
+      const defaults = action._badges.get(undefined) || {};
+      return { text: own.text ?? defaults.text ?? '', color: own.color ?? defaults.color ?? null };
+    },
+    /**
+     * A tab committed a new document. Chrome then drops every value an
+     * extension set for that tab (text, colour, title, icon); the defaults
+     * stay. The worker is not told: it learns of the commit from
+     * webNavigation, like anyone.
+     */
+    _tabNavigated(tabId) {
+      action._badges.delete(tabId);
     },
   };
 
@@ -618,15 +741,16 @@ export function makeChromeStub({ extensionId = 'nullify-test-id' } = {}) {
     },
   };
 
-  return {
+  const stub = {
     runtime,
     storage: {
-      local: storageArea(),
-      session: storageArea(),
-      sync: storageArea(),
+      local: storageArea('local'),
+      session: storageArea('session'),
+      sync: storageArea('sync'),
     },
     declarativeNetRequest: dnr,
     scripting,
+    _userScripts: userScripts,
     tabs,
     webNavigation,
     alarms,
@@ -652,4 +776,22 @@ export function makeChromeStub({ extensionId = 'nullify-test-id' } = {}) {
     },
     _matchesPattern: matchesPattern,
   };
+
+  if (userScriptsMode !== 'absent') {
+    Object.defineProperty(stub, 'userScripts', {
+      configurable: true,
+      enumerable: true,
+      get() {
+        if (userScripts._throwing) {
+          throw new Error("The 'userScripts' API is only available for users in developer mode.");
+        }
+        return userScripts;
+      },
+      // A test that assigns the namespace gets a plain property again.
+      set(value) {
+        Object.defineProperty(stub, 'userScripts', { configurable: true, enumerable: true, writable: true, value });
+      },
+    });
+  }
+  return stub;
 }

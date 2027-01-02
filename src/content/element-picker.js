@@ -13,8 +13,8 @@
  */
 
 import { isProceduralSelector, PROC_OP_REGEX, NATIVE_FUNCTIONAL_PSEUDO_CLASSES } from '../shared/proc-ops.js';
-import { normalizeHostname } from '../shared/hostname.js';
-import { isPublicSuffix } from '../shared/psl.js';
+import { hostnameOf, restAfterWww, withoutWww } from '../shared/hostname-core.js';
+import { createSuffixAnswers } from '../shared/suffix-answers.js';
 
 const PICKER_HIGHLIGHT_ID = '__adblock_picker_highlight__';
 const PICKER_OVERLAY_ID   = '__adblock_picker_overlay__';
@@ -48,6 +48,55 @@ const KEY_EVENTS = ['keydown', 'keypress', 'keyup'];
 // `click` alone left mousedown/pointerdown reaching the page (§5.17).
 const POINTER_EVENTS = ['mousedown', 'pointerdown'];
 
+// ---------------------------------------------------------------------------
+// Public suffixes, by asking
+// ---------------------------------------------------------------------------
+// Three of the picker's decisions turn on the public-suffix table: whether the
+// page's `www.` label may be dropped from a rule's scope, whether the site is
+// itself a suffix (no rule is scoped to one), and whether the host an element
+// loads from is one (no `||host^` blocks one). The table is 84 KB of source,
+// and this module is part of the script that every frame of every site loads,
+// for a picker most of them never open. So the table stays with the service
+// worker, which is asked when the picker is opened and when an element is
+// picked (src/shared/suffix-answers.js), and its answers are kept here.
+//
+// The worker's gate has the table and decides what is saved
+// (`isPickerSafeUserFilterLine`). What is decided here is what the dialog
+// offers. While an answer is missing, each reading below is the one that
+// offers the narrower rule, and the gate refuses the line if the truth was the
+// other one: with or without answers, nothing wider than the table allows is
+// saved.
+
+let suffixStore = null;
+/**
+ * The worker's answers. The store is made when the picker first needs one,
+ * not when this module is evaluated: that happens in every frame, and nearly
+ * none of them opens the picker. Exported for tests, which answer from the
+ * table.
+ */
+export function pickerSuffixes() {
+  suffixStore ??= createSuffixAnswers();
+  return suffixStore;
+}
+
+/** Keep a `www.` label unless the worker has said what follows it is an ordinary name. */
+const mayBeSuffix = (host) => pickerSuffixes().get(host) !== false;
+/** Has the worker said `host` is a public suffix? */
+const isKnownSuffix = (host) => pickerSuffixes().get(host) === true;
+
+// How long a picked element's dialog waits for answers it does not have. The
+// page's own are asked for when the picker is opened, so a click nearly always
+// finds them here and waits for nothing; the wait is for a worker that had to
+// be started to answer.
+const SUFFIX_WAIT_MS = 250;
+// Counts picks and closes, so an answer that arrives for an element that is no
+// longer the one being shown opens nothing.
+let dialogTurn = 0;
+// The dialog on screen: what it was drawn for, and how to read what the user
+// has chosen in it. Kept so that it can be drawn again for the same element
+// without losing that (`updatePickerDialog`).
+let shownDialog = null;
+
 /** True in a subframe. The picker is a top-frame-only UI (§4.24). */
 function isSubframe() {
   return typeof window !== 'undefined' && window.top !== window;
@@ -69,6 +118,10 @@ export function activatePicker(options = {}) {
   pickerActive = true;
   navStack = [];
   currentNavTarget = null;
+  // Ask now what every rule made on this page will turn on, so the answers
+  // are here before the first click. Not awaited: `learn` never rejects, and a
+  // picker that waited for the worker would not open while it is starting.
+  void pickerSuffixes().learn(suffixQuestions(null));
   injectPickerStyles();
   createOverlay();
   document.addEventListener('mousemove', onMouseMove, { capture: true, passive: true });
@@ -81,6 +134,7 @@ export function activatePicker(options = {}) {
 export function deactivatePicker() {
   if (!pickerActive) return;
   pickerActive = false;
+  dialogTurn += 1;
   document.removeEventListener('mousemove', onMouseMove, { capture: true });
   document.removeEventListener('click', onClick, { capture: true });
   for (const type of KEY_EVENTS) document.removeEventListener(type, onKeyEvent, { capture: true });
@@ -567,13 +621,84 @@ function hasInvalidUniversalUsage(s) {
 
 /**
  * The site a picked rule is scoped to — the cosmetic `site##` prefix and the
- * network `domain=` alike. `normalizeHostname` drops a leading `www.` only
- * when what remains is not a public suffix: the old `replace(/^www\./, '')`
- * cut the registrable `www.ck` to the suffix `ck`, scoping the rule to every
- * `.ck` site (PICKER-2026-09 PK2a).
+ * network `domain=` alike. It is the page's host without a leading `www.`,
+ * and the label is dropped only when what remains is not a public suffix: the
+ * old `replace(/^www\./, '')` cut the registrable `www.ck` to the suffix
+ * `ck`, scoping the rule to every `.ck` site (PICKER-2026-09 PK2a). This is
+ * `normalizeHostname` (src/shared/hostname.js) with the table's answer taken
+ * from the worker; until it has answered the label stays, and the rule is
+ * scoped to `www.example.com`: narrower, and still this page.
  */
 function siteScope() {
-  return normalizeHostname(location.hostname);
+  return withoutWww(hostnameOf(location.hostname), mayBeSuffix);
+}
+
+/**
+ * The hosts whose public-suffix answers the lines offered for `el` can turn
+ * on: the page's own, with and without its `www.` label, and the host `el`
+ * loads from. Without `el`, the page's alone.
+ *
+ * Deliberately every host an answer could matter for, and now and then one
+ * more: a host that is asked about needlessly is one more entry in a message
+ * sent on a click, and one that is needed and not asked about would leave a
+ * line on its cautious reading for good. Two kinds are never asked about. A
+ * page with no host scopes no rule and gets no network rule, so nothing is.
+ * And no name longer than a hostname can be: the scope checks refuse it
+ * before they look at an answer.
+ */
+function suffixQuestions(el) {
+  const page = hostnameOf(location.hostname);
+  if (!page) return [];
+  const resource = el ? webResource(el) : null;
+  return [page, restAfterWww(page), resource && resolveUrl(resource.url).hostname.toLowerCase()]
+    .filter((host) => host && host.length <= MAX_HOSTNAME_LENGTH);
+}
+
+/**
+ * Call `render` when the worker has answered everything the lines for `target`
+ * turn on, or after SUFFIX_WAIT_MS without those answers, whichever comes
+ * first; in the same task when they are here already.
+ *
+ * If the wait ran out first and the answers come after it, `render` is called
+ * a second time. The lines are made from the answers each time they are
+ * needed, when Create is pressed as well, so a dialog left as it was drawn
+ * would show one rule and send another, or none.
+ *
+ * `render` is not called once the picker is closed or another element is
+ * being shown.
+ *
+ * @returns {boolean} whether `render` has run already
+ */
+function whenSuffixesKnown(target, render) {
+  // Before anything else: a pick that has nothing to wait for must still
+  // retire one that is waiting.
+  const turn = ++dialogTurn;
+  const answers = pickerSuffixes();
+  const hosts = suffixQuestions(target);
+  if (answers.has(hosts)) {
+    render();
+    return true;
+  }
+  const current = () => turn === dialogTurn && pickerActive;
+  let drawn = false;
+  const timer = setTimeout(() => {
+    if (drawn || !current()) return;
+    drawn = true;
+    render();
+  }, SUFFIX_WAIT_MS);
+  // `learn` resolves whether or not the worker answered, and never rejects.
+  void answers.learn(hosts).then((known) => {
+    clearTimeout(timer);
+    if (!current()) return;
+    // Not drawn yet: draw now, with the answers, or without them when the
+    // question failed (no reply is coming to wait for). Drawn without them
+    // and now they are here: draw again.
+    if (!drawn || known) {
+      drawn = true;
+      render();
+    }
+  });
+  return false;
 }
 
 /**
@@ -584,8 +709,8 @@ function siteScope() {
  * (review R5).
  */
 function scopeRefusal(site) {
-  if (!site || !SITE_HOSTNAME.test(site)) return 'its name can\'t scope a rule';
-  if (isPublicSuffix(site)) return 'it is a public suffix, shared by many sites';
+  if (!site || site.length > MAX_HOSTNAME_LENGTH || !SITE_HOSTNAME.test(site)) return 'its name can\'t scope a rule';
+  if (isKnownSuffix(site)) return 'it is a public suffix, shared by many sites';
   if (NUMERIC_TAIL.test(site) && !IPV4.test(site)) return 'it is not a whole IP address';
   if (isSingleLabel(site)) return 'a single-label name reaches every host under it';
   return null;
@@ -999,12 +1124,25 @@ const SITE_HOSTNAME = /^[a-z0-9-]+(?:\.[a-z0-9-]+)*$/;
 const NUMERIC_TAIL = /(?:^|\.)(?:\d+|0x[0-9a-f]*)\.?$/;
 const IPV4 = /^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/;
 
+// The longest a hostname can be. A longer name is no host to block and no
+// scope, here and at the gate (`MAX_HOSTNAME_LENGTH` in the service worker).
+const MAX_HOSTNAME_LENGTH = 253;
+
+/**
+ * Its trailing dots aside, has `host` no dot? Counted by hand:
+ * `host.replace(/\.+$/, '')` is quadratic in a run of dots that is not at the
+ * end, and the host of an element's URL is the page's to choose.
+ */
 function isSingleLabel(host) {
-  return !host.startsWith('[') && !host.replace(/\.+$/, '').includes('.');
+  if (host.startsWith('[')) return false;
+  let end = host.length;
+  while (end > 0 && host.charCodeAt(end - 1) === 46) end -= 1;
+  return end === 0 || host.lastIndexOf('.', end - 1) === -1;
 }
 
 function scopeTooBroad(host) {
-  return isPublicSuffix(host) || (NUMERIC_TAIL.test(host) && !IPV4.test(host)) || isSingleLabel(host);
+  return host.length > MAX_HOSTNAME_LENGTH || isKnownSuffix(host) ||
+    (NUMERIC_TAIL.test(host) && !IPV4.test(host)) || isSingleLabel(host);
 }
 
 const NETWORK_TYPES = new Set(['image', 'subdocument', 'media', 'object']);
@@ -1095,6 +1233,11 @@ function elementResources(el) {
   }
 }
 
+/** The first http(s) request `el` itself makes, with its type, if it makes one. */
+function webResource(el) {
+  return elementResources(el).find(({ url }) => /^https?:$/.test(resolveUrl(url)?.protocol));
+}
+
 /**
  * Network-block candidates for the element's own request, scoped to the site:
  * its path (or the prefix a refused character leaves), then its whole host.
@@ -1106,7 +1249,7 @@ function elementResources(el) {
  * gate cross-check; the dialog offers these from PK2b.
  */
 export function generateNetworkCandidates(el) {
-  const resource = elementResources(el).find(({ url }) => /^https?:$/.test(resolveUrl(url)?.protocol));
+  const resource = webResource(el);
   const domain = siteScope();
   if (!resource || !domain) return [];
 
@@ -1163,13 +1306,32 @@ function openPickerDialog(target) {
   for (const type of [...KEY_EVENTS, ...POINTER_EVENTS, 'click']) {
     dialog.addEventListener?.(type, stopDialogEvent);
   }
-  document.documentElement.appendChild(dialog);
+  // The dialog's lines turn on answers the worker gives (`pickerSuffixes`).
+  // They are nearly always here, and the dialog opens in this task as it
+  // always did. Otherwise it opens when they arrive, and the element stays
+  // outlined meanwhile.
+  const shown = whenSuffixesKnown(target, () => {
+    document.documentElement.appendChild(dialog);
+    updatePickerDialog(dialog);
+  });
+  if (!shown) updateHighlight(target);
+}
 
-  updatePickerDialog(dialog);
+/** What tells one offered rule from another, across two drawings of a dialog. */
+function candidateKey(candidate) {
+  if (!candidate) return '';
+  return candidate.kind === 'network'
+    ? `network ${candidate.scope} ${candidate.type} ${candidate.url}`
+    : `hide ${candidate.selector}`;
 }
 
 function updatePickerDialog(dialog) {
   const target = currentNavTarget;
+  // Drawn again for the element it already shows (an answer that came after
+  // it opened): what the user has chosen is kept where it is still offered.
+  const kept = shownDialog && shownDialog.dialog === dialog && shownDialog.target === target
+    ? shownDialog.choice()
+    : null;
   const site = siteScope();
   const refusal = scopeRefusal(site);
   const hostname = refusal ? null : site;
@@ -1188,12 +1350,18 @@ function updatePickerDialog(dialog) {
     if (scopeReason) scopeReason.textContent = `Can't limit the rule to ${site || 'this page'}: ${refusal}.`;
   }
 
-  // Select first (best) candidate by default
+  // The box as the user left it, where the site can still be scoped to and
+  // could be before. Before the preview below, which reads it.
+  if (kept?.scopable && !refusal && siteCheck) siteCheck.checked = kept.scoped;
+
+  // Select the candidate that was chosen, if it is still offered; the first
+  // (best) one otherwise.
+  const selected = Math.max(0, kept ? candidates.findIndex((c) => candidateKey(c) === kept.key) : 0);
   if (candidates.length > 0) {
-    const firstRadio = dialog.querySelector('input[type="radio"]');
-    if (firstRadio) {
-      firstRadio.checked = true;
-      updatePreview(dialog, candidates[0], scopeOf());
+    const radio = dialog.querySelectorAll('input[type="radio"]')[selected] ?? dialog.querySelector('input[type="radio"]');
+    if (radio) {
+      radio.checked = true;
+      updatePreview(dialog, candidates[selected], scopeOf());
     }
   }
 
@@ -1222,7 +1390,7 @@ function updatePickerDialog(dialog) {
     if (ruleEl && candidate) ruleEl.textContent = candidateLine(candidate, scopeOf()) ?? '';
   });
 
-  customInput?.addEventListener('input', () => {
+  const previewCustom = () => {
     const sel = customInput.value.trim();
     try {
       const count = document.querySelectorAll(sel).length;
@@ -1231,21 +1399,44 @@ function updatePickerDialog(dialog) {
     } catch {
       clearPreview();
     }
-  });
+  };
+  customInput?.addEventListener('input', previewCustom);
+  // A selector the user had typed is put back, with the caret where it was.
+  if (kept?.custom && customInput) {
+    customInput.value = kept.custom;
+    previewCustom();
+    if (kept.focused) {
+      customInput.focus?.();
+      customInput.setSelectionRange?.(kept.caret[0], kept.caret[1]);
+    }
+  }
+
+  shownDialog = {
+    dialog,
+    target,
+    choice: () => ({
+      key: candidateKey(candidates[Number(dialog.querySelector('input[type="radio"]:checked')?.value)]),
+      scopable: !refusal,
+      scoped: siteCheck?.checked === true,
+      custom: customInput?.value ?? '',
+      focused: Boolean(customInput) && document.activeElement === customInput,
+      caret: [customInput?.selectionStart ?? 0, customInput?.selectionEnd ?? 0],
+    }),
+  };
 
   // Navigation events
   dialog.querySelector('#adblock-picker-expand')?.addEventListener('click', () => {
     if (currentNavTarget.parentElement && currentNavTarget.parentElement !== document.documentElement) {
       navStack.push(currentNavTarget);
       currentNavTarget = currentNavTarget.parentElement;
-      updatePickerDialog(dialog);
+      whenSuffixesKnown(currentNavTarget, () => updatePickerDialog(dialog));
     }
   });
 
   dialog.querySelector('#adblock-picker-shrink')?.addEventListener('click', () => {
     if (navStack.length > 0) {
       currentNavTarget = navStack.pop();
-      updatePickerDialog(dialog);
+      whenSuffixesKnown(currentNavTarget, () => updatePickerDialog(dialog));
     }
   });
 
@@ -1258,15 +1449,24 @@ function updatePickerDialog(dialog) {
   });
 
   dialog.querySelector('#adblock-picker-create')?.addEventListener('click', () => {
+    // Never a press that does nothing: what cannot be saved says why.
     const candidate = chosen();
-    if (!candidate?.selector && candidate?.kind !== 'network') return;
+    if (!candidate?.selector && candidate?.kind !== 'network') {
+      showErrorInDialog(dialog, 'Nothing to save: choose one of the rules above, or type a selector.');
+      return;
+    }
 
     const rule = candidateLine(candidate, scopeOf());
-    if (!rule) return;
+    if (!rule) {
+      showErrorInDialog(dialog,
+        'This request can\'t be blocked by a rule from the picker: its host is shared by many sites, ' +
+        'or this page can\'t scope the rule. Choose another rule above.');
+      return;
+    }
     if (candidate.kind === 'network') {
-      savePickerRule(rule, null, hostname, dialog, 'network', candidate.matches);
+      void savePickerRule(rule, null, hostname, dialog, 'network', candidate.matches);
     } else {
-      savePickerRule(rule, candidate.selector, hostname, dialog);
+      void savePickerRule(rule, candidate.selector, hostname, dialog);
     }
   });
 }
@@ -1718,6 +1918,7 @@ function showErrorInDialog(dialog, msg) {
 }
 
 function removeDialog() {
+  shownDialog = null;
   document.getElementById(PICKER_DIALOG_ID)?.remove();
 }
 

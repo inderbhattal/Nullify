@@ -133,8 +133,24 @@ jobs:
       - name: Validate compiled rulesets
         run: node --test tests/compiled-rulesets.test.mjs
 
+      # The scriptlet tables (flag `docStartScriptlets`) answer in the page what
+      # the worker answers per frame. This compares the two, host by host, over
+      # the index just compiled. It reads rules/filter-sources.json, so it is
+      # skipped wherever the rules have not been built, which is everywhere but
+      # here.
+      - name: Check the scriptlet tables against the worker
+        run: node --test tests/sw-harness/sw-scriptlet-table-parity.test.mjs
+
       - name: Build extension
         run: npm run build:ext
+
+      # Ceilings on what the extension costs, in counts and bytes: Chrome calls
+      # per worker start and per frame, storage and IndexedDB reads, the size of
+      # each bundle and of a reply. Two of its groups read rules/ and dist/, so
+      # they are skipped wherever those have not been built, which is everywhere
+      # but here.
+      - name: Check performance budgets
+        run: node --test tests/perf-budget.test.mjs
 
       - name: Package extension ZIP
         env:

@@ -1,4 +1,5 @@
 import { ABORT_MESSAGE, patternToRegex } from './shared-utils.js';
+import { acceptsHooks } from './call-hooks.js';
 
 /**
  * abort-current-inline-script.js
@@ -93,6 +94,7 @@ export function abortCurrentInlineScript(prop, search, context) {
 
   try {
     Object.defineProperty(obj, lastProp, {
+      __proto__: null,
       configurable: true,
       enumerable: true,
       get() {
@@ -112,6 +114,15 @@ export function abortCurrentInlineScript(prop, search, context) {
         }
       },
     });
+    // A rule that hooks this same path afterwards (noeval-if on `eval`, nobab
+    // on `setTimeout`) is put underneath the trap. Not when the trap stands
+    // in front of an accessor of the page's own: its setter is not handed one.
+    if (!accessor) {
+      acceptsHooks(Object.getOwnPropertyDescriptor(obj, lastProp).set, {
+        read: () => value,
+        store: (hook) => { value = hook; },
+      });
+    }
   } catch { /* sealed object — nothing to trap */ }
 }
 
@@ -125,6 +136,7 @@ function deferUntilParentExists(obj, p, rearm) {
   const originalDescriptor = Object.getOwnPropertyDescriptor(obj, p);
   try {
     Object.defineProperty(obj, p, {
+      __proto__: null,
       configurable: true,
       enumerable: true,
       get() {
@@ -132,7 +144,7 @@ function deferUntilParentExists(obj, p, rearm) {
       },
       set(value) {
         if (originalDescriptor?.set) originalDescriptor.set(value);
-        Object.defineProperty(obj, p, { configurable: true, writable: true, value });
+        Object.defineProperty(obj, p, { __proto__: null, configurable: true, writable: true, value });
         if (settled) return;
         settled = true;
         rearm();

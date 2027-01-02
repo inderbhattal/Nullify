@@ -1,6 +1,6 @@
 {
   "name": "nullify",
-  "version": "4.12.0",
+  "version": "4.13.0",
   "description": "A powerful MV3 Chrome ad blocker with uBlock Origin-level features",
   "type": "module",
   "engines": {
@@ -18,6 +18,8 @@
     "dev": "npm run build:wasm && npm run build:rules && webpack --mode development --watch",
     "lint": "eslint src/ scripts/ tests/ --ext .js,.mjs",
     "test": "node --test",
+    "perf:baseline": "node scripts/perf/run-all.mjs",
+    "perf:diff": "node scripts/perf/diff.mjs",
     "clean": "rm -rf dist/ && find rules/ -name '*.json' ! -name 'system-unbreak.json' -delete && rm -rf _metadata && rm -rf rules/skipped",
     "clean:all": "npm run clean && rm -rf node_modules/",
     "version:sync": "node scripts/version.mjs",

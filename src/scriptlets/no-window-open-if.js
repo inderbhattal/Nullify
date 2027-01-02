@@ -1,4 +1,6 @@
-import { initPattern, proxyApply, testPattern } from './shared-utils.js';
+import {
+  argAt, initPattern, proxyApply, testPattern,
+} from './shared-utils.js';
 
 /**
  * no-window-open-if.js / prevent-window-open.js — Prevent window.open calls.
@@ -24,7 +26,7 @@ export function noWindowOpenIf(pattern, delay, decoy) {
     const { callArgs } = context;
     // uBO tests the concatenation of all three arguments, not just the URL:
     // popunder code routinely puts its marker in the window name or features.
-    const haystack = `${callArgs[0] ?? ''}${callArgs[1] ?? ''}${callArgs[2] ?? ''}`;
+    const haystack = `${argAt(callArgs, 0) ?? ''}${argAt(callArgs, 1) ?? ''}${argAt(callArgs, 2) ?? ''}`;
     if (testPattern(details, haystack) === false) return context.reflect();
     return decoy ? Reflect.apply(origOpen, window, ['about:blank']) : null;
   });

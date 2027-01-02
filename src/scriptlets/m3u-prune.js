@@ -1,4 +1,6 @@
-import { proxyApply, toMatcher, wrapInstanceGetter } from './shared-utils.js';
+import {
+  argAt, proxyApply, toMatcher, wrapInstanceGetter,
+} from './shared-utils.js';
 
 /**
  * m3u-prune.js
@@ -39,7 +41,7 @@ export function m3uPrune(m3uPattern, urlPattern) {
   };
 
   proxyApply(window, 'fetch', (context) => {
-    const input = context.callArgs[0];
+    const input = argAt(context.callArgs, 0);
     const url = typeof input === 'string' ? input : input?.url || '';
     if (!matchUrl(url)) return context.reflect();
     return pruneResponse(context);
@@ -58,7 +60,7 @@ export function m3uPrune(m3uPattern, urlPattern) {
 
   proxyApply(XHR.prototype, 'open', (context) => {
     const { thisArg, callArgs } = context;
-    if (matchUrl(String(callArgs[1] ?? ''))) targets.set(thisArg, true);
+    if (matchUrl(String(argAt(callArgs, 1) ?? ''))) targets.set(thisArg, true);
     else targets.delete(thisArg);
     return context.reflect();
   });

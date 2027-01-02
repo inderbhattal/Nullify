@@ -28,6 +28,8 @@ import vm from 'node:vm';
 
 import { PROC_OP_REGEX } from '../shared/proc-ops.js';
 import { normalizeHostname } from '../shared/hostname.js';
+import { hostnameOf } from '../shared/hostname-core.js';
+import { LEFT_MARK, RELAY_HOOK, leftToWorkerOnce } from '../shared/scriptlet-channel.js';
 
 const SOURCE_URL = new URL('./content-main.js', import.meta.url);
 
@@ -46,12 +48,13 @@ async function moduleBody() {
 /** Records every call the engine receives, so ordering can be asserted. */
 class FakeEngine {
   static instances = [];
-  constructor() {
+  constructor(options) {
+    this.options = options;
     this.calls = [];
     this.rules = null;
     FakeEngine.instances.push(this);
   }
-  init(rules) { this.rules = rules; this.calls.push('init'); }
+  init(...args) { this.rules = args[0]; this.initArgs = args; this.calls.push('init'); }
   _applyAllProcedural() { this.calls.push('_applyAllProcedural'); }
   _scheduleProceduralRun() { this.calls.push('_scheduleProceduralRun'); }
   stopObserver() { this.calls.push('stopObserver'); }
@@ -134,10 +137,14 @@ function makeEnv({
     activatePicker: (options) => state.pickerCalls.push(['activate', options]),
     deactivatePicker: () => state.pickerCalls.push(['deactivate']),
     // The real helper: which hostname this module reports is the point of Y2.
-    normalizeHostname,
+    hostnameOf,
     resolvePageRules: (res) => res?.rules ?? { generic: [], domainSpecific: [], exceptions: [] },
     // The real shared list: the point of §3.2 is that this module reads it.
     PROC_OP_REGEX,
+    // The real name: the relay bundle and this one must agree on it.
+    RELAY_HOOK,
+    // The real question: the relay asks it too, and the two share the answer.
+    leftToWorkerOnce,
   };
   context.globalThis = context;
   vm.createContext(context);
@@ -206,6 +213,60 @@ test('a healthy init response is not mistaken for an error (§4.11 didn\'t re-br
 });
 
 // ---------------------------------------------------------------------------
+// The error report itself can fail, in two ways.
+// ---------------------------------------------------------------------------
+
+/** Run `body` and return every promise rejection nothing handled meanwhile. */
+async function unhandledRejectionsDuring(body) {
+  const seen = [];
+  const onUnhandled = (reason) => { seen.push(reason); };
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    await body();
+    // An unhandled rejection is announced after the microtask queue drains.
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+  }
+  return seen.map((reason) => reason?.message ?? String(reason));
+}
+
+test('a report the worker never receives is not left as an unhandled rejection', async () => {
+  // `chrome.runtime.sendMessage` returns a promise. The `try` around the
+  // report catches only a throw at the call; a worker that cannot be reached
+  // rejects after that `try` has returned, and nothing was holding the promise.
+  const unhandled = await unhandledRejectionsDuring(async () => {
+    const env = makeEnv({
+      hostname: 'example.test',
+      sendMessage: (msg) => (msg.type === 'GET_INIT_DATA'
+        ? Promise.resolve({ error: 'init failed' })
+        : Promise.reject(new Error('Could not establish connection. Receiving end does not exist.'))),
+    });
+    await run(env);
+  });
+  assert.deepEqual(unhandled, []);
+});
+
+test('a report that throws at the call is still swallowed (didn\'t re-break)', async () => {
+  // An invalidated extension context throws synchronously.
+  let reports = 0;
+  const unhandled = await unhandledRejectionsDuring(async () => {
+    const env = makeEnv({
+      hostname: 'example.test',
+      sendMessage: (msg) => {
+        if (msg.type === 'GET_INIT_DATA') return Promise.resolve({ error: 'init failed' });
+        reports += 1;
+        throw new Error('Extension context invalidated.');
+      },
+    });
+    await run(env);
+  });
+  assert.equal(reports, 1, 'the report was attempted');
+  assert.deepEqual(unhandled, []);
+});
+
+// ---------------------------------------------------------------------------
 // §4.13 — the WASM URL attribute publishes the extension ID.
 // ---------------------------------------------------------------------------
 
@@ -243,6 +304,27 @@ test('Y2: the page hostname is reported with its `www.` label', async () => {
     await run(env);
     const init = env.state.sent.find((m) => m.type === 'GET_INIT_DATA');
     assert.equal(init.payload.hostname, expected);
+  }
+});
+
+test('the page hostname is named without the public-suffix table', async () => {
+  // This script runs in every frame of every site and asks the table nothing:
+  // it reports the host with its `www.` label. Taking `normalizeHostname` from
+  // hostname.js for that put psl.js, 84 KB of source, into every frame.
+  const source = await readFile(SOURCE_URL, 'utf8');
+  const imported = [...source.matchAll(/^import\s.*?from\s+'([^']+)';$/gm)].map((m) => m[1]);
+  assert.ok(imported.includes('../shared/hostname-core.js'), 'the table-free half');
+  assert.ok(!imported.includes('../shared/hostname.js'), 'hostname.js imports the table');
+  assert.ok(!imported.includes('../shared/psl.js'));
+});
+
+test('Y2 (didn\'t re-break): the reported hostname is what normalizeHostname gave with its www rule off', async () => {
+  for (const host of ['www.youtube.com', 'WWW.Example.COM', 'example.com', 'www.co.uk', 'www.bbc.co.uk', '',
+    'localhost', '[::1]', '192.168.1.1', 'xn--bcher-kva.example', 'a.b.example.com.', 'www.www.example.com']) {
+    const env = makeEnv({ hostname: host, initRes: { isAllowed: false } });
+    await run(env);
+    const init = env.state.sent.find((m) => m.type === 'GET_INIT_DATA');
+    assert.equal(init.payload.hostname, normalizeHostname(host, { stripWww: false }), JSON.stringify(host));
   }
 });
 
@@ -334,6 +416,73 @@ test('a page with no procedural rules still short-circuits (§5.20 didn\'t re-br
   });
   await run(env);
   assert.equal(FakeEngine.instances.length, 0);
+});
+
+test('a page with exceptions and nothing procedural constructs no engine', async () => {
+  // An engine was constructed for exceptions alone, from the time it injected
+  // a sheet of `revert` rules for them. That sheet is gone. All an engine does
+  // with an exception is spare an element one of its own rules would hide,
+  // and here it has no rule: it sat in the page with its timers for nothing.
+  const env = makeEnv({
+    hostname: 'example.test',
+    initRes: { isAllowed: false, rules: { generic: [], domainSpecific: [], exceptions: ['.keep'] } },
+  });
+  await run(env);
+  // Prior code: one engine.
+  assert.equal(FakeEngine.instances.length, 0);
+  assert.equal(env.state.docListeners.has('DOMContentLoaded'), false);
+  assert.equal(env.state.winListeners.has('pagehide'), false);
+});
+
+test('exceptions still reach an engine that has rules to apply them to (didn\'t re-break)', async () => {
+  const rules = { generic: [], domainSpecific: ['div:has-text(Ad)'], exceptions: ['.keep'] };
+  const env = makeEnv({ hostname: 'example.test', initRes: { isAllowed: false, rules } });
+  await run(env);
+  assert.equal(FakeEngine.instances.length, 1);
+  assert.equal(FakeEngine.instances[0].rules.exceptions.length, 1);
+  // The engine is handed the rules and nothing else: it has no second mode.
+  assert.equal(FakeEngine.instances[0].initArgs.length, 1);
+});
+
+// ---------------------------------------------------------------------------
+// `attributeHides` — the engine is told the attribute it hides by when the
+// worker's reply names one, which it does only for a document whose token
+// rule it has inserted.
+// ---------------------------------------------------------------------------
+
+test('attributeHides: the token in a reply that says the sheet is in reaches the engine', async () => {
+  const env = makeEnv({
+    hostname: 'example.test',
+    initRes: {
+      isAllowed: false,
+      earlyCssApplied: true,
+      hideToken: 'k4x9q2m7ab',
+      rules: { generic: [], domainSpecific: ['div:has-text(Ad)'], exceptions: [] },
+    },
+  });
+  await run(env);
+  assert.equal(FakeEngine.instances.length, 1);
+  // Prior code: the engine is constructed with nothing, and hides inline.
+  // (The options object is made in the page's realm: compared by its parts.)
+  assert.deepEqual(Object.keys(FakeEngine.instances[0].options), ['hideToken']);
+  assert.equal(FakeEngine.instances[0].options.hideToken, 'k4x9q2m7ab');
+});
+
+test('attributeHides: the engine is given the token the reply names, and none when it names none', async () => {
+  const rules = { generic: [], domainSpecific: ['div:has-text(Ad)'], exceptions: [] };
+  for (const [reply, expected] of [
+    [{ isAllowed: false, rules }, null],                                           // the flag off: no such field
+    [{ isAllowed: false, earlyCssApplied: true, rules }, null],                    // nothing was inserted for a token
+    // The worker names a token when the insertion of its rule was fulfilled,
+    // which is not the same insertion as the sheet's: it is passed on as told.
+    [{ isAllowed: false, earlyCssApplied: false, hideToken: 'k4x9q2m7ab', rules }, 'k4x9q2m7ab'],
+    [{ isAllowed: false, hideToken: 'k4x9q2m7ab', rules }, 'k4x9q2m7ab'],
+  ]) {
+    const env = makeEnv({ hostname: 'example.test', initRes: reply });
+    await run(env);
+    assert.equal(FakeEngine.instances.length, 1);
+    assert.equal(FakeEngine.instances[0].options?.hideToken ?? null, expected, JSON.stringify(reply));
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -443,6 +592,24 @@ test('5.11: no <style> is added when the SW reports the CSS was inserted', async
   assert.equal(FakeEngine.instances.length, 1);
 });
 
+test('5.11: a reply that says the CSS was inserted need not carry it', async () => {
+  // The worker leaves `cssText` out of such a reply: this script would not
+  // use it (tests/sw-harness/sw-init-reply.test.mjs has the worker's half).
+  const env = makeEnv({
+    hostname: 'example.test',
+    initRes: {
+      isAllowed: false,
+      earlyCssApplied: true,
+      rules: { generic: ['div:has-text(Ad)'], domainSpecific: [], exceptions: [] },
+    },
+  });
+  await run(env);
+
+  assert.deepEqual(env.state.styles, []);
+  assert.equal(FakeEngine.instances.length, 1, 'the procedural rules are applied all the same');
+  assert.deepEqual(env.state.sent.filter((msg) => msg.type === 'REPORT_CONTENT_ERROR'), [], 'and nothing went wrong');
+});
+
 test('5.11 (didn\'t re-break): the <style> is added when the field is absent or false', async () => {
   // Anything short of a strict `true` injects: the field is absent until the
   // SW's `singleCssInjection` flag is on, and `'true'`/`1` are not a report.
@@ -455,4 +622,193 @@ test('5.11 (didn\'t re-break): the <style> is added when the field is absent or 
       `earlyCssApplied=${String(earlyCssApplied)}`
     );
   }
+});
+
+// ---------------------------------------------------------------------------
+// docStartScriptlets — the hand-over to the document-start boot
+// ---------------------------------------------------------------------------
+// Under the flag the worker's reply carries the frame's scriptlet specs as one
+// string and injects nothing itself. The relay (a second isolated-world script,
+// registered only with the flag on) leaves a hook; this module passes the
+// string through it, and tells the worker when nothing took it.
+
+const SPEC_PAYLOAD = '[["set-constant",["adsEnabled","false"]],["noeval",[]]]';
+const sentTypes = (env) => env.state.sent.map((msg) => msg.type);
+
+test('docStart (flag off): a reply without the field changes nothing this script does', async () => {
+  const env = makeEnv({ hostname: 'news.example', initRes: { isAllowed: false, cssText: '.ad{display:none}' } });
+  const hookCalls = [];
+  env.context[RELAY_HOOK] = (payload) => { hookCalls.push(payload); return true; };
+
+  await run(env);
+
+  assert.deepEqual(sentTypes(env), ['GET_INIT_DATA'], 'no second message');
+  assert.deepEqual(hookCalls, [], 'a relay left behind by an earlier flag-on run is never called');
+  assert.equal(env.state.styles.length, 1, 'and the rest of the start-up is what it was');
+});
+
+test('docStart: the specs go through the relay\'s hook, once, before anything else is done', async () => {
+  const env = makeEnv({
+    hostname: 'news.example',
+    initRes: { isAllowed: false, cssText: '.ad{display:none}', scriptlets: SPEC_PAYLOAD },
+  });
+  const hookCalls = [];
+  env.context[RELAY_HOOK] = (payload) => {
+    hookCalls.push({ payload, stylesAlreadyInjected: env.state.styles.length });
+    return true;
+  };
+
+  await run(env);
+
+  assert.deepEqual(hookCalls, [{ payload: SPEC_PAYLOAD, stylesAlreadyInjected: 0 }],
+    'the string is passed through untouched, ahead of the cosmetic work');
+  assert.deepEqual(sentTypes(env), ['GET_INIT_DATA'], 'taken: the worker is not asked to inject');
+});
+
+test('docStart: an empty payload means nothing to run — no hook call, no message', async () => {
+  const env = makeEnv({ hostname: 'news.example', initRes: { isAllowed: false, scriptlets: '' } });
+  const hookCalls = [];
+  env.context[RELAY_HOOK] = (payload) => { hookCalls.push(payload); return true; };
+  await run(env);
+  assert.deepEqual(hookCalls, []);
+  assert.deepEqual(sentTypes(env), ['GET_INIT_DATA']);
+});
+
+for (const [label, hook] of [
+  ['no relay in this frame', undefined],
+  ['a relay that found no boot', () => false],
+  ['a relay that throws', () => { throw new Error('relay broke'); }],
+  ['something that is not a function', 'not-a-function'],
+]) {
+  test(`docStart: ${label} — the worker is told, and given nothing but the hostname`, async () => {
+    const env = makeEnv({ hostname: 'news.example', initRes: { isAllowed: false, scriptlets: SPEC_PAYLOAD } });
+    if (hook !== undefined) env.context[RELAY_HOOK] = hook;
+
+    await run(env);
+
+    assert.deepEqual(sentTypes(env), ['GET_INIT_DATA', 'SCRIPTLETS_UNDELIVERED']);
+    // Serialised, as the message bus would: the object belongs to the script's realm.
+    assert.equal(JSON.stringify(env.state.sent[1]),
+      '{"type":"SCRIPTLETS_UNDELIVERED","payload":{"hostname":"news.example"}}',
+      'the specs themselves never travel back: the worker recomputes them');
+  });
+}
+
+test('docStart: what a boot had already run travels with the report, and nothing else does', async () => {
+  const ran = ['[["aopr",["_sp_"]]]', '[["noeval",[]]]'];
+  const env = makeEnv({ hostname: 'news.example', initRes: { isAllowed: false, scriptlets: SPEC_PAYLOAD } });
+  env.context[RELAY_HOOK] = () => ({ ran });
+  await run(env);
+  assert.equal(JSON.stringify(env.state.sent[1]),
+    `{"type":"SCRIPTLETS_UNDELIVERED","payload":{"hostname":"news.example","ran":${JSON.stringify(ran)}}}`,
+    'the worker is told what to leave out of its own injection');
+});
+
+test('docStart: a relay that lost count says so, and the report carries no list', async () => {
+  const env = makeEnv({ hostname: 'news.example', initRes: { isAllowed: false, scriptlets: SPEC_PAYLOAD } });
+  env.context[RELAY_HOOK] = () => ({ ran: null });
+  await run(env);
+  assert.equal(JSON.stringify(env.state.sent[1]),
+    '{"type":"SCRIPTLETS_UNDELIVERED","payload":{"hostname":"news.example","ranUnknown":true}}');
+});
+
+test('docStart: a relay with nothing to report leaves the message as it was', async () => {
+  const env = makeEnv({ hostname: 'news.example', initRes: { isAllowed: false, scriptlets: SPEC_PAYLOAD } });
+  env.context[RELAY_HOOK] = () => ({ ran: [] });
+  await run(env);
+  assert.equal(JSON.stringify(env.state.sent[1]),
+    '{"type":"SCRIPTLETS_UNDELIVERED","payload":{"hostname":"news.example"}}');
+});
+
+test('docStart: an allowlisted page hands nothing over, whatever the reply carries', async () => {
+  const env = makeEnv({ hostname: 'news.example', initRes: { isAllowed: true, scriptlets: SPEC_PAYLOAD } });
+  const hookCalls = [];
+  env.context[RELAY_HOOK] = (payload) => { hookCalls.push(payload); return true; };
+  await run(env);
+  assert.deepEqual(hookCalls, []);
+  assert.deepEqual(sentTypes(env), ['GET_INIT_DATA']);
+});
+
+test('docStart: a worker that is gone when the fallback is sent does not break the page', async () => {
+  const sent = [];
+  const env = makeEnv({
+    hostname: 'news.example',
+    sendMessage: (msg) => {
+      sent.push(msg.type);
+      if (msg.type === 'GET_INIT_DATA') return Promise.resolve({ isAllowed: false, cssText: '.ad{}', scriptlets: SPEC_PAYLOAD });
+      if (msg.type === 'SCRIPTLETS_UNDELIVERED') return Promise.reject(new Error('Extension context invalidated.'));
+      return Promise.resolve({});
+    },
+  });
+  await run(env);
+  assert.deepEqual(sent, ['GET_INIT_DATA', 'SCRIPTLETS_UNDELIVERED'], 'no error report follows');
+  assert.equal(env.state.styles.length, 1, 'the cosmetic start-up still ran');
+});
+
+// ---------------------------------------------------------------------------
+// docStart: a top-level document the path leaves to the worker says so
+// ---------------------------------------------------------------------------
+
+// Through JSON, as the message travels: the object was made in another realm.
+const initPayload = (env) => JSON.parse(JSON.stringify(env.state.sent.find((msg) => msg.type === 'GET_INIT_DATA').payload));
+const readable = () => ({ length: 0, location: { href: 'https://news.example/opener' } });
+const unreadable = () => ({ length: 0, get location() { throw new Error('cross-origin'); } });
+/** Make the context a top-level window, as a content script sees one. */
+function atTop(env, { opener = null, prerendering = false } = {}) {
+  const win = env.context;
+  win.top = win;
+  win.parent = win;
+  win.length = 0;
+  win.opener = opener;
+  win.document.prerendering = prerendering;
+  return env;
+}
+
+test('docStart: a top-level document its opener could have prepared says so in its first message', async () => {
+  const env = atTop(makeEnv({ hostname: 'news.example', initRes: { isAllowed: false } }), { opener: readable() });
+  await run(env);
+  assert.deepEqual(initPayload(env), { hostname: 'news.example', declined: true },
+    'the worker can inject at once: no relay will take a hand-over here');
+  assert.deepEqual(sentTypes(env), ['GET_INIT_DATA']);
+});
+
+test('docStart: a document that is being prerendered says so too', async () => {
+  const env = atTop(makeEnv({ hostname: 'news.example', initRes: { isAllowed: false } }), { prerendering: true });
+  await run(env);
+  assert.deepEqual(initPayload(env), { hostname: 'news.example', declined: true });
+});
+
+test('docStart: a top-level document the path serves says nothing about it', async () => {
+  for (const opener of [null, unreadable()]) {
+    const env = atTop(makeEnv({ hostname: 'news.example', initRes: { isAllowed: false } }), { opener });
+    await run(env);
+    assert.deepEqual(initPayload(env), { hostname: 'news.example' }, 'the message is what it always was');
+  }
+});
+
+test('docStart: a frame says nothing about itself and looks at no other window', async () => {
+  // The worker knows a frame by its id. Its message is byte for byte what it
+  // is without the flag, and nothing is read to compose it.
+  const env = makeEnv({ hostname: 'news.example', initRes: { isAllowed: false } });
+  const win = env.context;
+  win.top = new Proxy({}, { get() { throw new Error('the top window was touched'); } });
+  for (const key of ['parent', 'opener']) {
+    Object.defineProperty(win, key, { get() { throw new Error(`${key} was read`); } });
+  }
+  await run(env);
+  assert.deepEqual(initPayload(env), { hostname: 'news.example' });
+});
+
+test('docStart: the content script takes the answer the relay already gave, and gives its own to a relay that comes later', async () => {
+  // The relay ran first and greeted; an opener has appeared since (it cannot,
+  // but the two must not disagree whatever changes).
+  const after = atTop(makeEnv({ hostname: 'news.example', initRes: { isAllowed: false } }), { opener: readable() });
+  Object.defineProperty(after.context, LEFT_MARK, { value: false });
+  await run(after);
+  assert.deepEqual(initPayload(after), { hostname: 'news.example' }, 'the relay is live: the worker must hand over, not inject');
+
+  const first = atTop(makeEnv({ hostname: 'news.example', initRes: { isAllowed: false } }), { prerendering: true });
+  await run(first);
+  assert.equal(first.context[LEFT_MARK], true, 'the answer is left for the relay');
+  assert.equal(Object.keys(first.context).includes(LEFT_MARK), false);
 });

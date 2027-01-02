@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { NATIVE_FUNCTIONAL_PSEUDO_CLASSES, isProceduralSelector } from '../shared/proc-ops.js';
+import { isPublicSuffix } from '../shared/psl.js';
 
 // element-picker.js reads DOM globals at call time only (its module top level
 // just defines constants), so stubs installed here are in place before any
@@ -96,8 +97,14 @@ globalThis.window.top = globalThis.window; // top frame by default
 const {
   generateSelectors, isShadowOnlySelector, savePickerRule, activatePicker, deactivatePicker,
   generateNetworkCandidates, urlToNetworkPattern, compilerKeepsSelector, compilerKeepsAsCss, looksHashed, selectorScore,
-  candidateLine, escapeHasTextArg,
+  candidateLine, escapeHasTextArg, pickerSuffixes,
 } = await import('./element-picker.js');
+
+// The picker does not carry the public-suffix table: it asks the service
+// worker and keeps the answers (element-picker-suffixes.test.mjs is about the
+// asking, and about the time before an answer). Everything in this file is
+// about what the picker does once it knows, so it is given the table itself.
+pickerSuffixes().answerFrom(isPublicSuffix);
 
 /** Dispatch to whatever the picker registered on `document` for `type`. */
 function fireDocEvent(type, event) {
@@ -2317,4 +2324,60 @@ test('R7: the picker\'s own dialog and toast are not counted', () => {
   const c = onPage([page('MAIN', {}, [target]), dialog, toast],
     () => generateSelectors(target).find((x) => x.selector.includes(':has-text(')));
   assert.deepEqual(c?.matches, [target]);
+});
+
+// A name longer than a hostname can be (253 characters). The URL parser takes
+// such a host and a page can put one in a `src`; no site has one. The gate
+// refuses it as a host to block and as a scope, and so does the picker, before
+// either asks anything about it. Judging a host also has to take time in
+// proportion to its length: "has it a dot, its trailing dots aside" was a
+// regular expression that is quadratic in a run of dots, and one click on an
+// image with 160,000 of them in its host held the page's thread for about
+// twenty seconds.
+
+test('a host longer than a hostname can be is no host to block and no scope', () => {
+  const label = (n) => 'a'.repeat(n);
+  const at253 = `${label(63)}.${label(63)}.${label(63)}.${label(57)}.com`;
+  const at254 = `${label(63)}.${label(63)}.${label(63)}.${label(58)}.com`;
+  assert.deepEqual([at253.length, at254.length], [253, 254]);
+  const opts = { type: 'image', domain: 'example.test' };
+  assert.equal(urlToNetworkPattern(`https://${at253}/x.png`, opts), `||${at253}/x.png^$image,domain=example.test`);
+  assert.equal(urlToNetworkPattern(`https://${at254}/x.png`, opts), null);
+  assert.equal(urlToNetworkPattern('https://ads.example/x.png', { type: 'image', domain: at253 }), `||ads.example/x.png^$image,domain=${at253}`);
+  assert.equal(urlToNetworkPattern('https://ads.example/x.png', { type: 'image', domain: at254 }), null);
+
+  docState.byLevel = new Map();
+  docState.all = [];
+  const img = () => tagged('IMG', { src: 'https://ads.example/b.png' }, { classList: ['ad-slot'] });
+  onSite(at254, () => {
+    assert.ok(generateSelectors(img()).every((c) => c.domain === null), 'no hide is scoped to it');
+    assert.deepEqual(generateNetworkCandidates(img()), [], 'and no block');
+  });
+  onSite(at253, () => {
+    assert.ok(generateSelectors(img()).every((c) => c.domain === at253));
+    assert.equal(generateNetworkCandidates(img())[0].domain, at253);
+  });
+});
+
+test('judging a host with 160,000 dots in it takes no time, and single labels are judged as they were', () => {
+  docState.byLevel = new Map();
+  docState.all = [];
+  const started = process.hrtime.bigint();
+  const offered = generateNetworkCandidates(tagged('IMG', { src: `https://a${'.'.repeat(160_000)}a/x.png` }));
+  const ms = Number(process.hrtime.bigint() - started) / 1e6;
+  assert.deepEqual(offered, []);
+  assert.ok(ms < 1000, `took ${ms.toFixed(0)} ms; it was about 19,500`);
+
+  // Didn't re-break. A host is a single label when it has no dot once its
+  // trailing dots are set aside; a bracketed IPv6 literal never is.
+  const opts = { type: 'image', domain: 'example.test' };
+  for (const host of ['intranet', 'localhost.', 'lan...']) {
+    assert.equal(urlToNetworkPattern(`http://${host}/ad.png`, opts), null, host);
+  }
+  assert.equal(urlToNetworkPattern('http://ads.example./ad.png', opts), '||ads.example./ad.png^$image,domain=example.test');
+  assert.equal(urlToNetworkPattern('http://a..b/ad.png', opts), '||a..b/ad.png^$image,domain=example.test');
+  assert.equal(urlToNetworkPattern('http://[::1]/ad.png', opts), '||[::1]/ad.png^$image,domain=example.test');
+  for (const domain of ['intranet', 'localhost']) {
+    assert.equal(urlToNetworkPattern('https://ads.example/b.png', { type: 'image', domain }), null, domain);
+  }
 });

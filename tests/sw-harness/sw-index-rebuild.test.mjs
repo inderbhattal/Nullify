@@ -47,7 +47,7 @@ test('5.3: a bundle computed during a rebuild is never persisted', async () => {
   const lookupPromise = hooks.getCosmeticBundleForPage('racehost.example');
   // New code path: the lookup finishes without persisting; then let the
   // rebuild proceed.
-  lookupPromise.then(() => releaseGate());
+  void lookupPromise.then(() => releaseGate());
 
   await rebuildPromise;
   await lookupPromise;
@@ -56,6 +56,8 @@ test('5.3: a bundle computed during a rebuild is never persisted', async () => {
   db.getAllFilterSources = origGetAllFilterSources;
 
   assert.equal(hooks.isActiveIndexRebuildInFlight(), false);
+  // The lookup starts its write and does not wait for it: the store is read once the write has settled.
+  await hooks.whenPageBundleWritesSettled();
   const persisted = await db.getPageBundle('racehost.example', hooks.getActiveRuleDataVersion());
   assert.equal(persisted, null,
     'no page bundle may be persisted for a lookup that raced a rebuild');
@@ -212,6 +214,8 @@ test('3.2: a schema bump rebuilds the index on an unchanged packaged bundle', as
   // Cache a page bundle under the current stamp, as a navigation would.
   await first.hooks.getCosmeticBundleForPage('example.com');
   const activeVersion = first.hooks.getActiveRuleDataVersion();
+  // The lookup starts its write and does not wait for it: the store is read once the write has settled.
+  await first.hooks.whenPageBundleWritesSettled();
   assert.ok(await first.hooks.db.getPageBundle('example.com', activeVersion),
     'precondition: a bundle was persisted under the current version');
 
@@ -487,8 +491,8 @@ test('5.1 (flag off): behaviour is unchanged', async () => {
   const probe = probeRulesetCalls(chrome);
   await hooks.applyRulesets();
   assert.deepEqual(shapeOf(probe.updates), [{ enable: RULESETS_IN_LIST_ORDER, disable: [] }]);
-  assert.deepEqual(probe.order, ['update', 'get', 'get'],
-    'the batch is unconditional: the two reads are the log line and the effective map, after it');
+  assert.deepEqual(probe.order, ['update', 'get'],
+    'the batch is unconditional: the one read after it serves the log line and the effective map (it was two reads)');
 
   // Batch failure: reset (disable the union, wanted first), then single
   // enables in priority order.
@@ -832,12 +836,18 @@ const PAGE_URL = 'https://example.com/';
 const FRAME_URL = 'https://example.com/frame';
 
 /** A content-script sender for one frame of one tab. */
-function frameSender(tabId, frameId, url) {
-  return { url, tab: { id: tabId, url }, frameId };
+// Chrome names every document (`documentId`), on the commit and on the
+// message's sender, and the record of an applied sheet is kept by that name.
+// Unless a test says otherwise a document here is the one a tab's frame shows
+// at a URL; a reload is the same three with another id.
+const documentOf = (tabId, frameId, url) => `document:${tabId}:${frameId}:${url}`;
+
+function frameSender(tabId, frameId, url, documentId = documentOf(tabId, frameId, url)) {
+  return { url, tab: { id: tabId, url }, frameId, documentId };
 }
 
-const initData = (chrome, tabId, frameId, url) => chrome.runtime.sendMessage(
-  { type: 'GET_INIT_DATA', payload: {} }, frameSender(tabId, frameId, url));
+const initData = (chrome, tabId, frameId, url, documentId = undefined) => chrome.runtime.sendMessage(
+  { type: 'GET_INIT_DATA', payload: {} }, frameSender(tabId, frameId, url, documentId));
 
 test('5.11: GET_INIT_DATA reports earlyCssApplied only after a successful insertCSS for that frame', async () => {
   const { chrome, hooks } = await loadServiceWorker({
@@ -849,15 +859,20 @@ test('5.11: GET_INIT_DATA reports earlyCssApplied only after a successful insert
   assert.equal(before.earlyCssApplied, false,
     'a frame with no user-origin sheet yet must be told to inject its own');
 
-  await hooks.handleCommitted({ tabId: 1, frameId: 0, url: PAGE_URL });
+  await hooks.handleCommitted({ tabId: 1, frameId: 0, url: PAGE_URL, documentId: documentOf(1, 0, PAGE_URL) });
   assert.equal(chrome.calls.filter((c) => c.api === 'scripting.insertCSS').length, 1,
     'precondition: the early injection happened');
 
   const after = await initData(chrome, 1, 0, PAGE_URL);
   assert.equal(after.earlyCssApplied, true,
     'once the sheet is in, the content script must not add a second copy');
-  assert.match(after.cssText || '', /\.site-ad/,
-    'the reply still carries the CSS itself — the content script needs it for the procedural path');
+  // This used to assert that the reply still carried the CSS, "for the
+  // procedural path". That path reads the rules, not the sheet: the content
+  // script uses `cssText` only when `earlyCssApplied` is not true, so a reply
+  // that says true no longer carries it (sw-init-reply.test.mjs).
+  assert.equal('cssText' in after, false, 'and is not sent the sheet it would not use');
+  assert.match(before.cssText || '', /\.site-ad/,
+    'a frame that has to inject its own is');
 
   hooks.cancelPendingStatsPersistForTest();
 });
@@ -873,7 +888,7 @@ test('5.11: a frame whose insertCSS failed is never reported as applied', async 
   const origInsertCSS = chrome.scripting.insertCSS;
   chrome.scripting.insertCSS = async () => { throw new Error('Frame with ID 0 was removed.'); };
 
-  await hooks.handleCommitted({ tabId: 1, frameId: 0, url: PAGE_URL });
+  await hooks.handleCommitted({ tabId: 1, frameId: 0, url: PAGE_URL, documentId: documentOf(1, 0, PAGE_URL) });
   chrome.scripting.insertCSS = origInsertCSS;
 
   const res = await initData(chrome, 1, 0, PAGE_URL);
@@ -892,7 +907,7 @@ test('5.11: the record is per frame, not per tab', async () => {
   // Deliberately the SAME url in both frames — a same-URL iframe is the case
   // that isolates the KEY: with a per-tab key the sub-frame would match the
   // parent's record and be told a sheet exists that it never received.
-  await hooks.handleCommitted({ tabId: 1, frameId: 0, url: PAGE_URL });
+  await hooks.handleCommitted({ tabId: 1, frameId: 0, url: PAGE_URL, documentId: documentOf(1, 0, PAGE_URL) });
 
   const top = await initData(chrome, 1, 0, PAGE_URL);
   const sub = await initData(chrome, 1, 3, PAGE_URL);
@@ -901,7 +916,7 @@ test('5.11: the record is per frame, not per tab', async () => {
     'a sub-frame must not inherit its parent\'s injection — the content script runs in all frames');
 
   // And once the sub-frame commits, it reports for itself.
-  await hooks.handleCommitted({ tabId: 1, frameId: 3, url: PAGE_URL });
+  await hooks.handleCommitted({ tabId: 1, frameId: 3, url: PAGE_URL, documentId: documentOf(1, 3, PAGE_URL) });
   assert.equal((await initData(chrome, 1, 3, PAGE_URL)).earlyCssApplied, true);
   // A different tab's frame 0 is still its own frame.
   assert.equal((await initData(chrome, 2, 0, PAGE_URL)).earlyCssApplied, false,
@@ -915,7 +930,7 @@ test('5.11: a new document in the same frame does not inherit the previous one\'
     seed: CSS_FLAG_ON, awaitReady: true, packagedSources: samplePackagedSources(),
   });
 
-  await hooks.handleCommitted({ tabId: 1, frameId: 0, url: PAGE_URL });
+  await hooks.handleCommitted({ tabId: 1, frameId: 0, url: PAGE_URL, documentId: documentOf(1, 0, PAGE_URL) });
   assert.equal((await initData(chrome, 1, 0, PAGE_URL)).earlyCssApplied, true, 'precondition');
 
   // The frame navigates. A document_start content script can ask before the
@@ -929,7 +944,7 @@ test('5.11: a new document in the same frame does not inherit the previous one\'
     'a record must belong to one document; the next one starts with no sheet');
 
   // And once that document commits, it gets its own record.
-  await hooks.handleCommitted({ tabId: 1, frameId: 0, url: 'https://example.com/other' });
+  await hooks.handleCommitted({ tabId: 1, frameId: 0, url: 'https://example.com/other', documentId: documentOf(1, 0, 'https://example.com/other') });
   assert.equal((await initData(chrome, 1, 0, 'https://example.com/other')).earlyCssApplied, true);
 
   hooks.cancelPendingStatsPersistForTest();
@@ -940,9 +955,9 @@ test('5.11: closing a tab drops its records and the map stays bounded', async ()
     seed: CSS_FLAG_ON, awaitReady: true, packagedSources: samplePackagedSources(),
   });
 
-  await hooks.handleCommitted({ tabId: 1, frameId: 0, url: PAGE_URL });
-  await hooks.handleCommitted({ tabId: 1, frameId: 3, url: FRAME_URL });
-  await hooks.handleCommitted({ tabId: 2, frameId: 0, url: PAGE_URL });
+  await hooks.handleCommitted({ tabId: 1, frameId: 0, url: PAGE_URL, documentId: documentOf(1, 0, PAGE_URL) });
+  await hooks.handleCommitted({ tabId: 1, frameId: 3, url: FRAME_URL, documentId: documentOf(1, 3, FRAME_URL) });
+  await hooks.handleCommitted({ tabId: 2, frameId: 0, url: PAGE_URL, documentId: documentOf(2, 0, PAGE_URL) });
   assert.equal(hooks.earlyCssRecordCount(), 3);
 
   chrome.tabs.onRemoved._fire(1);
@@ -971,7 +986,7 @@ test('5.11 (flag off): the reply is unchanged and the content script still injec
   assert.equal(hooks.FEATURE_DEFAULTS.singleCssInjection, true,
     'default ON since the release after the one that introduced it');
 
-  await hooks.handleCommitted({ tabId: 1, frameId: 0, url: PAGE_URL });
+  await hooks.handleCommitted({ tabId: 1, frameId: 0, url: PAGE_URL, documentId: documentOf(1, 0, PAGE_URL) });
   assert.equal(chrome.calls.filter((c) => c.api === 'scripting.insertCSS').length, 1,
     'the early injection is unconditional — the flag only changes what is reported');
 
@@ -988,7 +1003,7 @@ test('5.11: a reload of the same URL does not inherit the previous document\'s r
     seed: CSS_FLAG_ON, awaitReady: true, packagedSources: samplePackagedSources(),
   });
 
-  await hooks.handleCommitted({ tabId: 1, frameId: 0, url: PAGE_URL });
+  await hooks.handleCommitted({ tabId: 1, frameId: 0, url: PAGE_URL, documentId: documentOf(1, 0, PAGE_URL) });
   assert.equal((await initData(chrome, 1, 0, PAGE_URL)).earlyCssApplied, true, 'precondition');
 
   // F5. The URL is identical, so matching the document URL alone cannot tell
@@ -1003,15 +1018,16 @@ test('5.11: a reload of the same URL does not inherit the previous document\'s r
     return origInsertCSS(injection);
   };
 
-  const reloading = hooks.handleCommitted({ tabId: 1, frameId: 0, url: PAGE_URL });
-  const duringReload = await initData(chrome, 1, 0, PAGE_URL);
+  // The reloaded document is another document at the same URL.
+  const reloading = hooks.handleCommitted({ tabId: 1, frameId: 0, url: PAGE_URL, documentId: 'the-reloaded-document' });
+  const duringReload = await initData(chrome, 1, 0, PAGE_URL, 'the-reloaded-document');
   assert.equal(duringReload.earlyCssApplied, false,
     'a reload has no sheet until its own injection lands; the old document\'s record must already be gone');
 
   releaseInsert();
   await reloading;
   chrome.scripting.insertCSS = origInsertCSS;
-  assert.equal((await initData(chrome, 1, 0, PAGE_URL)).earlyCssApplied, true,
+  assert.equal((await initData(chrome, 1, 0, PAGE_URL, 'the-reloaded-document')).earlyCssApplied, true,
     'and once it lands, the reloaded document reports for itself');
 
   hooks.cancelPendingStatsPersistForTest();

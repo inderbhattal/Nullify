@@ -19,7 +19,7 @@ function isProtoPollutionKey(key) {
 
 /** Returned by `resolveValue` for values uBO refuses to set. Distinct from a
  *  resolved `undefined`, which is a legitimate value (`set, foo, undefined`). */
-const ABORT = Symbol('nullify:set-constant:abort');
+const ABORT = Symbol('set-constant:abort');
 
 export function setConstant(prop, value, ...args) {
   setConstantFn(false, prop, value, ...args);
@@ -115,6 +115,7 @@ function trapDeferredParent(owner, prop, onAssigned) {
 
   try {
     Object.defineProperty(owner, prop, {
+      __proto__: null,
       configurable: true,
       enumerable: descriptor === undefined ? true : descriptor.enumerable !== false,
       get() {
@@ -148,6 +149,7 @@ function defineConstant(owner, prop, resolvedValue) {
   if (prop === '') return;
   try {
     Object.defineProperty(owner, prop, {
+      __proto__: null,
       configurable: true,
       enumerable: true,
       get() { return resolvedValue; },

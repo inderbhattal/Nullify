@@ -734,6 +734,25 @@ test('5.8: the touch map is capped and drops the least recent touch first', asyn
   assert.equal(db._bundleTouched.has('seed-1.com'), true, 'and only that one');
 });
 
+// --- the hostnames of the cosmetic store, for the scriptlet-table compile ----
+
+test('getAllCosmeticHostnames: every key of the cosmetic store, and not one row of it', async () => {
+  const idb = installIdbStub();
+  const db = new RulesDB();
+  assert.deepEqual(await db.getAllCosmeticHostnames(), [], 'an empty store names nothing');
+
+  await db.putBulkCosmeticRules({
+    'www.fmovies.to': ['.ad'], 'example.com': ['.a', '.b'], 'google.*': ['.entity'], 'dood.la': ['.c'],
+  });
+  idb._resetRowsRead();
+  const mark = idb._transactions.length;
+
+  assert.deepEqual(await db.getAllCosmeticHostnames(), ['dood.la', 'example.com', 'google.*', 'www.fmovies.to'],
+    'in key order, entity keys and all: the compiler decides what a key is worth');
+  assert.deepEqual(idb._transactions.slice(mark), [{ store: 'cosmetic_rules', mode: 'readonly' }]);
+  assert.equal(idb._rowsRead('cosmetic_rules'), 0, 'keys only: the selectors stay where they are');
+});
+
 // --- happy paths still settle via oncomplete -------------------------------
 
 test('happy path: scriptlet roundtrip including the generic bucket still works', async () => {
@@ -761,4 +780,38 @@ test('happy path: page bundle roundtrip and prune still settle', async () => {
 
   const pruned = await db.prunePageBundles(1);
   assert.equal(pruned, 1);
+});
+
+// --- the IndexedDB stub orders keys as IndexedDB does ------------------------
+
+test('the stub hands keys back in IndexedDB\'s order: numbers by value, then strings by code unit', async () => {
+  const idb = installIdbStub();
+  const opened = await new Promise((resolve, reject) => {
+    const request = idb.open('KeyOrder', 1);
+    request.onupgradeneeded = (event) => {
+      event.target.result.createObjectStore('numbers', { keyPath: 'id', autoIncrement: true });
+      event.target.result.createObjectStore('mixed', { keyPath: 'key' });
+    };
+    request.onsuccess = (event) => resolve(event.target.result);
+    request.onerror = (event) => reject(event.target.error);
+  });
+  const keysOf = (name) => new Promise((resolve) => {
+    const request = opened.transaction([name], 'readonly').objectStore(name).getAllKeys();
+    request.onsuccess = (event) => resolve(event.target.result);
+  });
+  const put = (name, values) => new Promise((resolve) => {
+    const transaction = opened.transaction([name], 'readwrite');
+    for (const value of values) transaction.objectStore(name).put(value);
+    transaction.oncomplete = () => resolve();
+  });
+
+  // Twelve rows with generated keys: 1 … 12, not '1', '10', '11', '12', '2'.
+  await put('numbers', Array.from({ length: 12 }, () => ({})));
+  assert.deepEqual(await keysOf('numbers'), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+
+  const when = new Date(5);
+  await put('mixed', [{ key: 'b' }, { key: 10 }, { key: 'B' }, { key: 9 }, { key: ['a', 2] }, { key: 'a.b' }, { key: -1.5 },
+    { key: when }, { key: ['a'] }, { key: 'a' }, { key: [3] }, { key: 'é' }, { key: 'z' }]);
+  assert.deepEqual(await keysOf('mixed'), [-1.5, 9, 10, when, 'B', 'a', 'a.b', 'b', 'z', 'é', [3], ['a'], ['a', 2]],
+    'numbers, dates, strings, then arrays, each in its own order');
 });

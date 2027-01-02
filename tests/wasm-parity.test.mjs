@@ -604,8 +604,9 @@ test('3.2: the operator matcher is case-insensitive in both engines', { skip }, 
 // ---------------------------------------------------------------------------
 
 // "Emit" per engine, exactly as REMEDIATION §3.3 defines it. The build parser
-// classifies `@@…$ghide` as `cosmetic-scope-exception` and `$csp=` as `skip`:
-// both are non-emitting network answers, never `undefined`.
+// classifies `@@…$ghide` as `cosmetic-scope-exception` and `$csp=` as
+// `header-modifier` (a `modifyHeaders` rule, compiled apart from the network
+// rules): both are non-emitting network answers, never `undefined`.
 const emitBuild = (line) => {
   const parsed = buildParseLine(line);
   return parsed?.type === 'network' && networkFilterToDNR(parsed) !== null;
@@ -646,7 +647,10 @@ test('3.3: WASM, the build parser and the runtime fallback agree on drop-vs-emit
       failures.push(`${line}: WASM ${wasmEmits ? 'emits' : 'drops'} but the build ${buildEmits ? 'emits' : 'drops'}`);
     }
     // emit_runtime ⇒ emit_build: the fallback may be stricter, never looser.
-    if (runtimeEmits && !buildEmits) {
+    // One recorded exception: a line that is only a host is text to the
+    // user-filter compilers and `||host^` to the build, whose public-suffix
+    // guard then refuses `co.uk` (`build.hostLine` on the vector).
+    if (runtimeEmits && !buildEmits && !expect.build?.hostLine) {
       failures.push(`${line}: the runtime fallback emits where the build drops`);
     }
 

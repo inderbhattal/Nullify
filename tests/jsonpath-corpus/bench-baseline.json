@@ -1,0 +1,362 @@
+{
+  "what": "The same rows, measured on the implementation this one replaces.",
+  "node": "v24.19.0",
+  "unit": "microseconds",
+  "note": "One machine, other work running beside it. The bench was run 5 times; for each row \"median\", \"min\" and \"max\" come from the run with the lowest median, and \"medians\" lists all 5. Where the medians of one row are far apart, the machine was busy: compare against the lowest.",
+  "rows": [
+    {
+      "label": "compile all 76 accepted shipped expressions",
+      "median": 54,
+      "min": 43.5,
+      "max": 125,
+      "medians": [
+        58.9,
+        170,
+        54,
+        71.4,
+        70.4
+      ]
+    },
+    {
+      "label": "compile the longest shipped expression (291 characters)",
+      "median": 2.66,
+      "min": 2.53,
+      "max": 2.79,
+      "medians": [
+        2.86,
+        4.5,
+        2.81,
+        2.66,
+        2.86
+      ]
+    },
+    {
+      "label": "compile \".a.b.c=1\"",
+      "median": 0.43,
+      "min": 0.4,
+      "max": 0.48,
+      "medians": [
+        0.47,
+        1.21,
+        0.45,
+        0.43,
+        0.49
+      ]
+    },
+    {
+      "label": "compile a 128-step expression",
+      "median": 7.05,
+      "min": 6.71,
+      "max": 7.49,
+      "medians": [
+        8.02,
+        18.1,
+        7.22,
+        7.05,
+        8.51
+      ]
+    },
+    {
+      "label": "compile a refused 4096-character expression",
+      "median": 1.16,
+      "min": 1.07,
+      "max": 1.73,
+      "medians": [
+        1.17,
+        2.58,
+        1.25,
+        1.16,
+        1.55
+      ]
+    },
+    {
+      "label": "matches: eight-predicate rule, body it applies to",
+      "median": 31.7,
+      "min": 31.3,
+      "max": 33.5,
+      "medians": [
+        32.9,
+        34.4,
+        74.7,
+        31.8,
+        31.7
+      ]
+    },
+    {
+      "label": "matches: channel rule, body with the marker",
+      "median": 11.8,
+      "min": 11.5,
+      "max": 14.7,
+      "medians": [
+        12.3,
+        12.5,
+        14.5,
+        11.8,
+        11.9
+      ]
+    },
+    {
+      "label": "matches: channel rule, body without the marker (the usual case)",
+      "median": 26.9,
+      "min": 26.5,
+      "max": 27.7,
+      "medians": [
+        65.2,
+        27.7,
+        29.2,
+        26.9,
+        27.7
+      ],
+      "mustFall": "matches: channel rule, body with the marker"
+    },
+    {
+      "label": "apply:   channel rule, body with the marker, fresh body each time",
+      "median": 16.5,
+      "min": 16.1,
+      "max": 17,
+      "medians": [
+        38.2,
+        16.5,
+        17.1,
+        16.5,
+        16.9
+      ]
+    },
+    {
+      "label": "         ... of which building the body",
+      "median": 3.04,
+      "min": 3.02,
+      "max": 3.34,
+      "medians": [
+        7.13,
+        3.04,
+        3.12,
+        3.14,
+        3.17
+      ]
+    },
+    {
+      "label": "apply:   repl rule, body with the marker, fresh body each time",
+      "median": 16.1,
+      "min": 15.7,
+      "max": 16.3,
+      "medians": [
+        36.4,
+        16.2,
+        16.3,
+        16.1,
+        16.1
+      ]
+    },
+    {
+      "label": "matches: \".isAdFree=true\" on a body without it",
+      "median": 0.12,
+      "min": 0.12,
+      "max": 0.16,
+      "medians": [
+        0.25,
+        0.13,
+        0.12,
+        0.13,
+        0.12
+      ]
+    },
+    {
+      "label": "matches: \"..zz\", one search that finds nothing",
+      "median": 5330,
+      "min": 5215,
+      "max": 5814,
+      "medians": [
+        6175,
+        11997,
+        5646,
+        5330,
+        5508
+      ]
+    },
+    {
+      "label": "matches: $..richItemRenderer[?@..adSlotRenderer] (30 of 300 tiles)",
+      "median": 11238,
+      "min": 10930,
+      "max": 11934,
+      "medians": [
+        13346,
+        12063,
+        12422,
+        11238,
+        11336
+      ]
+    },
+    {
+      "label": "apply:   the same, on a fresh copy",
+      "median": 11695,
+      "min": 11013,
+      "max": 14775,
+      "medians": [
+        11695,
+        12670,
+        11791,
+        66754,
+        12554
+      ]
+    },
+    {
+      "label": "         ... of which building the copy",
+      "median": 42.3,
+      "min": 41.2,
+      "max": 66.7,
+      "medians": [
+        42.3,
+        72.1,
+        59,
+        117,
+        49
+      ]
+    },
+    {
+      "label": "apply:   ..contents[-][?@..adSlotRenderer], fresh copy",
+      "median": 9055,
+      "min": 8844,
+      "max": 9489,
+      "medians": [
+        21848,
+        9763,
+        9055,
+        24869,
+        9382
+      ]
+    },
+    {
+      "label": "apply:   ..adSlotMetadata.slotId=\"0\", fresh copy",
+      "median": 5524,
+      "min": 5453,
+      "max": 5573,
+      "medians": [
+        6158,
+        13594,
+        5524,
+        7055,
+        5694
+      ]
+    },
+    {
+      "label": "matches: the channel rule on the feed (no userAgent anywhere)",
+      "median": 16341,
+      "min": 15644,
+      "max": 17403,
+      "medians": [
+        17553,
+        17508,
+        16599,
+        16388,
+        16341
+      ],
+      "mustFall": "matches: \"..zz\", one search that finds nothing"
+    },
+    {
+      "label": "matches: \"..zz\", 249,991 locations (just inside maxNodes)",
+      "median": 26876,
+      "min": 26681,
+      "max": 27482,
+      "medians": [
+        27655,
+        30606,
+        26876,
+        29408,
+        27171
+      ]
+    },
+    {
+      "label": "apply:   \"..zz=1\", 250,002 locations (over maxNodes: refused)",
+      "median": 27356,
+      "min": 27184,
+      "max": 27797,
+      "medians": [
+        67435,
+        29403,
+        27356,
+        28956,
+        486803
+      ]
+    },
+    {
+      "label": "apply:   \".items[*]\", removing 10,000 elements (at maxResults)",
+      "median": 3595,
+      "min": 3501,
+      "max": 4143,
+      "medians": [
+        11090,
+        3833,
+        3640,
+        3595,
+        79827
+      ]
+    },
+    {
+      "label": "apply:   \".items[*].v=0\", 10,000 writes",
+      "median": 5193,
+      "min": 4908,
+      "max": 6794,
+      "medians": [
+        15433,
+        6149,
+        5271,
+        5193,
+        172695
+      ]
+    },
+    {
+      "label": "         ... of which building the 10,000",
+      "median": 312,
+      "min": 307,
+      "max": 342,
+      "medians": [
+        703,
+        317,
+        378,
+        312,
+        643
+      ]
+    },
+    {
+      "label": "matches: \"..leaf\", 256 levels down (at maxDepth)",
+      "median": 946,
+      "min": 938,
+      "max": 984,
+      "medians": [
+        1879,
+        1015,
+        978,
+        946,
+        3533
+      ]
+    },
+    {
+      "label": "matches: \"[?..c]\", object with 200 members, 800 locations (passes)",
+      "median": 235,
+      "min": 231,
+      "max": 242,
+      "medians": [
+        608,
+        242,
+        235,
+        276,
+        2628
+      ]
+    },
+    {
+      "label": "matches: \"[?..zz]\", the same object (fails)",
+      "median": 44012,
+      "min": 43278,
+      "max": 47303,
+      "medians": [
+        47046,
+        48413,
+        44700,
+        44012,
+        55080
+      ],
+      "mustFall": "matches: \"[?..c]\", object with 200 members, 800 locations (passes)"
+    }
+  ]
+}

@@ -156,12 +156,12 @@ export function trustedClickElement(selectors, extraMatch = '', delay = '') {
   };
 
   if (document.documentElement) {
-    process();
+    void process();
     return;
   }
   const observer = new MutationObserver(() => {
     observer.disconnect();
-    process();
+    void process();
   });
   observer.observe(document, { childList: true });
 }

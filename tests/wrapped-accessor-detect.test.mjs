@@ -124,6 +124,11 @@ const { personaSpoof } = await import('../src/scriptlets/persona-spoof.js');
 const { noSetTimeout } = await import('../src/scriptlets/no-set-timeout-if.js');
 const { noSetInterval } = await import('../src/scriptlets/no-set-interval-if.js');
 const { noeval } = await import('../src/scriptlets/noeval.js');
+const { noEvalIf } = await import('../src/scriptlets/noeval-if.js');
+const { trustedReplaceArgument } = await import('../src/scriptlets/trusted-replace-argument.js');
+const { noWebrtc } = await import('../src/scriptlets/nowebrtc.js');
+const { preventBab } = await import('../src/scriptlets/prevent-bab.js');
+const { trustedSuppressNativeMethod } = await import('../src/scriptlets/trusted-suppress-native-method.js');
 
 // Both navigator scriptlets carry a module-level "already applied" guard, so
 // they are applied once here rather than inside a test — otherwise every later
@@ -478,6 +483,237 @@ test('noeval: eval stays shaped like the native', () => {
     assert.throws(() => wrapped('1 + 1'), EvalError, 'and eval must still be refused');
   } finally {
     Object.defineProperty(globalThis, 'eval', nativeDesc);
+  }
+});
+
+// --- plan item 13: the scriptlets that intercept a call ---------------------
+//
+// Each of these puts a hook where a list rule says, so each is compared with
+// the native it stands in for exactly as the defusers above are.
+
+test('noeval-if: eval stays shaped like the native, and an unmatched call is the native call', () => {
+  const nativeDesc = Object.getOwnPropertyDescriptor(globalThis, 'eval');
+  const native = nativeDesc.value;
+  try {
+    noEvalIf('adblock');
+    // A second rule on the same page stacks a second wrapper on the first.
+    noEvalIf('/chp_?ad/');
+
+    const wrapped = window.eval;
+    assert.notEqual(wrapped, native, 'the filter must actually be installed');
+    assertIndistinguishable(wrapped, native, 'window.eval');
+    assert.match(String(wrapped), /\[native code\]/, 'the wrapper must print as native code');
+    assertSlotUnchanged(globalThis, 'eval', nativeDesc, 'window.eval');
+
+    assert.equal(wrapped('1 + 1'), 2, 'a call that matches no needle is evaluated');
+    assert.equal(wrapped('"adblock"'), undefined, 'and one that matches is not');
+  } finally {
+    Object.defineProperty(globalThis, 'eval', nativeDesc);
+  }
+});
+
+test('trusted-replace-argument: a method a rule names stays shaped like the native', () => {
+  // One target on a namespace object and two on prototypes, which is where the
+  // shipped rules sit; two rules stacked on one of them.
+  const slots = [[JSON, 'stringify'], [String.prototype, 'includes'], [RegExp.prototype, 'test']];
+  const natives = slots.map(([owner, prop]) => Object.getOwnPropertyDescriptor(owner, prop));
+  try {
+    trustedReplaceArgument('JSON.stringify', '0', 'json:"x"', 'condition', 'never-matches-anything');
+    trustedReplaceArgument('String.prototype.includes', '0', '', 'condition', '/^never-matches$/');
+    trustedReplaceArgument('RegExp.prototype.test', '0', 'json:"a"', 'condition', '/^never-matches$/');
+    trustedReplaceArgument('RegExp.prototype.test', '0', 'repl:/x/y/', 'condition', 'never-matches-either');
+
+    slots.forEach(([owner, prop], i) => {
+      const label = `${prop} (rule-named)`;
+      const wrapped = owner[prop];
+      assert.notEqual(wrapped, natives[i].value, `${label}: the hook must actually be installed`);
+      assertIndistinguishable(wrapped, natives[i].value, label);
+      assert.match(String(wrapped), /\[native code\]/, `${label}: must print as native code`);
+      assertSlotUnchanged(owner, prop, natives[i], label);
+    });
+    assert.equal(JSON.stringify({ a: 1 }), '{"a":1}', 'and an unmatched call is the native call');
+    assert.equal('abc'.includes('b'), true);
+    assert.equal(/b/.test('abc'), true);
+  } finally {
+    slots.forEach(([owner, prop], i) => Object.defineProperty(owner, prop, natives[i]));
+  }
+});
+
+test('trusted-replace-argument: a method named through an instance leaves the instance as it was', () => {
+  // A third of the shipped rules say `document.getElementById`,
+  // `document.querySelector` and the like. The method lives on the prototype;
+  // a copy on `document` itself is something `Object.keys(document)` shows and
+  // no browser has.
+  class Document {
+    getElementById(_id) { return null; }
+  }
+  const nativeDesc = Object.getOwnPropertyDescriptor(Document.prototype, 'getElementById');
+  const savedDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  globalThis.document = new Document();
+  try {
+    trustedReplaceArgument('document.getElementById', '0', 'json:"x"', 'condition', '/^never-matches$/');
+
+    assert.deepEqual(Reflect.ownKeys(document), [], 'no own property appears on the instance');
+    assert.equal(document.getElementById, Document.prototype.getElementById,
+      'the instance\'s method is still the prototype\'s');
+    assert.notEqual(Document.prototype.getElementById, nativeDesc.value, 'the hook must actually be installed');
+    assertIndistinguishable(Document.prototype.getElementById, nativeDesc.value, 'Document.prototype.getElementById');
+    assertSlotUnchanged(Document.prototype, 'getElementById', nativeDesc, 'Document.prototype.getElementById');
+    assert.equal(document.getElementById('main'), null);
+  } finally {
+    if (savedDocument === undefined) delete globalThis.document;
+    else Object.defineProperty(globalThis, 'document', savedDocument);
+  }
+});
+
+/**
+ * The same comparison for a constructor. A platform constructor has an own
+ * `prototype` and is constructible, which `assertIndistinguishable` rightly
+ * refuses for a method; everything else a page can read is held to the same
+ * standard, and the prototype must still name the function the page knows.
+ */
+function assertConstructorIndistinguishable(wrapper, native, label) {
+  assert.notEqual(wrapper, native, `${label}: the hook must actually be installed`);
+  assert.deepEqual(ownKeys(wrapper), ownKeys(native), `${label}: own property names must match the native's`);
+  assert.equal(Object.getOwnPropertySymbols(wrapper).length, Object.getOwnPropertySymbols(native).length,
+    `${label}: no own symbol may be added`);
+  assert.equal(wrapper.name, native.name, `${label}: name must be the native's`);
+  assert.equal(wrapper.length, native.length, `${label}: length must be the native's`);
+  assert.equal(String(wrapper), String(native), `${label}: source must read as the native's`);
+  assert.equal(wrapper.prototype, native.prototype, `${label}: the prototype object must be the native's`);
+  assert.equal(Object.getPrototypeOf(wrapper), Object.getPrototypeOf(native), `${label}: same [[Prototype]]`);
+  assert.equal(wrapper.prototype.constructor, wrapper,
+    `${label}: prototype.constructor must be the function the page reaches by name`);
+}
+
+test('nowebrtc: the constructor and the four methods it quiets stay shaped like the natives', () => {
+  // Method syntax throughout, like a platform interface: `length` and `name`
+  // are a method's only own properties.
+  class RTCPeerConnection {
+    close() {}
+    createDataChannel(_label) {}
+    createOffer() {}
+    setRemoteDescription(_description) {}
+    static generateCertificate(_algorithm) {}
+  }
+  const methods = ['close', 'createDataChannel', 'createOffer', 'setRemoteDescription'];
+  const nativeMethods = methods.map((m) => Object.getOwnPropertyDescriptor(RTCPeerConnection.prototype, m));
+  globalThis.RTCPeerConnection = RTCPeerConnection;
+  globalThis.webkitRTCPeerConnection = RTCPeerConnection;
+  try {
+    noWebrtc();
+
+    assertConstructorIndistinguishable(window.RTCPeerConnection, RTCPeerConnection, 'RTCPeerConnection');
+    assert.equal(window.webkitRTCPeerConnection, window.RTCPeerConnection,
+      'two names for one function must stay two names for one function');
+    methods.forEach((m, i) => {
+      const label = `RTCPeerConnection.prototype.${m}`;
+      assertIndistinguishable(RTCPeerConnection.prototype[m], nativeMethods[i].value, label);
+      assertSlotUnchanged(RTCPeerConnection.prototype, m, nativeMethods[i], label);
+    });
+
+    const pc = new window.RTCPeerConnection();
+    assert.deepEqual(Reflect.ownKeys(pc), [], 'the inert object has nothing of its own to list');
+    assert.equal(Object.getPrototypeOf(pc), RTCPeerConnection.prototype);
+  } finally {
+    delete globalThis.RTCPeerConnection;
+    delete globalThis.webkitRTCPeerConnection;
+  }
+});
+
+test('trusted-suppress-native-method: a suppressed method and a suppressed constructor stay shaped like the natives', () => {
+  const slots = [[JSON, 'parse'], [RegExp.prototype, 'test'], [Function.prototype, 'constructor'], [globalThis, 'Function']];
+  const natives = slots.map(([owner, prop]) => Object.getOwnPropertyDescriptor(owner, prop));
+  const NativeFunction = Function;
+  const otherFunctionConstructors = [
+    (async () => {}).constructor,
+    (function* () { yield 0; }).constructor,
+    (async function* () { yield 0; }).constructor,
+  ];
+  try {
+    trustedSuppressNativeMethod('JSON.parse', '"never-matches-anything"');
+    trustedSuppressNativeMethod('RegExp.prototype.test', '"never-matches-anything"', 'abort');
+    trustedSuppressNativeMethod('Function.prototype.constructor', '"never-matches-anything"', 'abort');
+
+    for (const i of [0, 1]) {
+      const [owner, prop] = slots[i];
+      assertIndistinguishable(owner[prop], natives[i].value, `${prop} (suppressed)`);
+      assertSlotUnchanged(owner, prop, natives[i], `${prop} (suppressed)`);
+    }
+
+    // The one constructor a rule can name by the word `constructor`. A page
+    // comparing the property with the global must still find one function.
+    assertConstructorIndistinguishable(globalThis.Function, NativeFunction, 'Function');
+    assert.equal(Function.prototype.constructor, globalThis.Function);
+    assertSlotUnchanged(Function.prototype, 'constructor', natives[2], 'Function.prototype.constructor');
+    assertSlotUnchanged(globalThis, 'Function', natives[3], 'window.Function');
+    assert.equal((() => {}) instanceof globalThis.Function, true);
+    assert.equal(new globalThis.Function('return 1')(), 1);
+    assert.deepEqual(JSON.parse('[1]'), [1]);
+    // The three other function constructors inherit from Function. Left
+    // alone, the native one would be a getPrototypeOf away from any of them.
+    for (const other of otherFunctionConstructors) {
+      assert.equal(Object.getPrototypeOf(other), globalThis.Function,
+        `${other.name} must inherit from the Function a page can name`);
+    }
+  } finally {
+    slots.forEach(([owner, prop], i) => Object.defineProperty(owner, prop, natives[i]));
+    for (const other of otherFunctionConstructors) Object.setPrototypeOf(other, NativeFunction);
+  }
+});
+
+test('trusted-suppress-native-method: a method named through a prototype that only inherits it leaves that prototype as it was', () => {
+  // Two shipped rules say `HTMLScriptElement.prototype.setAttribute` and
+  // `HTMLElement.prototype.querySelectorAll`; both methods are
+  // Element.prototype's. A copy on the prototype the rule names is something
+  // `hasOwnProperty` shows and no browser has.
+  class Element {
+    setAttribute(_name, _value) {}
+  }
+  class HTMLElement extends Element {}
+  class HTMLScriptElement extends HTMLElement {}
+  const nativeDesc = Object.getOwnPropertyDescriptor(Element.prototype, 'setAttribute');
+  const names = ['Element', 'HTMLElement', 'HTMLScriptElement'];
+  const saved = names.map((name) => Object.getOwnPropertyDescriptor(globalThis, name));
+  Object.assign(globalThis, { Element, HTMLElement, HTMLScriptElement });
+  try {
+    trustedSuppressNativeMethod('HTMLScriptElement.prototype.setAttribute', '"never-matches-anything"', 'abort');
+
+    assert.deepEqual(Reflect.ownKeys(HTMLScriptElement.prototype), ['constructor']);
+    assert.deepEqual(Reflect.ownKeys(HTMLElement.prototype), ['constructor']);
+    assert.equal(HTMLScriptElement.prototype.setAttribute, Element.prototype.setAttribute,
+      'the inheriting prototype\'s method is still the one it inherits');
+    assert.notEqual(Element.prototype.setAttribute, nativeDesc.value, 'the hook must actually be installed');
+    assertIndistinguishable(Element.prototype.setAttribute, nativeDesc.value, 'Element.prototype.setAttribute');
+    assertSlotUnchanged(Element.prototype, 'setAttribute', nativeDesc, 'Element.prototype.setAttribute');
+    assert.equal(new HTMLScriptElement().setAttribute('src', 'a.js'), undefined);
+  } finally {
+    names.forEach((name, i) => {
+      if (saved[i] === undefined) delete globalThis[name];
+      else Object.defineProperty(globalThis, name, saved[i]);
+    });
+  }
+});
+
+test('prevent-bab: eval and setTimeout stay shaped like the natives, and a timer id stays a number', () => {
+  const nativeEvalDesc = Object.getOwnPropertyDescriptor(globalThis, 'eval');
+  try {
+    withPlatformTimer('setTimeout', (nativeTimer, calls, nativeTimerDesc) => {
+      preventBab();
+
+      assertIndistinguishable(window.eval, nativeEvalDesc.value, 'window.eval');
+      assertSlotUnchanged(globalThis, 'eval', nativeEvalDesc, 'window.eval');
+      assertIndistinguishable(window.setTimeout, nativeTimer, 'window.setTimeout');
+      assertSlotUnchanged(globalThis, 'setTimeout', nativeTimerDesc, 'window.setTimeout');
+
+      const armed = window.setTimeout('b.check(b.bab_elementid)', 10);
+      const kept = window.setTimeout(function unrelated() {}, 10);
+      assert.deepEqual([armed, kept], [4001, 4002], 'both ids come from the native');
+      assert.equal(typeof calls[0].handler, 'function', 'the arming string never reached the timer');
+      assert.equal(window.eval('1 + 1'), 2);
+    });
+  } finally {
+    Object.defineProperty(globalThis, 'eval', nativeEvalDesc);
   }
 });
 

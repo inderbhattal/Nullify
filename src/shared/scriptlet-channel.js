@@ -1,0 +1,214 @@
+/**
+ * scriptlet-channel.js — what the parties of the document-start channel agree
+ * on (flag `docStartScriptlets`).
+ *
+ * Up to three kinds of script of ours run in a filtered top-level document at
+ * `document_start`, and Chrome documents no order between them:
+ *
+ *   boot    the scriptlet dispatcher, MAIN world (src/scriptlets/boot-channel.js)
+ *   relay   the isolated-world script that will carry the worker's reply to it
+ *           (src/content/relay-channel.js)
+ *   table   zero or more user scripts in the user-script world, each holding
+ *           the specs a document on its hosts needs, so they need not wait
+ *           for the worker (src/scriptlets/table-runtime.js)
+ *
+ * They share the DOM and nothing else, and meet like this:
+ *
+ *   1. Every party picks a random name and dispatches a cancelable GREETING on
+ *      the document carrying `<its role>:<its name>`.
+ *   2. The boot listens for greetings. It cancels a relay's or a table's, which
+ *      is how the sender learns it was heard (`dispatchEvent()` returns false),
+ *      and from then on accepts one delivery on an event named after the
+ *      sender's name.
+ *   3. A relay or table that was not heard ran before the boot. It listens for
+ *      the boot's own greeting and, on hearing it, greets again.
+ *   4. A table delivers at once. The relay delivers when the worker has
+ *      answered. A delivery is one cancelable event whose `detail` is the specs
+ *      as a JSON string; the boot cancels it as the receipt.
+ *   5. Whatever the boot runs from a table it reports, as delivered, to every
+ *      relay it has heard, on a name derived from that relay's own
+ *      (`earlyNoticeName`).
+ *
+ * Steps 1 to 3 happen inside the `document_start` batch, before the page has
+ * run a line. Nobody listens for GREETING past the document's first DOM
+ * mutation that is not ours: each party's MutationObserver sees it before the
+ * parser can run a script, so a page that dispatches a greeting of its own
+ * reaches no one.
+ *
+ * A spec runs at most once per document, whichever way it arrives. The boot
+ * runs a table's specs only once a relay has been heard, and tells that relay
+ * what it ran. The relay's later, complete list is deduplicated against the
+ * table's by the one dispatcher. If that delivery is not taken — the page
+ * called `document.open()` and every listener on the document is gone, say —
+ * the content script passes what the relay was told to the worker, and the
+ * worker's own injection leaves exactly those specs out. Without a relay the
+ * table's specs are dropped unrun, and the fallback runs the whole list once.
+ *
+ * Not every document is served this way. Each party first asks
+ * `leftToWorker` (./left-to-worker.js) and says nothing at all when the
+ * answer is yes: in a frame, in a document that is being prerendered, and in a
+ * window another window of the same origin could have prepared. There the
+ * worker injects the scriptlets itself, as it does without the flag.
+ *
+ * Two things the parties cannot know are stated there as limits of this
+ * design. A same-origin window that only holds a handle to this one, and gets
+ * to the document before they do, can answer in the boot's place. And a
+ * window that opened this one, prepared it and then disowned it has left no
+ * sign the parties could read, if the browser kept the prepared Window.
+ *
+ * Only strings cross a world boundary, and nothing here is derived from the
+ * extension: this module is bundled into MAIN-world scripts, so it names
+ * neither the product nor what it does.
+ */
+
+import { leftToWorker } from './left-to-worker.js';
+
+/** The one fixed event name. Dispatched only while no page script has run. */
+export const GREETING = 'c7b1e09f';
+
+export const ROLE_BOOT = 'b';
+export const ROLE_RELAY = 'r';
+export const ROLE_TABLE = 't';
+
+/**
+ * The event on which the boot tells a relay what it has run from tables. Named
+ * after the relay's own name, which only the two of them hold.
+ * @param {string} name the relay's name
+ */
+export function earlyNoticeName(name) {
+  return `${name}.`;
+}
+
+/**
+ * How much of "what ran early" a relay carries and the worker reads. A frame's
+ * whole list is a few kilobytes at most; past these the relay says it cannot
+ * know, and the worker then injects nothing rather than risk a second run.
+ */
+export const EARLY_RUN_MAX_ENTRIES = 32;
+export const EARLY_RUN_MAX_CHARS = 262144;
+
+/** The isolated-world property the relay leaves for the content script. */
+export const RELAY_HOOK = '__scriptletRelay';
+
+/**
+ * Where the isolated world keeps its answer to `leftToWorker` for this
+ * document. Two scripts ask there, the relay and the content script, and what
+ * the content script tells the worker has to be what the relay did: a worker
+ * that is told "left to you" injects without asking whether a boot has run
+ * anything. So the question is asked once, by whichever of the two runs
+ * first, and the other takes that answer whatever has changed in between (a
+ * prerendered document can be activated at any moment). Not enumerable, and
+ * in a world the page cannot see.
+ */
+export const LEFT_MARK = '__scriptletLeft';
+
+/**
+ * `leftToWorker`, answered once per document for the world `env` is the
+ * global of.
+ * @param {object} env the isolated world's global
+ * @returns {boolean}
+ */
+export function leftToWorkerOnce(env) {
+  let answer = true;
+  try {
+    const given = env[LEFT_MARK];
+    if (given === true || given === false) return given;
+    answer = leftToWorker(env);
+    Object.defineProperty(env, LEFT_MARK, { value: answer, enumerable: false, configurable: false, writable: false });
+  } catch {
+    // Could not be kept: the answer stands for this call, and "left to the
+    // worker" if there was none.
+  }
+  return answer;
+}
+
+/**
+ * Where a table's data waits, for the length of one injection, for the runtime
+ * that is evaluated right after it. Removed by the runtime before it does
+ * anything else, and by TABLE_CLEANUP_SOURCE if the runtime never ran.
+ */
+export const TABLE_HANDOFF = '__c7b1e09f';
+
+const NAME_LENGTH = 32;
+const HEX = '0123456789abcdef';
+
+/**
+ * A fresh channel name: 128 random bits as lowercase hex.
+ * @param {Crypto} cryptoObject
+ */
+export function randomChannelName(cryptoObject) {
+  const bytes = cryptoObject.getRandomValues(new Uint8Array(NAME_LENGTH / 2));
+  let name = '';
+  for (let i = 0; i < bytes.length; i++) {
+    name += HEX[bytes[i] >> 4] + HEX[bytes[i] & 15];
+  }
+  return name;
+}
+
+/**
+ * The name a greeting from `role` carries, or null for anything else.
+ *
+ * Indexing and comparison only: this also runs in the MAIN world, where every
+ * `String.prototype` method is the page's to replace.
+ *
+ * @param {unknown} detail
+ * @param {string} role the role expected to have sent it
+ * @returns {string|null}
+ */
+export function partnerName(detail, role) {
+  if (typeof detail !== 'string' || detail.length !== NAME_LENGTH + 2) return null;
+  if (detail[0] !== role || detail[1] !== ':') return null;
+  let name = '';
+  for (let i = 2; i < detail.length; i++) {
+    const c = detail[i];
+    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return null;
+    name += c;
+  }
+  return name;
+}
+
+/**
+ * One spec as it travels: `["name",["arg",…]]`. The dispatcher's
+ * double-execution key is built from these two values, so every path that can
+ * deliver a rule has to produce it through this one function.
+ *
+ * @param {{name: string, args?: unknown[]}} spec
+ * @returns {string}
+ */
+export function encodeScriptletSpec(spec) {
+  return JSON.stringify([spec.name, Array.isArray(spec.args) ? spec.args : []]);
+}
+
+/**
+ * The delivery payload for a frame: `[[name, args], …]` as JSON, or the empty
+ * string when there is nothing to run. Only the two fields a scriptlet needs
+ * leave the worker — a stored rule also carries every domain it is scoped to.
+ *
+ * @param {Array<{name: string, args?: unknown[]}>} specs
+ * @returns {string}
+ */
+export function encodeScriptletSpecs(specs) {
+  const pairs = [];
+  for (const spec of Array.isArray(specs) ? specs : []) {
+    if (!spec || typeof spec.name !== 'string') continue;
+    pairs.push(encodeScriptletSpec(spec));
+  }
+  return pairs.length === 0 ? '' : `[${pairs.join(',')}]`;
+}
+
+/**
+ * The first of a table registration's three sources: park the table (a JSON
+ * text) where the runtime, evaluated next in the same injection, will take it.
+ * Generated code that runs in a page's user-script world, which the page's own
+ * scripts cannot reach: it names nothing, and cannot throw.
+ *
+ * @param {string} json the table, as JSON text
+ * @returns {string} JavaScript source
+ */
+export function tableDataSource(json) {
+  return `try{Object.defineProperty(self,${JSON.stringify(TABLE_HANDOFF)},`
+    + `{value:${JSON.stringify(json)},configurable:true})}catch(e){}`;
+}
+
+/** The third source: remove the hand-off if the runtime did not. */
+export const TABLE_CLEANUP_SOURCE = `try{delete self[${JSON.stringify(TABLE_HANDOFF)}]}catch(e){}`;

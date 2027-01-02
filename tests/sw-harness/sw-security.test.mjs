@@ -237,8 +237,19 @@ test('5.3: the renderer-reachable set is exactly the content-script critical pat
 
   const reachable = Object.keys(policy).filter((type) => policy[type] === 'SENDER_ANY').sort();
   assert.deepEqual(reachable, [
-    'APPEND_USER_FILTER', 'CHECK_SEMANTIC_AD', 'CONTENT_BLOCKED',
+    'APPEND_USER_FILTER',
+    // "Is this host a public suffix?", so that the element picker need not
+    // carry the table into every frame. The answer is the public list's own
+    // and the same for every user: no allowlist, no settings, no tab
+    // (tests/sw-harness/sw-suffix-answers.test.mjs).
+    'ARE_PUBLIC_SUFFIXES',
+    'CHECK_SEMANTIC_AD', 'CONTENT_BLOCKED',
     'GET_INIT_DATA', 'REPORT_CONTENT_ERROR',
+    // docStartScriptlets: "no boot took this frame's specs". Refused with the
+    // flag off; with it on it triggers, for the sender's own frame and from
+    // specs the worker recomputes, the injection GET_INIT_DATA performs with
+    // the flag off (tests/sw-harness/sw-docstart-scriptlets.test.mjs).
+    'SCRIPTLETS_UNDELIVERED',
   ], 'widening the renderer-reachable surface is a decision, not an accident');
 
   // The table is only a claim; the gate is what enforces it. Every type the
@@ -329,9 +340,11 @@ test('4.25: without onRuleMatchedDebug the SW reports networkStatsAvailable:fals
   const daily = await chrome.runtime.sendMessage({ type: 'GET_DAILY_BLOCKED_TOTAL' });
   assert.equal(daily.networkStatsAvailable, false);
 
+  // The page reply used to repeat the signal. Nothing on the page reads it
+  // (the popup takes it from the two messages above), so it is not sent there.
   const init = await chrome.runtime.sendMessage(
     { type: 'GET_INIT_DATA', payload: { hostname: 'site.example' } }, contentScriptSender());
-  assert.equal(init.networkStatsAvailable, false);
+  assert.equal('networkStatsAvailable' in init, false);
 
   hooks.cancelPendingStatsPersistForTest();
 });

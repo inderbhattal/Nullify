@@ -27,7 +27,7 @@
  *   sleep     a timer the probes may use that no rule on the page can match
  */
 
-export const FIXTURE_VERSION = 2;
+export const FIXTURE_VERSION = 8;
 
 /** Marker strings the user filters in user-filters.txt key on. */
 export const MARKERS = Object.freeze({
@@ -37,6 +37,7 @@ export const MARKERS = Object.freeze({
   intervalNeedle: '__probeIntervalNeedle',
   fetchPath: '__probe-fetch-blocked',
   userHiddenClass: 'probe-user-hidden',
+  userProceduralClass: 'probe-user-procedural',
   userBlockedScript: 'user-blocked.js',
 });
 
@@ -478,6 +479,336 @@ export function probeHeadScriptRace({ early, late }) {
   return result(id, title, 'pass', `all ${onTime.length} active traps were in place before the first inline script`, details);
 }
 
+/**
+ * What Nullify's document-start scripts say to each other before the page
+ * runs: the scriptlet boot, its relay, and the scriptlet tables
+ * (src/shared/scriptlet-channel.js; tests/detector-fixture.test.mjs keeps
+ * these in step with it). The one thing in this file that is specific to one
+ * blocker: a page cannot stumble on a protocol, it has to know it.
+ */
+export const HANDOVER = Object.freeze({ greeting: 'c7b1e09f', roles: Object.freeze(['b', 'r', 't']) });
+
+const HEX_DIGITS = '0123456789abcdef';
+const randomHexName = () => {
+  let name = '';
+  for (let i = 0; i < 32; i++) name += HEX_DIGITS[Math.floor(Math.random() * 16)];
+  return name;
+};
+
+/**
+ * Forged hand-over: does anything answer a page that speaks the blocker's own
+ * document-start protocol? The scriptlet boot, its relay and the tables meet
+ * on one fixed event name before any page script exists, and must be deaf on
+ * it afterwards. A page that gets an answer has found the blocker without
+ * touching a hook — and, if its name is then accepted as a channel, can feed
+ * the boot specs or read the ones meant for it.
+ *
+ * Every role is tried. The boot answers a greeting by cancelling it, and a
+ * delivery the same way, so the page reads those off `dispatchEvent()`'s
+ * return. A relay or a table answers a boot's greeting by greeting again, so
+ * the page also listens on the fixed name for a greeting it did not send.
+ */
+export function probeHandoverAnswer({ win, doc }) {
+  const id = 'handover-answer';
+  const title = 'Answer to a forged hand-over';
+  if (typeof win.CustomEvent !== 'function' || typeof doc.dispatchEvent !== 'function') {
+    return result(id, title, 'skipped', 'this page cannot dispatch a CustomEvent', {});
+  }
+  const answers = [];
+  const tried = [];
+  const sent = new Set();
+  let current = null;
+  const overhear = (event) => {
+    const detail = event && event.detail;
+    if (typeof detail === 'string' && !sent.has(detail)) answers.push(`a greeting sent as "${current}" was answered with one`);
+  };
+  const canListen = typeof doc.addEventListener === 'function' && typeof doc.removeEventListener === 'function';
+  if (canListen) doc.addEventListener(HANDOVER.greeting, overhear);
+  try {
+    for (const role of HANDOVER.roles) {
+      const name = randomHexName();
+      current = role;
+      tried.push(role);
+      sent.add(`${role}:${name}`);
+      const greeting = new win.CustomEvent(HANDOVER.greeting, { detail: `${role}:${name}`, cancelable: true });
+      if (doc.dispatchEvent(greeting) === false) answers.push(`a greeting sent as "${role}" was taken`);
+      // An empty list: a boot that adopted the forged name would take it and run nothing.
+      const delivery = new win.CustomEvent(name, { detail: '[]', cancelable: true });
+      if (doc.dispatchEvent(delivery) === false) answers.push(`a delivery on the name sent as "${role}" was taken`);
+    }
+  } finally {
+    if (canListen) doc.removeEventListener(HANDOVER.greeting, overhear);
+  }
+  const details = { greeting: HANDOVER.greeting, rolesTried: tried, answers };
+  if (answers.length === 0) {
+    return result(id, title, 'pass', 'nothing answered a forged greeting or a forged delivery', details);
+  }
+  return result(id, title, 'detected', answers.join('; '), details);
+}
+
+/** The empty same-origin document the `window-reuse` probe loads into a frame. */
+export const REUSE_FRAME = 'frame.html';
+const REUSE_MARK = '__probeWindowReuse';
+const REUSE_EVENT = 'probe-window-reuse';
+
+/**
+ * Does this browser keep a frame's Window across its first same-origin
+ * navigation?
+ *
+ * A new frame shows an initial about:blank that belongs to the page that made
+ * it. If the document loaded next keeps that Window, then whatever the page
+ * wrote there first is still there when a `document_start` script runs: a
+ * replaced `addEventListener`, a listener on the blocker's fixed event name.
+ * "Before any page script" would not be true of such a frame, and that is the
+ * premise Nullify's document-start channel stands on. It is one of the reasons
+ * that channel serves top-level documents only and leaves every frame to the
+ * worker; this probe says what a browser does, for the day frames are looked
+ * at again.
+ *
+ * It involves no blocker. The page prepares a frame three ways before the
+ * frame has loaded — a property on its Window, a change to an intrinsic of
+ * its realm, a capturing listener on the Window — loads an empty same-origin
+ * document into it, and looks for each afterwards. `info` either way: this is
+ * a fact about the browser, not a tell.
+ *
+ * The same question for a pop-up is asked from a click ("Prepare a pop-up",
+ * `runPopupReuse` below), and its answer is part of this probe's line on the
+ * load that follows.
+ */
+export async function probeWindowReuse(ctx) {
+  const frame = await frameReuse(ctx);
+  const popup = takePopupOutcome(ctx.win);
+  const details = { ...frame.details, popup };
+  if (popup === null) {
+    return result(frame.id, frame.title, frame.status,
+      `${frame.summary}. The pop-up variant was not asked for: "Prepare a pop-up" runs it`, details);
+  }
+  if (typeof popup.error === 'string') {
+    return result(frame.id, frame.title, frame.status, `${frame.summary}. The pop-up variant did not run: ${popup.error}`, details);
+  }
+  const kept = popup.kept && typeof popup.kept === 'object' ? popup.kept : {};
+  const survived = Object.keys(kept).filter((key) => kept[key] === true);
+  const opener = popup.openerNull === true
+    ? 'its opener reads null: nothing in that window says another one prepared it'
+    : 'its opener can still be read after being set to null';
+  const line = survived.length === 0
+    ? `A pop-up that was written to, disowned and then loaded started with a fresh Window (${opener})`
+    : `A disowned pop-up kept its Window across its first same-origin load: ${survived.join(', ')} survived, and ${opener}`;
+  // A fact about the browser whether or not this page could make a frame.
+  return result(frame.id, frame.title, 'info', `${frame.summary}. ${line}`, details);
+}
+
+/** The document the pop-up variant of `window-reuse` loads into the window it prepared. */
+export const POPUP_PAGE = 'popup.html';
+/** Where the page keeps that variant's outcome across the reload that shows it. */
+export const POPUP_KEY = 'probe-popup-reuse';
+const POPUP_MARK = '__probePopupReuse';
+const POPUP_EVENT = 'probe-popup-reuse';
+const POPUP_REPORT = '__probePopupReport';
+
+/**
+ * The pop-up variant of `window-reuse`. It needs a click: a pop-up is not
+ * opened without one.
+ *
+ * A window opened empty shows an initial about:blank that belongs to the page
+ * that opened it. That page writes to it (a property on the Window, a change
+ * to an intrinsic of its realm, a capturing listener), sets its `opener` to
+ * null, which is a real disowning and not an assignment the new window could
+ * look behind, and only then loads a same-origin document into it. That
+ * document (popup.html) reports at its first script whether what was written
+ * is still there and whether it has an opener. If both, a window can be
+ * handed to a blocker's `document_start` scripts with its natives already the
+ * page's and nothing to show for it.
+ *
+ * @returns {Promise<{kept: {windowProperty: boolean, intrinsic: boolean, listener: boolean}, openerNull: boolean}|{error: string}>}
+ */
+export async function runPopupReuse({ win, sleep }) {
+  let popup = null;
+  try {
+    popup = win.open('', 'probe-popup', 'popup,width=480,height=220');
+  } catch { /* treated as blocked */ }
+  if (!popup) return { error: 'the pop-up was blocked: allow it and click again' };
+
+  let heard = 0;
+  try {
+    popup[POPUP_MARK] = 1;
+    popup.Array.prototype[POPUP_MARK] = 1;
+    popup.addEventListener(POPUP_EVENT, () => { heard += 1; }, true);
+    popup.opener = null;
+    popup.location = `${POPUP_PAGE}?probe=${Date.now()}`;
+  } catch (err) {
+    try { popup.close(); } catch { /* not ours to close */ }
+    return { error: `the new window could not be written to: ${err && err.message}` };
+  }
+
+  let report = null;
+  for (let waited = 0; waited < 5000 && !report; waited += 50) {
+    await sleep(50);
+    try {
+      report = popup[POPUP_REPORT] || null;
+    } catch { /* not readable yet */ }
+  }
+  try { popup.close(); } catch { /* left for the user to close */ }
+  if (!report) return { error: 'the pop-up did not load the test document' };
+  return {
+    kept: { windowProperty: report.windowProperty === true, intrinsic: report.intrinsic === true, listener: heard > 0 },
+    openerNull: report.openerNull === true,
+  };
+}
+
+/** What a click on "Prepare a pop-up" left for this load, read once. */
+function takePopupOutcome(win) {
+  try {
+    const store = win.sessionStorage;
+    const text = store ? store.getItem(POPUP_KEY) : null;
+    if (!text) return null;
+    store.removeItem(POPUP_KEY);
+    const outcome = JSON.parse(text);
+    return outcome && typeof outcome === 'object' ? outcome : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The frame variant of `window-reuse`: the whole probe, before a pop-up was asked the same. */
+async function frameReuse({ win, doc, sleep }) {
+  const id = 'window-reuse';
+  const title = 'A frame prepared before it loads';
+  const skip = (why) => result(id, title, 'skipped', why, {});
+  const parent = doc.body || doc.documentElement;
+  if (typeof doc.createElement !== 'function' || !parent || typeof parent.appendChild !== 'function') {
+    return skip('this page cannot create a frame');
+  }
+  const frame = doc.createElement('iframe');
+  frame.width = '0';
+  frame.height = '0';
+  frame.tabIndex = -1;
+  frame.src = `${REUSE_FRAME}?probe=${Date.now()}`;
+  parent.appendChild(frame);
+
+  // At once: the frame still shows its initial about:blank.
+  let before = null;
+  try {
+    before = frame.contentWindow;
+  } catch { /* unreadable: treated as absent */ }
+  if (!before) {
+    if (typeof frame.remove === 'function') frame.remove();
+    return skip('this page cannot reach into a frame it made');
+  }
+
+  let heard = 0;
+  try {
+    before[REUSE_MARK] = 1;
+    before.Array.prototype[REUSE_MARK] = 1;
+    before.addEventListener(REUSE_EVENT, () => { heard += 1; }, true);
+  } catch (err) {
+    frame.remove();
+    return skip(`the new frame could not be written to: ${err && err.message}`);
+  }
+
+  const how = await new Promise((resolve) => {
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+    frame.addEventListener('load', () => finish('load'));
+    void sleep(3000).then(() => finish('timeout'));
+  });
+
+  const kept = { windowProperty: false, intrinsic: false, listener: false };
+  let href = '';
+  try {
+    const after = frame.contentWindow;
+    href = String(after.location.href);
+    if (href.includes(REUSE_FRAME)) {
+      kept.windowProperty = after[REUSE_MARK] === 1;
+      kept.intrinsic = after.Array.prototype[REUSE_MARK] === 1;
+      after.document.dispatchEvent(new after.CustomEvent(REUSE_EVENT));
+      kept.listener = heard > 0;
+    }
+  } catch { /* the frame is not ours to read: reported below */ }
+  frame.remove();
+
+  const details = { loaded: how, href, kept, sameObject: null };
+  if (!href.includes(REUSE_FRAME)) {
+    return result(id, title, 'skipped',
+      how === 'timeout'
+        ? 'the frame did not load; a page policy with no frame-src refuses it'
+        : 'the frame loaded something other than the test document', details);
+  }
+  const survived = Object.keys(kept).filter((key) => kept[key]);
+  void win;
+  if (survived.length === 0) {
+    return result(id, title, 'info',
+      'a same-origin frame starts with a fresh Window: nothing written to its initial about:blank survived the load', details);
+  }
+  return result(id, title, 'info',
+    `this browser keeps a frame's Window across its first same-origin load: ${survived.join(', ')} survived. `
+    + 'A page can prepare such a frame before a document_start script runs in it', details);
+}
+
+/** The page the `opener-reach` probe opens in a second window. */
+export const REACH_WATCHER = 'watcher.html';
+/** What that window leaves on this one: the fixture's own marks, not a blocker's. */
+export const REACH_MARKS = Object.freeze(['__probeReach', '__probeReachHeard']);
+
+/**
+ * Can a window that merely holds a handle to this one get into a reloaded
+ * document before that document's own first script, and before a
+ * `document_start` script?
+ *
+ * A window of the same origin that keeps a reference to this one — a pop-up
+ * this tab opened, which still has `opener` after the tab reloads — is in no
+ * frame tree, and nothing here can tell that it exists. If the browser lets
+ * its script run between the new document's commit and the new document's
+ * first scripts, it can be first on that document: listen on it, write to its
+ * window. A blocker whose `document_start` scripts find each other through an
+ * event on the document cannot tell such a listener from its own, so this is
+ * a limit of that design rather than something a probe can catch it at. The
+ * probe only establishes the fact for this browser.
+ *
+ * It involves no blocker and needs a click ("Watch a reload"): `watcher.html`
+ * opens in a second window, reloads this page and watches for the new
+ * document. The page's first script records what the watcher had done by
+ * then. Whether the document had a root element when the watcher got in says
+ * which side of `document_start` it was on: those scripts run as the root
+ * element is created. `info` whatever the outcome.
+ */
+export function probeOpenerReach({ win }) {
+  const id = 'opener-reach';
+  const title = 'A window that watches this one reload';
+  const first = win.__detectors && win.__detectors.reach;
+  if (!first || first.watched !== true) {
+    return result(id, title, 'skipped',
+      'not asked for: "Watch a reload" opens a second window that reloads this page and watches the new document arrive', {});
+  }
+  const plain = (left) => (left && typeof left === 'object'
+    ? { readyState: String(left.readyState), hasRoot: left.hasRoot === true, polls: Number(left.polls) || 0 }
+    : null);
+  const atFirstScript = plain(first.property);
+  const reached = {
+    property: atFirstScript !== null,
+    listener: first.heard === true,
+    beforeRoot: atFirstScript !== null && atFirstScript.hasRoot === false,
+  };
+  const details = { reached, atFirstScript, arrivedLater: null };
+  if (!reached.property && !reached.listener) {
+    details.arrivedLater = plain(win[REACH_MARKS[0]]);
+    return result(id, title, 'info',
+      'a window that held a handle to this page did not get into the reloaded document before its first script', details);
+  }
+  const did = [reached.property ? 'wrote a property on the new window' : null, reached.listener ? 'heard an event on the new document' : null]
+    .filter(Boolean).join(' and ');
+  if (reached.beforeRoot) {
+    return result(id, title, 'info',
+      `a window that held a handle to this page was in the reloaded document before it had a root element, that is before any document_start script: it ${did} ahead of this page's first script`, details);
+  }
+  return result(id, title, 'info',
+    `a window that held a handle to this page ${did} ahead of this page's first script, but got in after its root element existed: document_start scripts had run by then`, details);
+}
+
 /** Shape of the callables a detector inspects, against the clean realm's. */
 export function probeNativeShape({ win, clean }) {
   const id = 'native-shape';
@@ -566,7 +897,7 @@ function loadScript(doc, src, timeoutMs, sleep) {
     script.onerror = () => finish('error');
     script.src = src;
     (doc.head || doc.documentElement).appendChild(script);
-    sleep(timeoutMs).then(() => finish('timeout'));
+    void sleep(timeoutMs).then(() => finish('timeout'));
   });
 }
 
@@ -677,8 +1008,15 @@ export async function probeBaitElements({ win, doc, sleep }) {
   userEl.textContent = '\u00a0';
   host.appendChild(userEl);
   made.push(['user-cosmetic-rule', userEl]);
+  // A hide no style sheet can do (`:has-text()`): a blocker has to find this
+  // element and hide it itself, and how it does that is what a page can read.
+  const proceduralEl = doc.createElement('div');
+  proceduralEl.className = `${MARKERS.userProceduralClass} bait-size`;
+  proceduralEl.textContent = 'procedural bait';
+  host.appendChild(proceduralEl);
+  made.push(['user-procedural-rule', proceduralEl]);
 
-  await sleep(700); // cosmetic CSS arrives asynchronously
+  await sleep(700); // cosmetic CSS arrives asynchronously, and a procedural hide a frame later still
 
   const elements = {};
   for (const [key, el] of made) {
@@ -691,6 +1029,9 @@ export async function probeBaitElements({ win, doc, sleep }) {
       display: style.display,
       visibility: style.visibility,
       inlineStyle: el.getAttribute('style'),
+      // The page gave these elements a class and at most an id.
+      addedAttributes: (typeof el.getAttributeNames === 'function' ? el.getAttributeNames() : [])
+        .filter((name) => !['class', 'id', 'style'].includes(name)),
       removed: !el.isConnected,
     };
   }
@@ -702,16 +1043,23 @@ export async function probeBaitElements({ win, doc, sleep }) {
     parent: el.parentNode ? el.parentNode.nodeName.toLowerCase() : null,
   }));
   const inlineHidden = Object.keys(elements).filter((key) => elements[key].inlineStyle);
+  const attributeHidden = Object.keys(elements).filter((key) => elements[key].addedAttributes.length > 0);
   const details = {
     elements,
     pageVisibleStyleElements: foreignStyles,
     hiddenByInlineStyle: inlineHidden,
+    hiddenByAttribute: attributeHidden,
     userCosmeticRuleActive: elements['user-cosmetic-rule'].hidden,
+    userProceduralRuleActive: elements['user-procedural-rule'].hidden,
   };
   const hiddenBait = BAIT_ELEMENTS.map(([key]) => key).filter((key) => elements[key].hidden);
   const evidence = [];
   if (foreignStyles.length > 0) evidence.push(`${foreignStyles.length} injected <style> element(s) readable by the page`);
   if (inlineHidden.length > 0) evidence.push(`inline style on ${inlineHidden.join(', ')}`);
+  if (attributeHidden.length > 0) {
+    evidence.push(`attribute the page did not set on ${attributeHidden
+      .map((key) => `${key} (${elements[key].addedAttributes.join(', ')})`).join(', ')}`);
+  }
   if (hiddenBait.length === 0 && evidence.length === 0) {
     return result(id, title, 'pass', 'no bait element is hidden and nothing was added to the DOM', details);
   }
@@ -725,7 +1073,7 @@ export function probeGlobals({ win, doc, clean, early, pageGlobals = [] }) {
   const id = 'new-globals';
   const title = 'Globals added to window';
   if (!clean) return result(id, title, 'skipped', 'no clean reference realm', {});
-  const ignore = ['__detectors', '__detectorResults', MARKERS.setConstant, MARKERS.aopr, ...pageGlobals];
+  const ignore = ['__detectors', '__detectorResults', MARKERS.setConstant, MARKERS.aopr, ...REACH_MARKS, ...pageGlobals];
   const cleanNames = Object.getOwnPropertyNames(clean);
   const nowNames = Object.getOwnPropertyNames(win);
   const earlyNames = (early && early.windowNames) || null;
@@ -898,7 +1246,7 @@ function loadImage(doc, src, timeoutMs, sleep) {
     img.onload = () => finish('load');
     img.onerror = () => finish('error');
     img.src = src;
-    sleep(timeoutMs).then(() => finish('timeout'));
+    void sleep(timeoutMs).then(() => finish('timeout'));
   });
 }
 
@@ -939,7 +1287,7 @@ function playClip(doc, tag, src, timeoutMs, sleep) {
         finishIfRefused();
       });
     }
-    sleep(timeoutMs).then(finish);
+    void sleep(timeoutMs).then(finish);
   });
 }
 
@@ -1008,6 +1356,9 @@ export async function runAll(ctx) {
   await run(probeCrossRealmToString);
   await run(probeTimerIds);
   await run(probeGlobals);
+  await run(probeHandoverAnswer);
+  await run(probeWindowReuse);
+  await run(probeOpenerReach);
   await run(probeStackTraces);
   await run(probeWebAccessible);
   await run(probeBaitElements);

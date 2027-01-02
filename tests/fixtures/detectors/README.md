@@ -41,6 +41,12 @@ is not a loopback name.
 | `skipped` | The probe had nothing to test. The summary says what is missing. |
 | `info` | Context only. |
 
+With Nullify's `docStartScriptlets` flag on and user scripts allowed, the
+filter lines above are compiled into a table and handed to the page at
+`document_start`. `head-script-race` is the probe that shows whether that
+worked; `handover-answer` and `new-globals` are the ones that show what
+it cost.
+
 A `skipped` probe proves nothing. If `filters-active` names no trap, the
 filter lines did not apply — wrong hostname, not saved, or the site is
 allowlisted — and every rule-driven probe below it is skipped.
@@ -55,9 +61,12 @@ allowlisted — and every rule-driven probe below it is skipped.
 | `cross-realm-tostring` | The same, stringified with `Function.prototype.toString` borrowed from that iframe — which no same-realm mask can answer for. A Proxy over a native prints `function () { [native code] }`. |
 | `timer-id` | `typeof setTimeout(fn)` for a callback a rule suppresses. A browser returns a number. |
 | `new-globals` | Names on `window` (non-enumerable ones included) that were not there at the first script, or that a clean realm does not have; attributes added to `<html>`. |
+| `window-reuse` | Not about a blocker: does this browser keep a frame's Window across its first same-origin load? The page writes to a new frame's initial about:blank three ways (a property, an intrinsic, a capturing listener), loads `frame.html` into it and looks again. If anything survives, a page can prepare a same-origin frame before any `document_start` script runs there. That is one of the reasons Nullify's document-start path serves top-level documents only, and leaves every frame to the worker's injection. `info` either way; skipped under `/csp/`, whose policy refuses frames. A pop-up variant runs from a click ("Prepare a pop-up"): the page opens an empty window, writes to it the same three ways, sets its `opener` to null and loads `popup.html` into it, and that document says at its first script what survived and whether it has an opener. Its outcome joins this line on the reload that follows. If a disowned pop-up keeps its Window, a page can hand a blocker's `document_start` scripts a prepared window that nothing tells from a fresh one. |
+| `opener-reach` | Not about a blocker either, and not automatic: click "Watch a reload". `watcher.html` opens in a second window, reloads this page through `opener` and looks at the handle as often as the event loop lets it; when the new document appears it writes a property on the new window and listens on the document. The page's first script records whether either was there before it ran, and whether the document had a root element when the watcher got in, which is the side of `document_start` it was on. A window that merely holds a handle is in no frame tree, and a blocker whose `document_start` scripts meet through an event on the document cannot tell its listener from their own. `info` either way; `skipped` until asked for. |
+| `handover-answer` | Nullify's scriptlet boot, its relay and its scriptlet tables meet on one fixed event name before the page runs (flag `docStartScriptlets`). Does anything still answer a page that dispatches that greeting as any of the three, by cancelling it or by greeting back, or take a delivery on the name it sent? The one probe here that knows a blocker's own protocol. |
 | `stack-trace-url` | Does an error thrown from inside a hook carry a `chrome-extension://<id>/…` frame? |
 | `web-accessible-files` | With that id (or `?ext=<id>`), can the page fetch anything out of the extension's package? The `$redirect=` stand-ins are asked for too: they have to be web-accessible, but only at a per-session id. |
-| `bait-elements` | The classic bait `<div class="adsbox ad-banner …">`: is it hidden, and is the hiding itself readable (an injected `<style>`, an inline style)? |
+| `bait-elements` | The classic bait `<div class="adsbox ad-banner …">`: is it hidden, and is the hiding itself readable (an injected `<style>`, an inline style, an attribute the page did not set)? One element is there for a filter no style sheet can express (`:has-text()`), so that the blocker has to hide it by hand: `details.elements['user-procedural-rule']` shows how. Nullify writes an inline `display: none !important` on it (`hiddenByInlineStyle`); with its `attributeHides` flag on, the inline style is gone and the element carries one attribute with a ten-character name that is different on every load (`hiddenByAttribute`). |
 | `bait-scripts` | First-party scripts named like ad scripts (`ads.js`, `prebid-ads.js`, …): did any fail to load, firing `onerror`? |
 | `ad-scripts` | The real ad scripts (AdSense, GPT, IMA, Analytics): did they load, and is the API a page looks for afterwards (`adsbygoogle.loaded`, `googletag.pubads`, `google.ima`, `ga`) there? Needs a network; reports `skipped` without one. |
 | `stand-in-url` | An ad script that was answered with a stand-in loads and has its API — but where was the code served from? `querySelectorAll`, `setTimeout` and a few more are wrapped while the ad scripts load, and the caller is read off the stack: a stand-in served by an extension has the extension's URL there. With that origin the page then asks for other stand-ins by name. |

@@ -5,7 +5,7 @@
  * script has long since recorded what the page looked like at its first
  * instant. Everything here is the "now" side of that comparison.
  */
-import { runAll, parseExtensionIds } from './probes.mjs';
+import { runAll, parseExtensionIds, REACH_WATCHER, POPUP_KEY, runPopupReuse } from './probes.mjs';
 
 const FIXTURE_HOSTNAME = 'detectors.localhost';
 const STATUS_ORDER = ['detected', 'pass', 'skipped', 'info'];
@@ -98,6 +98,23 @@ function wireControls() {
     other.textContent = 'Switch to the strict-CSP page';
   }
   $('rerun').addEventListener('click', () => { location.reload(); });
+  // `opener-reach`: a second window that reloads this page and watches the
+  // new document arrive. It needs this click: a pop-up is not opened without.
+  $('watch-reload').addEventListener('click', () => {
+    const watcher = window.open(REACH_WATCHER, 'probe-watcher', 'popup,width=480,height=200');
+    if (!watcher) $('watch-reload').textContent = 'The pop-up was blocked: allow it and click again';
+  });
+  // `window-reuse`, the pop-up variant: open an empty window, write to it,
+  // disown it, load a document into it and hear what that document found. The
+  // outcome is kept for the reload that shows it in the probe's line.
+  $('prepare-popup').addEventListener('click', () => {
+    void runPopupReuse({ win: window, sleep }).then((outcome) => {
+      try {
+        sessionStorage.setItem(POPUP_KEY, JSON.stringify(outcome));
+      } catch { /* the line will say the variant was not asked for */ }
+      location.reload();
+    });
+  });
   $('copy-json').addEventListener('click', async () => {
     try {
       await navigator.clipboard.writeText($('json').textContent);
@@ -117,7 +134,7 @@ function wireControls() {
 
 async function main() {
   wireControls();
-  showFilters();
+  void showFilters();
 
   // Let late arrivals arrive: scriptlets injected after a message round trip,
   // cosmetic CSS, and the first script's own three-second watch.

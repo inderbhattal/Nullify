@@ -851,3 +851,291 @@ test('§5.26 corpus [spoof-css, .banner_ad_wrapper, display, block] stays variad
     assert.equal(style.visibility, 'visible', 'the second property pair must apply too');
   });
 });
+
+// ===========================================================================
+// Plan item 13 — the scriptlets that intercept a call
+// ===========================================================================
+
+/** Run `fn`, then put back every global slot in `slots` however it ended. */
+async function restoringSlots(slots, fn) {
+  const saved = slots.map(([owner, prop]) => [owner, prop, Object.getOwnPropertyDescriptor(owner, prop)]);
+  try {
+    return await fn();
+  } finally {
+    for (const [owner, prop, desc] of saved) {
+      if (desc === undefined) delete owner[prop];
+      else Object.defineProperty(owner, prop, desc);
+    }
+    // A hook on Function.prototype.constructor relinks the other function
+    // constructors as well; with the slots back, so are they.
+    for (const sample of [async () => {}, function* () { yield 0; }, async function* () { yield 0; }]) {
+      Object.setPrototypeOf(sample.constructor, Object.getPrototypeOf(() => {}).constructor);
+    }
+  }
+}
+
+// noeval-if — 152 rules. Each row: a shipped needle, a source it must stop,
+// and one it must let through.
+for (const [needle, stopped, allowed, expected] of [
+  ['ads', '"showads()"', '"content"', 'content'],                 // mlwbd.*##+js(noeval-if, ads)
+  ['/chp_?ad/', '"chp_ads_block"', '"chapter"', 'chapter'],        // 43 rules carry this one
+  ['debugger', '(function () { debugger; })', '1 + 1', 2],
+  ['replace', '"a".replace("a", "b")', '"abc".length', 3],         // shrink.icu##+js(noeval-if, replace)
+  ['AdBlock', '"AdBlock detected"', '"adblock"', 'adblock'],       // pasteit.*##+js(noeval-if, AdBlock)
+]) {
+  test(`item 13 corpus [noeval-if, ${needle}]: a matching eval is not evaluated`, async () => {
+    await restoringSlots([[globalThis, 'eval']], async () => {
+      const { run } = await freshRun();
+      run('noeval-if', [needle]);
+
+      assert.equal(globalThis.eval(stopped), undefined, 'the source the rule names is not evaluated');
+      assert.equal(globalThis.eval(allowed), expected, 'anything else still is');
+    });
+  });
+}
+
+test('item 13 corpus: prevent-eval-if is the same scriptlet under uBO\'s other name', async () => {
+  await restoringSlots([[globalThis, 'eval']], async () => {
+    const { run, REGISTRY } = await freshRun();
+    assert.equal(REGISTRY.get('prevent-eval-if'), REGISTRY.get('noeval-if'));
+    run('prevent-eval-if', ['ads']);
+    assert.equal(globalThis.eval('"ads"'), undefined);
+  });
+});
+
+// trusted-replace-argument — 80 rules. Each case is a shipped argument list.
+
+test('item 13 corpus [trusted-replace-argument, String.prototype.indexOf, 0, json:"x", condition, /^w$/]', async () => {
+  // plattformj.ch
+  await restoringSlots([[String.prototype, 'indexOf']], async () => {
+    const { run } = await freshRun();
+    run('trusted-replace-argument', ['String.prototype.indexOf', '0', 'json:"x"', 'condition', '/^w$/']);
+    assert.equal('awb'.indexOf('w'), -1, 'the page looked for "w" and was made to look for "x"');
+    assert.equal('awb'.indexOf('b'), 2, 'any other search is untouched');
+  });
+});
+
+test('item 13 corpus [trusted-replace-argument, eval, 0, repl:/"popactive":true/"popactive":false/]', async () => {
+  // llanfairpwllgwyngy.com
+  await restoringSlots([[globalThis, 'eval']], async () => {
+    const { run } = await freshRun();
+    run('trusted-replace-argument', ['eval', '0', 'repl:/"popactive":true/"popactive":false/']);
+    assert.deepEqual(globalThis.eval('({"popactive":true,"other":true})'), { popactive: false, other: true });
+  });
+});
+
+test('item 13 corpus [trusted-replace-argument, navigator.registerProtocolHandler, 0, noopFunc, condition, mailto]', async () => {
+  // mail.yahoo.com
+  const seen = [];
+  const navigatorDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  // As on the platform: the method is Navigator.prototype's, not the object's.
+  class Navigator { registerProtocolHandler(scheme, url) { seen.push([typeof scheme, url]); } }
+  Object.defineProperty(globalThis, 'navigator', { configurable: true, value: new Navigator() });
+  try {
+    const { run } = await freshRun();
+    run('trusted-replace-argument', ['navigator.registerProtocolHandler', '0', 'noopFunc', 'condition', 'mailto']);
+    navigator.registerProtocolHandler('mailto', 'https://mail.example/?to=%s');
+    navigator.registerProtocolHandler('web+custom', 'https://mail.example/?c=%s');
+    assert.deepEqual(seen, [['function', 'https://mail.example/?to=%s'], ['string', 'https://mail.example/?c=%s']]);
+    assert.deepEqual(Reflect.ownKeys(navigator), [], 'and `navigator` itself gains nothing');
+  } finally {
+    if (navigatorDesc === undefined) delete globalThis.navigator;
+    else Object.defineProperty(globalThis, 'navigator', navigatorDesc);
+  }
+});
+
+test('item 13 corpus [trusted-replace-argument, Headers.prototype.get, 0, json:"content-type", condition, cache-control]', async () => {
+  // omuzaani.me
+  await restoringSlots([[Headers.prototype, 'get']], async () => {
+    const { run } = await freshRun();
+    run('trusted-replace-argument', ['Headers.prototype.get', '0', 'json:"content-type"', 'condition', 'cache-control']);
+    const headers = new Headers({ 'cache-control': 'no-store', 'content-type': 'text/html', etag: 'x' });
+    assert.equal(headers.get('cache-control'), 'text/html', 'the page asked for one header and read another');
+    assert.equal(headers.get('etag'), 'x');
+  });
+});
+
+test('item 13 corpus [trusted-replace-argument, Object.defineProperty, 1, json:"_adsEnabled", condition, _adsDisabled]', async () => {
+  // damndelicious.net
+  await restoringSlots([[Object, 'defineProperty']], async () => {
+    const { run } = await freshRun();
+    run('trusted-replace-argument', ['Object.defineProperty', '1', 'json:"_adsEnabled"', 'condition', '_adsDisabled']);
+    const target = {};
+    Object.defineProperty(target, '_adsDisabled', { value: true, enumerable: true });
+    Object.defineProperty(target, 'other', { value: 1, enumerable: true });
+    assert.deepEqual(Object.keys(target), ['_adsEnabled', 'other']);
+  });
+});
+
+test('item 13 corpus [trusted-replace-argument, String.prototype.endsWith, 0, , condition, /edit]: an empty replacement', async () => {
+  // civitai.com,civitai.red
+  await restoringSlots([[String.prototype, 'endsWith']], async () => {
+    const { run } = await freshRun();
+    run('trusted-replace-argument', ['String.prototype.endsWith', '0', '', 'condition', '/edit']);
+    assert.equal('/models/new'.endsWith('/edit'), true, 'asked about "/edit", answered about the empty string');
+    assert.equal('/models/new'.endsWith('/old'), false);
+  });
+});
+
+// nowebrtc — 59 rules, every one with no argument (ouo.*, racaty.*, gtaall.com,
+// starmusiq.*, buffstreamz.com, …).
+
+test('item 13 corpus [nowebrtc]: a page cannot open a peer connection, and gets no promise to wait on', async () => {
+  let constructed = 0;
+  class RTCPeerConnection {
+    constructor() { constructed += 1; }
+    close() { return 'closed'; }
+    createDataChannel() { return { real: true }; }
+    createOffer() { return Promise.resolve('offer'); }
+    setRemoteDescription() { return Promise.resolve(); }
+  }
+  globalThis.RTCPeerConnection = RTCPeerConnection;
+  try {
+    const { run } = await freshRun();
+    run('nowebrtc', []);
+
+    // The shape of the leak test these rules are aimed at.
+    const pc = new globalThis.RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.example:3478' }] });
+    pc.onicecandidate = () => { throw new Error('a candidate reached the page'); };
+    assert.equal(pc.createDataChannel(''), undefined);
+    assert.equal(pc.createOffer(), undefined, 'no offer, so no local address is ever gathered');
+    assert.equal(constructed, 0, 'and the platform object was never built');
+  } finally {
+    delete globalThis.RTCPeerConnection;
+  }
+});
+
+// trusted-suppress-native-method — 24 rules. Each case is a shipped argument list.
+
+test('item 13 corpus [trusted-suppress-native-method, eval, "/chp_?ad/"]', async () => {
+  // tfly.link
+  await restoringSlots([[globalThis, 'eval']], async () => {
+    const { run } = await freshRun();
+    run('trusted-suppress-native-method', ['eval', '"/chp_?ad/"']);
+    assert.equal(globalThis.eval('"chp_ad loader"'), undefined);
+    assert.equal(globalThis.eval('2 + 2'), 4);
+  });
+});
+
+test('item 13 corpus [trusted-suppress-native-method, Element.prototype.setAttribute, "data-sdk", abort]', async () => {
+  // cinema.com.my
+  const set = [];
+  globalThis.Element = class Element { setAttribute(name, value) { set.push([name, value]); } };
+  try {
+    const { run } = await freshRun();
+    run('trusted-suppress-native-method', ['Element.prototype.setAttribute', '"data-sdk"', 'abort']);
+    const el = new globalThis.Element();
+    assert.throws(() => el.setAttribute('data-sdk', 'adsbox'), ReferenceError, 'the script that tags its SDK is stopped');
+    el.setAttribute('class', 'hero');
+    assert.deepEqual(set, [['class', 'hero']]);
+  } finally {
+    delete globalThis.Element;
+  }
+});
+
+test('item 13 corpus [trusted-suppress-native-method, Function.prototype.constructor, "debugger", abort]', async () => {
+  // embasic.pro,dlions.pro, and three more
+  await restoringSlots([[Function.prototype, 'constructor'], [globalThis, 'Function']], async () => {
+    const { run } = await freshRun();
+    run('trusted-suppress-native-method', ['Function.prototype.constructor', '"debugger"', 'abort']);
+    // The anti-debugging loop these rules are aimed at.
+    assert.throws(() => (function () {}).constructor('debugger')(), ReferenceError);
+    assert.throws(() => [].constructor.constructor('debugger')(), ReferenceError);
+    assert.equal((function () {}).constructor('return "fine"')(), 'fine');
+  });
+});
+
+test('item 13 corpus [trusted-suppress-native-method, RegExp.prototype.test, "contact@foxteller.com", abort]', async () => {
+  await restoringSlots([[RegExp.prototype, 'test']], async () => {
+    const { run } = await freshRun();
+    run('trusted-suppress-native-method', ['RegExp.prototype.test', '"contact@foxteller.com"', 'abort']);
+    assert.throws(() => /@/.test('write to contact@foxteller.com'), ReferenceError);
+    assert.equal(/@/.test('someone@example.com'), true);
+  });
+});
+
+test('item 13 corpus [trusted-suppress-native-method, Storage.prototype.setItem, searchCount]: an unquoted word matches every call', async () => {
+  const stored = [];
+  globalThis.Storage = class Storage { setItem(key, value) { stored.push([key, value]); } };
+  try {
+    const { run } = await freshRun();
+    run('trusted-suppress-native-method', ['Storage.prototype.setItem', 'searchCount']);
+    const storage = new globalThis.Storage();
+    assert.equal(storage.setItem('searchCount', '4'), undefined);
+    assert.equal(storage.setItem('theme', 'dark'), undefined);
+    assert.deepEqual(stored, [], 'as the rule is written, and as uBO reads it, no item is ever stored');
+  } finally {
+    delete globalThis.Storage;
+  }
+});
+
+test('item 13 corpus [trusted-suppress-native-method, HTMLScriptElement.prototype.setAttribute, "data-cfasync", abort]', async () => {
+  // bebasbokep.online. As on the platform, `setAttribute` is
+  // Element.prototype's: the rule names a prototype that only inherits it.
+  class Element { setAttribute(name) { return `set ${name}`; } }
+  class HTMLElement extends Element {}
+  class HTMLScriptElement extends HTMLElement {}
+  const names = ['Element', 'HTMLElement', 'HTMLScriptElement'];
+  const saved = names.map((name) => Object.getOwnPropertyDescriptor(globalThis, name));
+  Object.assign(globalThis, { Element, HTMLElement, HTMLScriptElement });
+  try {
+    const { run } = await freshRun();
+    run('trusted-suppress-native-method', ['HTMLScriptElement.prototype.setAttribute', '"data-cfasync"', 'abort']);
+    assert.throws(() => new HTMLScriptElement().setAttribute('data-cfasync', 'false'), ReferenceError);
+    assert.equal(new HTMLScriptElement().setAttribute('src', 'a.js'), 'set src');
+    assert.equal(new HTMLElement().setAttribute('data-cfasync', 'false'), 'set data-cfasync', 'only a script element is meant');
+  } finally {
+    names.forEach((name, i) => {
+      if (saved[i] === undefined) delete globalThis[name];
+      else Object.defineProperty(globalThis, name, saved[i]);
+    });
+  }
+});
+
+test('item 13 corpus [trusted-suppress-native-method, HTMLElement.prototype.querySelectorAll, "/.*\\[[^imns].+\\].*/"]', async () => {
+  // japscan.*. `querySelectorAll` is Element.prototype's as well.
+  class Element { querySelectorAll(selector) { return `all ${selector}`; } }
+  class HTMLElement extends Element {}
+  class SVGElement extends Element {}
+  const names = ['Element', 'HTMLElement', 'SVGElement'];
+  const saved = names.map((name) => Object.getOwnPropertyDescriptor(globalThis, name));
+  Object.assign(globalThis, { Element, HTMLElement, SVGElement });
+  try {
+    const { run } = await freshRun();
+    run('trusted-suppress-native-method', ['HTMLElement.prototype.querySelectorAll', '"/.*\\[[^imns].+\\].*/"']);
+    assert.equal(new HTMLElement().querySelectorAll('[data-reader]'), undefined);
+    assert.equal(new HTMLElement().querySelectorAll('div.page'), 'all div.page');
+    assert.equal(new SVGElement().querySelectorAll('[data-reader]'), 'all [data-reader]', 'an element that is not an HTMLElement is not meant');
+  } finally {
+    names.forEach((name, i) => {
+      if (saved[i] === undefined) delete globalThis[name];
+      else Object.defineProperty(globalThis, name, saved[i]);
+    });
+  }
+});
+
+// nobab — 21 rules, every one under this alias and with no argument
+// (bombuj.*, itechfever.com, unfriend-app.com, …).
+
+test('item 13 corpus [nobab]: BlockAdBlock\'s code is not evaluated, under any of its three names', async () => {
+  // Written for this test from the markers the recogniser counts; not
+  // BlockAdBlock's code.
+  const packed = '(function (w, d) { n = s<<2|r>>4; '
+    + '"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/="; "AdBlock"; d.documentElement.doScroll("left"); '
+    + 'w.sessionStorage; el.clientWidth; "DOMContentLoaded"; String.fromCharCode(c); w.localStorage; k.charAt(i); '
+    + 'd.getElementById(i); w.addEventListener(e, f); Math.random(); globalThis.__babRan = true; })(window, document)';
+  for (const name of ['nobab', 'prevent-bab', 'bab-defuser']) {
+    await withEnv(async () => {
+      await restoringSlots([[globalThis, 'eval']], async () => {
+        const { run, REGISTRY } = await freshRun();
+        assert.equal(REGISTRY.get(name), REGISTRY.get('prevent-bab'));
+        delete globalThis.__babRan;
+        run(name, []);
+
+        assert.equal(globalThis.eval(packed), undefined, name);
+        assert.equal(globalThis.__babRan, undefined, `${name}: the packed script did not run`);
+        assert.equal(globalThis.eval('"page code"'), 'page code', `${name}: other code still does`);
+      });
+    });
+  }
+});

@@ -23,6 +23,7 @@ import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 import { loadServiceWorker } from './sw-harness/sw-loader.mjs';
+import { isPublicSuffix } from '../src/shared/psl.js';
 
 // The committed gate, taken from a worker loaded the way every SW test loads
 // one; the predicate is pure, so the worker can be retired straight away.
@@ -64,8 +65,12 @@ globalThis.CSS = { escape: cssEscape };
 globalThis.window = {};
 globalThis.window.top = globalThis.window;
 
-const { generateSelectors, generateNetworkCandidates, urlToNetworkPattern, candidateLine, compilerKeepsAsCss } =
-  await import('../src/content/element-picker.js');
+const { generateSelectors, generateNetworkCandidates, urlToNetworkPattern, candidateLine, compilerKeepsAsCss,
+  pickerSuffixes } = await import('../src/content/element-picker.js');
+
+// The picker asks the worker about public suffixes and keeps the answers. Up
+// to the last section of this file it has them all, which is the table itself.
+pickerSuffixes().answerFrom(isPublicSuffix);
 
 /** An element stub carrying what the picker reads. */
 function element(tagName, attrs = {}, extra = {}) {
@@ -98,11 +103,14 @@ const printable = (s) => s.replace(/[^\x20-\x7e]/g, (c) => `\\u{${c.codePointAt(
 // A hex escape that is itself unescaped (an even run of backslashes before it).
 const ENDS_IN_HEX_ESCAPE = /(?:^|[^\\])(?:\\\\)*\\[0-9a-fA-F]{1,6}$/;
 
+// Longer than a hostname can be (253): the URL parser takes such a host, a
+// page can put one in a `src`, and neither side makes a rule of it.
+const OVER_LONG_HOST = `${'a.'.repeat(130)}example`;
 const SITES = ['example.test', 'www.ck', 'www.example.com', 'localhost', '192.168.1.1', 'www.github.io',
-  'sub.shop.example.co.uk', 'github.io', 'intranet'];
+  'sub.shop.example.co.uk', 'github.io', 'intranet', OVER_LONG_HOST];
 // Sites the gate will not scope a rule to (a public suffix, a single label):
 // every line picked on one is unscoped (review R5, R10).
-const UNSCOPABLE_SITES = new Set(['localhost', 'github.io', 'intranet']);
+const UNSCOPABLE_SITES = new Set(['localhost', 'github.io', 'intranet', OVER_LONG_HOST]);
 const URLS = [
   'https://cdn.ads.example/a/banner.png?bust=1', 'https://cdn.ads.example/a$script/x.png',
   'https://x$important,domain=bank.example/p.png', 'https://*/x.png', 'https://ads.example:8443/x.png',
@@ -111,6 +119,7 @@ const URLS = [
   'https://1.2.3.4/x.png', 'https://xn--bcher-kva.example/x.png', 'ads/rel.png', '/root.png',
   'https://ads.example/', 'https://ads.example/$', 'https://a..b/x.png', 'https://-a-.example/x.png',
   'data:image/png;base64,AAAA', 'blob:https://ads.example/1', 'http://intranet/x.png', 'http://localhost./x.png',
+  `https://${OVER_LONG_HOST}/x.png`, `https://a${'.'.repeat(300)}a/x.png`, `https://www.${'a'.repeat(300)}.ck/x.png`,
 ];
 const KINDS = [['IMG', 'src'], ['IFRAME', 'src'], ['EMBED', 'src'], ['OBJECT', 'data'], ['VIDEO', 'poster'],
   ['AUDIO', 'src']];
@@ -300,4 +309,65 @@ test('R5: on a site the gate will not scope to, every line the picker offers is 
   // And the rest still scope: the premise is not "nothing is ever scoped".
   assert.ok(bySite.get('example.test').some((line) => line.startsWith('example.test##')));
   assert.ok(bySite.get('192.168.1.1').some((line) => line.includes('domain=192.168.1.1')));
+});
+
+// ---------------------------------------------------------------------------
+// Without the worker's answers
+// ---------------------------------------------------------------------------
+// The picker does not carry the public-suffix table. It asks the worker, and
+// while an answer is missing it calls nothing a suffix and drops no `www.`
+// label (src/content/element-picker.js, "Public suffixes, by asking"). So the
+// dialog can then offer lines it would not offer with the table: a rule scoped
+// to a site that is a public suffix, a block of a host that is one. What makes
+// that safe is this gate, which has the table and is what stores a line. The
+// whole corpus again, with the picker knowing nothing.
+
+test('no answers: the gate refuses exactly the lines that name a public suffix, and what it stores is scoped to the page\'s own host', () => {
+  pickerSuffixes().answerFrom(null);
+  let emitted;
+  try {
+    emitted = emittedLines();
+  } finally {
+    pickerSuffixes().answerFrom(isPublicSuffix);
+  }
+  const lines = [...emitted.cosmetic, ...emitted.network];
+  const scopeOf = (line) => (line.startsWith('||')
+    ? /[$,]domain=([^,]+)/.exec(line)?.[1] ?? null
+    : line.slice(0, line.indexOf('##')) || null);
+  const blockedHost = (line) => (line.startsWith('||') ? /^\|\|(\[[^\]]*\]|[^/^$]+)/.exec(line)[1] : null);
+  const namesSuffix = (line) => [scopeOf(line), blockedHost(line)].some((host) => host !== null && isPublicSuffix(host));
+
+  const refused = lines.filter((line) => !gate(line));
+  const stored = lines.filter((line) => gate(line));
+  // The premise: without the table the picker does offer such lines.
+  assert.ok(refused.some((line) => line.startsWith('github.io##')), 'a hide scoped to a suffix is offered');
+  assert.ok(refused.some((line) => line.startsWith('||co.uk')), 'a block of a suffix host is offered');
+  assert.ok(refused.some((line) => line.endsWith(',domain=github.io')), 'a block scoped to a suffix is offered');
+  assert.ok(stored.length > 10000, `lines stored: ${stored.length}`);
+
+  // Refused for that reason and no other: every other line is still one the
+  // gate admits, as it was with the table.
+  assert.deepEqual(refused.filter((line) => !namesSuffix(line)).slice(0, 10).map(printable), [],
+    'a line that names no suffix was refused');
+  // And none that names one gets through.
+  assert.deepEqual(stored.filter(namesSuffix).slice(0, 10).map(printable), [], 'a line on a public suffix would be stored');
+
+  // What is stored with a scope is scoped to the host the page is on, its
+  // `www.` label included: the label is dropped only on the table's word.
+  for (const site of SITES) {
+    const scopes = new Set(emitted.bySite.get(site).filter((line) => gate(line)).map(scopeOf).filter((scope) => scope !== null));
+    assert.deepEqual([...scopes].filter((scope) => scope !== site), [], `${site}: a stored line is scoped elsewhere`);
+    // A site the table will not scope to gets no stored scoped line at all.
+    if (isPublicSuffix(site)) assert.equal(scopes.size, 0, `${site} is a suffix: nothing scoped to it is stored`);
+  }
+  assert.ok(emitted.bySite.get('www.example.com').some((line) => line.startsWith('www.example.com##') && gate(line)),
+    'the narrower scope is one the gate stores');
+  assert.ok(emitted.bySite.get('www.ck').some((line) => line.startsWith('www.ck##') && gate(line)));
+});
+
+test('no answers (didn\'t re-break): with them back, the picker offers what the table allows and nothing is refused', () => {
+  const { cosmetic, network, bySite } = emittedLines();
+  assert.deepEqual([...cosmetic, ...network].filter((line) => !gate(line)).slice(0, 5).map(printable), []);
+  assert.ok(bySite.get('www.example.com').some((line) => line.startsWith('example.com##')), 'and the www. label is dropped again');
+  assert.ok(bySite.get('github.io').every((line) => line.startsWith('##')));
 });

@@ -5,14 +5,14 @@
 import './options.css';
 
 import { FILTER_LIST_DESCRIPTIONS, FILTER_LIST_NAMES } from '../shared/filter-list-names.js';
-import { normalizeAllowlist, normalizeHostname } from '../shared/hostname.js';
+import { readAllowlistImport, shownAllowlist, typedSite } from './allowlist-names.js';
 import {
   allowlistExportText,
   filtersExportText,
-  parseAllowlistImport,
   parseFiltersImport,
 } from './import-export.js';
 import { call, MAX_USER_FILTERS_BYTES, utf8ByteLength } from './messaging.js';
+import { createLoggerLink } from './logger-link.js';
 import {
   describeAllowlistImport,
   describeFilterApply,
@@ -22,6 +22,7 @@ import {
   describeUpdateResult,
   describeWriteFailure,
   filtersEditorState,
+  scriptletPathStatusText,
 } from './status-format.js';
 
 const $ = (id) => document.getElementById(id);
@@ -271,7 +272,7 @@ async function initMyFilters() {
   // Ctrl+Enter / Cmd+Enter to apply
   $('userFiltersArea').addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
-      saveFilters();
+      void saveFilters();
     }
   });
 
@@ -420,7 +421,15 @@ async function initAllowlist() {
   await renderAllowlist();
 
   $('btnAddAllowlist').addEventListener('click', async () => {
-    const domain = normalizeHostname($('allowlistInput').value);
+    // The site the entry names. A `www.` entry takes one question to the
+    // worker (allowlist-names.js); if that fails nothing has been sent.
+    let domain;
+    try {
+      domain = await typedSite($('allowlistInput').value);
+    } catch (err) {
+      showAllowlistStatus(`✗ Could not check the entry, so nothing was added: ${err?.message || err}`, 'error');
+      return;
+    }
 
     if (!domain) {
       showAllowlistStatus('Enter a valid hostname or URL', 'error');
@@ -484,7 +493,7 @@ async function initAllowlist() {
         // A My Filters export, or any file with a line that is not a site, is
         // refused whole: `shop.example##.ad` used to allowlist shop.example,
         // and a filter file's bare hostnames are block rules (import-export.js).
-        const parsed = parseAllowlistImport(text);
+        const parsed = await readAllowlistImport(text);
         if (parsed.refused) {
           const refusal = parsed.refused === 'not-sites'
             ? describeNonSiteLines(file.name, parsed.lines)
@@ -512,7 +521,7 @@ async function initAllowlist() {
         // The SW merges against its authoritative state; a read-then-replace
         // here could wipe the allowlist if the read raced a SW restart.
         const res = await call('ADD_ALLOWLIST_DOMAINS', { domains: imported });
-        const merged = normalizeAllowlist(res?.allowlist || []);
+        const merged = await shownAllowlist(res?.allowlist || []);
         const addedCount = Math.max(0, merged.length - current.length);
 
         await renderAllowlist(merged);
@@ -537,14 +546,14 @@ async function initAllowlist() {
 // Throws on failure — callers must not treat "could not read" as "empty".
 async function fetchAllowlist() {
   const resp = await call('GET_ALLOWLIST');
-  return normalizeAllowlist(Array.isArray(resp) ? resp : []);
+  return shownAllowlist(Array.isArray(resp) ? resp : []);
 }
 
 async function renderAllowlist(allowlistOverride) {
   let allowlist;
   try {
     allowlist = Array.isArray(allowlistOverride)
-      ? normalizeAllowlist(allowlistOverride)
+      ? await shownAllowlist(allowlistOverride)
       : await fetchAllowlist();
   } catch (err) {
     // Keep whatever is currently rendered rather than showing a false empty.
@@ -619,7 +628,28 @@ function applySettingsToDom(settings) {
   }
 }
 
+/**
+ * `docStartScriptlets` — one read-only line in About, shown only while the
+ * flag is on (the formatter returns '' otherwise): whether Chrome lets the
+ * extension register user scripts, and where to allow them.
+ */
+async function initScriptletPathStatus() {
+  const line = $('scriptletPathStatus');
+  if (!line) return;
+  let text = '';
+  try {
+    text = scriptletPathStatusText(await call('GET_SCRIPTLET_PATH_STATUS'));
+  } catch {
+    text = ''; // an older worker, or one that is gone: nothing to say
+  }
+  line.textContent = text;
+  line.hidden = text === '';
+}
+
 async function initSettings() {
+  // Not awaited: the About line does not depend on the settings form, and with
+  // the flag on the worker answers it only once its registrations have settled.
+  void initScriptletPathStatus();
   let settings = {};
   try {
     settings = (await call('GET_SETTINGS')) || {};
@@ -729,20 +759,21 @@ class LiveLogger {
   }
 
   listen() {
-    this._loggerListener = (message, sender) => {
-      // Only accept logger broadcasts from the background service worker
-      // (same extension id, no tab). Pages or external senders must not be
-      // able to inject fake rows into the log view.
-      if (!sender || sender.id !== chrome.runtime.id || sender.tab) return;
-      if (message?.type === 'LOGGER_EVENT') {
-        this.addEvent(message.payload);
-      }
-    };
-    chrome.runtime.onMessage.addListener(this._loggerListener);
-    window.addEventListener('beforeunload', () => {
-      if (this._loggerListener) {
-        chrome.runtime.onMessage.removeListener(this._loggerListener);
-      }
+    // The listener, who may put rows into the view, and what the worker is
+    // told about this page reading the log: logger-link.js.
+    this.link = createLoggerLink({
+      runtime: chrome.runtime,
+      call,
+      onEvent: (event) => this.addEvent(event),
+    });
+    // `start` does not reject: a worker that does not answer finds this page
+    // by the answer to its next event.
+    void this.link.start();
+    window.addEventListener('pagehide', () => this.link.stop());
+    // A page brought back from the back-forward cache reads again. `resume`
+    // does not reject either.
+    window.addEventListener('pageshow', (event) => {
+      if (event.persisted) void this.link.resume();
     });
   }
 

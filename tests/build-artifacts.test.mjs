@@ -235,6 +235,42 @@ test('the band assertion rejects a static block that would outrank the allowlist
   }
 });
 
+test('the band assertion rejects a header rule that an exception could not switch off', async () => {
+  // Chrome applies a `modifyHeaders` rule only above every matching allow. In
+  // the allow band or over it, a `$csp=` rule would add its policy to a page
+  // that `@@…$document` was written to leave alone; at the allowlist's
+  // priority, to a site the user trusts.
+  const { assertStaticRulePriorityBands, DNR_PRIORITY, HEADER_RULE_ID_START } = await import('../scripts/build-rules.mjs');
+  const header = (overrides) => ({
+    id: HEADER_RULE_ID_START,
+    priority: DNR_PRIORITY.BLOCK,
+    condition: { urlFilter: '||site.example^', resourceTypes: ['main_frame', 'sub_frame'] },
+    action: { type: 'modifyHeaders', responseHeaders: [{ header: 'content-security-policy', operation: 'append', value: "script-src 'self'" }] },
+    ...overrides,
+  });
+  const check = (rules) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nullify-bands-'));
+    try {
+      fs.writeFileSync(path.join(dir, 'easylist.json'), JSON.stringify(rules));
+      return assertStaticRulePriorityBands(dir);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  };
+  // The shape the build writes passes, in both block bands.
+  check([header({}), header({ id: HEADER_RULE_ID_START + 1, priority: DNR_PRIORITY.IMPORTANT_BLOCK })]);
+  assert.throws(() => check([header({ priority: DNR_PRIORITY.ALLOW })]), /belongs in a block band/);
+  assert.throws(() => check([header({ priority: DNR_PRIORITY.REDIRECT })]), /belongs in a block band/);
+  // The id is how the service worker's statistics know it blocked nothing…
+  assert.throws(() => check([header({ id: 41 })]), /are for modifyHeaders rules and for nothing else/);
+  // …and nothing else may be numbered as one.
+  assert.throws(() => check([{ id: HEADER_RULE_ID_START + 5, priority: 3, condition: { urlFilter: '||x.example^' }, action: { type: 'allow' } }]),
+    /are for modifyHeaders rules and for nothing else/);
+  // A policy is added to documents.
+  assert.throws(() => check([header({ condition: { urlFilter: '||site.example^', resourceTypes: ['script'] } })]), /must name main_frame, sub_frame or both/);
+  assert.throws(() => check([header({ condition: { urlFilter: '||site.example^' } })]), /must name main_frame, sub_frame or both/);
+});
+
 test('system-unbreak priorities stay inside the documented band', async () => {
   const {
     SYSTEM_UNBREAK_PRIORITY,
@@ -695,6 +731,20 @@ test('5.16: the release build validates the compiled rulesets after compiling th
   assert.ok(validateIdx > compileIdx, 'the compiled-ruleset test must run after build:rules');
 });
 
+test('the release build checks the scriptlet tables against the worker on the shipped index', () => {
+  // The parity test over the real index is the main guard of the scriptlet
+  // tables, and it needs rules/, which only this job has: in test.yml it is
+  // skipped. It must run after the rules are compiled and before the ZIP.
+  const workflow = fs.readFileSync(path.join(ROOT, '.github', 'workflows', 'build.yml'), 'utf8');
+  const compileIdx = workflow.search(/run:\s*npm run build:rules\b/);
+  const parityIdx = workflow.search(/run:\s*node --test tests\/sw-harness\/sw-scriptlet-table-parity\.test\.mjs\b/);
+  const zipIdx = workflow.search(/name:\s*Package extension ZIP/);
+  assert.notEqual(parityIdx, -1, 'build.yml must run tests/sw-harness/sw-scriptlet-table-parity.test.mjs');
+  assert.ok(parityIdx > compileIdx, 'after build:rules: the test reads rules/filter-sources.json');
+  assert.ok(zipIdx > parityIdx, 'and before anything is packaged');
+  assert.ok(fs.existsSync(path.join(ROOT, 'tests', 'sw-harness', 'sw-scriptlet-table-parity.test.mjs')));
+});
+
 // ---------------------------------------------------------------------------
 // §5.17 — docs drift. Every number the README states about the code is
 // measured here from the code that backs it, so the next drift fails the
@@ -862,4 +912,213 @@ test('9.14: every CopyWebpackPlugin target is relative to output.path', async ()
       !pattern.to.split(path.sep).includes('..'),
       `copy target "${pattern.to}" escapes output.path`);
   }
+});
+
+// ---------------------------------------------------------------------------
+// The document-start scriptlet bundle (flag `docStartScriptlets`)
+// ---------------------------------------------------------------------------
+// dist/scriptlets-main.js is evaluated in every top-level document of every
+// filtered site, in the page's own world. What it is built from is checked here from source,
+// so it holds without a build: its entry, that the boot-key boot is not part
+// of it, and that nothing a minifier keeps (string and template literals,
+// regex sources, property names) names the blocker.
+
+/** Every module `entry` pulls in, as `{ file, ast }`, following static imports. */
+async function importGraph(entry) {
+  const espree = await import('espree');
+  const seen = new Map();
+  const queue = [path.join(ROOT, entry)];
+  while (queue.length > 0) {
+    const file = queue.pop();
+    if (seen.has(file)) continue;
+    const ast = espree.parse(fs.readFileSync(file, 'utf8'), { ecmaVersion: 'latest', sourceType: 'module' });
+    seen.set(file, ast);
+    for (const node of ast.body) {
+      const source = node.source?.value;
+      if (typeof source !== 'string') continue;
+      assert.ok(source.startsWith('.'), `${path.relative(ROOT, file)} imports "${source}": only relative imports are followed here`);
+      queue.push(path.resolve(path.dirname(file), source));
+    }
+  }
+  return [...seen].map(([file, ast]) => ({ file: path.relative(ROOT, file), ast }));
+}
+
+/** The text of `ast` that survives minification, as `[kind, text]` pairs. */
+function survivingText(ast) {
+  const out = [];
+  const visit = (node, parent, key) => {
+    if (!node || typeof node.type !== 'string') return;
+    if (node.type === 'Literal') {
+      if (typeof node.value === 'string') out.push(['string', node.value]);
+      else if (node.regex) out.push(['regex', node.regex.pattern]);
+    } else if (node.type === 'TemplateElement') {
+      out.push(['template', node.value.raw]);
+    } else if (node.type === 'Identifier' && parent) {
+      const isPropertyName =
+        (parent.type === 'MemberExpression' && key === 'property' && !parent.computed) ||
+        (['Property', 'MethodDefinition', 'PropertyDefinition'].includes(parent.type) && key === 'key' && !parent.computed);
+      if (isPropertyName) out.push(['property', node.name]);
+    }
+    for (const [childKey, child] of Object.entries(node)) {
+      if (childKey === 'type' || childKey === 'loc' || childKey === 'range') continue;
+      if (Array.isArray(child)) child.forEach((item) => visit(item, node, childKey));
+      else if (child && typeof child === 'object') visit(child, node, childKey);
+    }
+  };
+  visit(ast, null, null);
+  return out;
+}
+
+test('the document-start boot is its own webpack entry, beside the boot-key one', async () => {
+  for (const [mode, config] of await webpackConfigs()) {
+    assert.equal(config.entry['scriptlets-main'], './src/scriptlets/main-boot.js', mode);
+    assert.equal(config.entry['scriptlets-world'], './src/scriptlets/index.js',
+      `${mode}: the boot-key bundle keeps its entry while the flag is off`);
+  }
+});
+
+test('the document-start bundle starts with a gate that imports the question and nothing else', async () => {
+  for (const [mode, config] of await webpackConfigs()) {
+    assert.equal(config.entry['scriptlets-gate'], './src/scriptlets/main-gate.js', mode);
+    const joins = config.plugins.filter((plugin) => plugin.constructor.name === 'GateFirstPlugin');
+    assert.equal(joins.length, 1, `${mode}: the gate is put in front of the boot by the build`);
+    assert.deepEqual({ ...joins[0] }, { gate: 'scriptlets-gate.js', boot: 'scriptlets-main.js', flag: 'leftToWorkerHere' }, mode);
+  }
+  // What a module imports is evaluated before its own first line, so the gate
+  // may import nothing that does anything.
+  const files = (await importGraph('src/scriptlets/main-gate.js')).map(({ file }) => file).sort();
+  assert.deepEqual(files, ['src/scriptlets/main-gate.js', 'src/shared/left-to-worker.js']);
+});
+
+test('the document-start bundle is built without the boot-key boot', async () => {
+  const graph = await importGraph('src/scriptlets/main-boot.js');
+  const files = graph.map(({ file }) => file);
+  assert.ok(files.includes('src/scriptlets/registry.js'), 'it dispatches through the shared registry');
+  assert.ok(files.includes('src/scriptlets/boot-channel.js'));
+  assert.ok(!files.includes('src/scriptlets/index.js'),
+    'index.js is the boot-key boot: importing it would publish a dispatcher on the global');
+  assert.ok(files.length > 40, `expected every scriptlet module in the graph, found ${files.length}`);
+});
+
+test('nothing the document-start bundle keeps names the blocker', async () => {
+  const BRAND = /nullify|adblock|ublock|\bubo\b/i;
+  // The one exception, held to these exact literals in this one file: the
+  // markers prevent-bab.js looks for in a page's own script to recognise
+  // BlockAdBlock. They name what is being defused, not the blocker, and the
+  // function that holds them is never handed to a page.
+  const DEFUSED = { 'src/scriptlets/prevent-bab.js': new Set(['blockadblock', 'AdBlock']) };
+  const found = [];
+  for (const { file, ast } of await importGraph('src/scriptlets/main-boot.js')) {
+    for (const [kind, text] of survivingText(ast)) {
+      if (DEFUSED[file]?.has(text)) continue;
+      if (BRAND.test(text)) found.push(`${file}: ${kind} ${JSON.stringify(text.slice(0, 80))}`);
+    }
+  }
+  assert.deepEqual(found, [],
+    'this bundle runs in the page\'s world on every site; a literal that names the blocker is readable from any function it exposes');
+});
+
+test('the boot-key bundle is the only one that still names the boot key', async () => {
+  // The other half: the legacy boot is unchanged, and it is where that name lives.
+  const legacy = await importGraph('src/scriptlets/index.js');
+  const names = legacy.flatMap(({ ast }) => survivingText(ast)).map(([, text]) => text);
+  assert.ok(names.includes('__nullifyBootKey'), 'precondition: the boot-key boot still reads its key');
+});
+
+test('the relay is a bundle of its own, four small modules and no scriptlet', async () => {
+  for (const [mode, config] of await webpackConfigs()) {
+    assert.equal(config.entry['scriptlet-relay'], './src/content/scriptlet-relay.js', mode);
+  }
+  const files = (await importGraph('src/content/scriptlet-relay.js')).map(({ file }) => file).sort();
+  assert.deepEqual(files, [
+    'src/content/relay-channel.js',
+    'src/content/scriptlet-relay.js',
+    'src/shared/left-to-worker.js',
+    'src/shared/scriptlet-channel.js',
+  ], 'it is evaluated in every top-level document: nothing else belongs in it');
+});
+
+test('the worker registers the pair and the table runtime under the file names webpack emits', async () => {
+  const [[, config]] = await webpackConfigs();
+  const registration = fs.readFileSync(path.join(ROOT, 'src/background/scriptlet-registration.js'), 'utf8');
+  for (const entry of ['scriptlets-main', 'scriptlet-relay', 'scriptlet-table']) {
+    assert.ok(entry in config.entry, `webpack must emit ${entry}.js`);
+    assert.ok(registration.includes(`'${entry}.js'`),
+      `scriptlet-registration.js must register ${entry}.js by that name`);
+  }
+});
+
+test('the worker and the content script know scriptlets by name only', async () => {
+  // Importing the registry would put every scriptlet implementation into a
+  // bundle that never runs one — the worker's, or the one every frame loads.
+  for (const entry of ['src/background/service-worker.js', 'src/content/content-main.js']) {
+    const files = (await importGraph(entry)).map(({ file }) => file);
+    assert.deepEqual(files.filter((file) => file.startsWith('src/scriptlets/')), [], entry);
+  }
+  const worker = (await importGraph('src/background/service-worker.js')).map(({ file }) => file);
+  assert.ok(worker.includes('src/shared/scriptlet-names.js'), 'the names-only mirror is what the worker reads');
+});
+
+test('the release checklist can switch docStartScriptlets on and off, and says what to look for', async () => {
+  const checklist = fs.readFileSync(path.join(ROOT, 'docs', 'RELEASE_CHECKLIST.md'), 'utf8');
+  const { StorageKeys } = await import('../src/shared/storage.js');
+  const { SCRIPTLET_BOOT_SCRIPT_ID, SCRIPTLET_RELAY_SCRIPT_ID } =
+    await import('../src/background/scriptlet-registration.js');
+
+  // No UI writes the flag: the console lines are the only way in, so they
+  // have to name the real storage key and the real flag.
+  assert.ok(checklist.includes(`chrome.storage.local.get('${StorageKeys.FEATURE_FLAGS}')`));
+  assert.match(checklist, /docStartScriptlets: true/);
+  assert.match(checklist, /docStartScriptlets: false/,
+    'switching off must store false: a removed key is "never set", and the registration would stay');
+  assert.match(checklist, /chrome\.runtime\.reload\(\)/, 'the flag is read at worker start');
+  for (const id of [SCRIPTLET_BOOT_SCRIPT_ID, SCRIPTLET_RELAY_SCRIPT_ID]) {
+    assert.ok(checklist.includes(id), `the checklist must say what getRegisteredContentScripts() shows: ${id}`);
+  }
+});
+
+test('the table runtime is a bundle of its own: the lookup, the channel, and no scriptlet', async () => {
+  for (const [mode, config] of await webpackConfigs()) {
+    assert.equal(config.entry['scriptlet-table'], './src/scriptlets/table-entry.js', mode);
+  }
+  const graph = await importGraph('src/scriptlets/table-entry.js');
+  assert.deepEqual(graph.map(({ file }) => file).sort(), [
+    'src/scriptlets/table-entry.js',
+    'src/scriptlets/table-runtime.js',
+    'src/shared/left-to-worker.js',
+    'src/shared/scriptlet-channel.js',
+  ], 'it is evaluated in every top-level document of a host that has a rule: nothing else belongs in it');
+
+  const BRAND = /nullify|adblock|ublock|\bubo\b/i;
+  const found = [];
+  for (const { file, ast } of graph) {
+    for (const [kind, text] of survivingText(ast)) {
+      if (BRAND.test(text)) found.push(`${file}: ${kind} ${JSON.stringify(text.slice(0, 80))}`);
+    }
+  }
+  assert.deepEqual(found, [], 'this bundle runs in the page\'s world; nothing it keeps may name the blocker');
+});
+
+test('the table compiler is part of the worker, and brings no scriptlet with it', async () => {
+  const files = (await importGraph('src/background/scriptlet-tables.js')).map(({ file }) => file).sort();
+  assert.deepEqual(files, [
+    'src/background/scriptlet-tables.js',
+    // Through scriptlet-channel.js, for the relay and the content script; the
+    // worker calls nothing of it, and none of it survives in its bundle.
+    'src/shared/left-to-worker.js',
+    'src/shared/psl.js',
+    'src/shared/scriptlet-channel.js',
+    'src/shared/scriptlet-names.js',
+  ]);
+});
+
+test('the release checklist runs docStartScriptlets with and without user scripts', async () => {
+  const checklist = fs.readFileSync(path.join(ROOT, 'docs', 'RELEASE_CHECKLIST.md'), 'utf8');
+  const { SCRIPTLET_TABLE_STAMP_ID } = await import('../src/background/scriptlet-registration.js');
+  const { TABLE_HANDOFF } = await import('../src/shared/scriptlet-channel.js');
+  assert.match(checklist, /Allow User Scripts/, 'the per-extension toggle, Chrome 138 and later');
+  assert.match(checklist, /Developer\s+mode/, 'and what stands in for it before');
+  assert.ok(checklist.includes(SCRIPTLET_TABLE_STAMP_ID), 'how to read what is registered');
+  assert.ok(checklist.includes(TABLE_HANDOFF), 'the name new-globals would show if the cleanup failed');
+  assert.match(checklist, /\*\*Not allowed\.\*\*[\s\S]*\*\*Allowed\.\*\*/, 'both halves, in that order');
 });

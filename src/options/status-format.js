@@ -286,3 +286,36 @@ export function filtersEditorState(reply) {
     },
   };
 }
+
+/**
+ * The one line the About section shows about the early scriptlet path
+ * (`docStartScriptlets`), from the worker's GET_SCRIPTLET_PATH_STATUS reply.
+ *
+ * Empty unless the flag is on: the path ships off, and a user who never
+ * switched it on has nothing to be told. With it on there is exactly one
+ * thing a user can act on — whether Chrome lets this extension register user
+ * scripts — so the line says which it is and where the switch lives. Without
+ * the permission nothing is lost: scriptlets arrive with the page's first
+ * message, as they always have.
+ *
+ * One more thing is said when it is so: that the compile of the tables met
+ * its bound and left entries out (`capped`). Those rules still run, with the
+ * page's first message; a user whose own filters ask for that much may want to
+ * know why they are not early.
+ *
+ * @param {{flag?: string, available?: boolean|null, tables?: number, capped?: number}|null|undefined} status
+ * @returns {string}
+ */
+export function scriptletPathStatusText(status) {
+  if (!status || status.flag !== 'on') return '';
+  if (status.available === true) {
+    const capped = toCount(status.capped);
+    const bound = capped === 0 ? '' : ` The compile of the tables met its bound: ${count(capped, 'entry', 'entries')} `
+      + `${capped === 1 ? 'was left out and arrives' : 'were left out and arrive'} with the page's first message.`;
+    return `Early scriptlets: user scripts are allowed, ${count(toCount(status.tables), 'table')} registered.${bound}`;
+  }
+  return 'Early scriptlets: user scripts are not allowed, so scriptlets arrive with the page\'s first '
+    + 'message instead of ahead of it. To allow them, open chrome://extensions, choose Details on Nullify and turn on '
+    + '"Allow User Scripts" (Chrome 138 and later), or turn on Developer mode on that page (earlier versions). '
+    + 'It takes effect the next time the extension starts.';
+}

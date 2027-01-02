@@ -111,8 +111,8 @@ test('5.2: a warm start with unchanged settings issues no updateDynamicRules', a
 
   assert.deepEqual(idsOf(probe.privacyWrites), [],
     'a wake that finds every privacy rule already correct must not write one');
-  assert.equal(probe.reads, 2,
-    'the diff costs one snapshot per start for the whole band (the other read is the allowlist reconcile), not one per rule group');
+  assert.equal(probe.reads, 1,
+    'one reading of the dynamic rules per start: the allowlist reconcile takes it and the diff of the whole band uses it (it was two, and before the diff one per rule group)');
   assert.deepEqual(privacyRuleIds(stub), DEFAULT_LIVE_IDS, 'and the rules are still in place');
   assert.equal(second.hooks.isFeatureEnabled('privacyRulesDiff'), true, 'the seeded flag must be read');
 });
@@ -562,17 +562,32 @@ test('a failed settings read leaves the privacy rules exactly as they were', asy
     stripTrackingHeaders: false, upgradeInsecureRequests: false, cacheProtection: false,
     referrerControl: false, blockWebRTC: false, blockHyperlinkAuditing: false,
   };
-  const { chrome, hooks } = await loadServiceWorker({ awaitReady: true });
-  await hooks.whenBackgroundSetupDone();
-  await chrome.runtime.sendMessage({ type: 'UPDATE_SETTINGS', payload: OFF });
-  const liveBefore = privacyRuleIds(chrome);
+  const first = await loadServiceWorker({ awaitReady: true });
+  await first.hooks.whenBackgroundSetupDone();
+  await first.chrome.runtime.sendMessage({ type: 'UPDATE_SETTINGS', payload: OFF });
+  const liveBefore = privacyRuleIds(first.chrome);
   assert.deepEqual(liveBefore, [], 'precondition: the user switched every rule group off');
-  const callsBefore = chrome.calls.entries.length;
+  first.teardown();
 
-  chrome.storage.local._failNextRead((keys) => keys.includes('settings'));
-  // A settings change with an empty payload re-applies without changing what
-  // is stored: the read below is the one the apply makes.
+  // The apply reads the settings from the worker's own copy, which the start
+  // fills. It asks storage only when that read failed, so the fault that
+  // matters is one that outlasts the start: the next worker, with every read
+  // of the settings failing.
+  const chrome = first.chrome;
+  const stored = chrome.storage.local._data().settings;
+  assert.equal(stored.blockWebRTC, false, 'precondition: what is stored is what the user chose');
+  const get = chrome.storage.local.get;
+  const names = (keys) => (keys == null ? [] : typeof keys === 'string' ? [keys] : Array.isArray(keys) ? keys : Object.keys(keys));
+  chrome.storage.local.get = (keys, cb) => {
+    if (names(keys).includes('settings')) chrome.storage.local._failNextRead(() => true);
+    return get(keys, cb);
+  };
+  const callsBefore = chrome.calls.entries.length;
+  // (The loader writes `settings` before it starts a worker: hand it the stored ones.)
+  const { hooks } = await loadServiceWorker({ stub: chrome, idb: first.idb, seed: { settings: stored }, awaitReady: true });
+  await hooks.whenBackgroundSetupDone();
   await hooks.applyPrivacySettings();
+  chrome.storage.local.get = get;
 
   assert.deepEqual(privacyRuleIds(chrome), liveBefore, 'no rule may come back');
   assert.deepEqual(

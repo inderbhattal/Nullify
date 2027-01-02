@@ -498,6 +498,11 @@ export const FILTER_VECTORS = [
  *    the pin is removed.
  *  - permanent: user filters have no resource library and no punycoder
  *    (`$redirect=`, literal `$removeparam=`, non-ASCII `$domain=`).
+ *  - recorded: a line that is only a host. The build reads it as `||host^`,
+ *    which is how uBlock Origin reads such a line in a list; the user-filter
+ *    compiler reads what the user typed as text to look for. Nobody has
+ *    decided that the two should agree, so both answers are pinned: whichever
+ *    side changes, the vector fails and the difference gets looked at.
  * The runtime fallback is allowed to be stricter than the build (drop where
  * it emits) but never looser.
  */
@@ -505,6 +510,9 @@ const ALL_RESOURCE_TYPES = [
   'main_frame', 'sub_frame', 'stylesheet', 'script', 'image', 'font',
   'object', 'xmlhttprequest', 'ping', 'media', 'websocket', 'other',
 ];
+
+const HOST_LINE = 'the build reads a line that is only a host as ||host^, as uBlock Origin reads it in a list; '
+  + 'the user-filter compiler reads it as text. Deliberate for now: if either side changes, decide whether they should agree';
 
 export const NETWORK_VECTORS = [
   // --- the review's nine lines ---------------------------------------------
@@ -678,6 +686,23 @@ export const NETWORK_VECTORS = [
     },
   },
   {
+    // Recorded, not agreed. `inline-script` alone names no request at all: it
+    // is "the scripts written into the document", which the build compiles to
+    // a header rule and no network rule. The user-filter compiler still drops
+    // the option and ships the rest, so a user who types this line blocks
+    // every request to the host. Whichever side changes, this fails.
+    line: '||example.com^$inline-script',
+    expect: {
+      kind: 'network', emit: true, action: 'block',
+      condition: { urlFilter: '||example.com^' },
+      build: {
+        emit: false,
+        why: 'the static compiler writes a lone $inline-script as a modifyHeaders rule and no block; '
+          + 'the user-filter compiler (wasm-core) still ignores the option and blocks the host',
+      },
+    },
+  },
+  {
     line: '*$script,3p,domain=x.com',
     expect: {
       kind: 'network', emit: true, action: 'block',
@@ -734,4 +759,71 @@ export const NETWORK_VECTORS = [
       condition: { urlFilter: '||safe.example^' },
     },
   },
+
+  // --- a line that is only a host ------------------------------------------
+  // In a list, `bad.example.com` alone on a line names that host: the build
+  // compiles it as `||bad.example.com^` (`hostLineOf`, build-rules.mjs). As
+  // one of the user's own filters the same line is text, looked for anywhere
+  // in a URL. `condition` is the run-time compiler's answer and
+  // `build.condition` the build's; the two are different on purpose, and
+  // each is pinned.
+  {
+    line: 'bad.example.com',
+    expect: {
+      kind: 'network', emit: true, action: 'block',
+      condition: { urlFilter: 'bad.example.com' },
+      build: { emit: true, condition: { urlFilter: '||bad.example.com^' }, why: HOST_LINE },
+    },
+  },
+  {
+    line: '1.92.101.221',
+    expect: {
+      kind: 'network', emit: true, action: 'block',
+      condition: { urlFilter: '1.92.101.221' },
+      build: { emit: true, condition: { urlFilter: '||1.92.101.221^' }, why: HOST_LINE },
+    },
+  },
+  {
+    // An address whose last number has one digit: a host to the build all the same.
+    line: '5.6.7.8',
+    expect: {
+      kind: 'network', emit: true, action: 'block',
+      condition: { urlFilter: '5.6.7.8' },
+      build: { emit: true, condition: { urlFilter: '||5.6.7.8^' }, why: HOST_LINE },
+    },
+  },
+  {
+    line: '@@ok.example.com',
+    expect: {
+      kind: 'network', emit: true, action: 'allow',
+      condition: { urlFilter: 'ok.example.com' },
+      build: { emit: true, condition: { urlFilter: '||ok.example.com^' }, why: HOST_LINE },
+    },
+  },
+  {
+    // A whole public suffix. Read as `||co.uk^` it is an unscoped anchor on a
+    // public suffix, which the build refuses; as the user's own text it still
+    // compiles, and the run-time fallback emits it too. `hostLine` is what
+    // lets the fallback be looser than the build here, and only here.
+    line: 'co.uk',
+    expect: {
+      kind: 'network', emit: true, action: 'block',
+      condition: { urlFilter: 'co.uk' },
+      build: { emit: false, hostLine: true, why: `${HOST_LINE}. As ||co.uk^ this one is dropped by the public-suffix guard` },
+    },
+  },
+  // What is not a host line is the same text to both: a file name, and a
+  // host with an option on its line.
+  {
+    line: 'adsbygoogle.js',
+    expect: { kind: 'network', emit: true, action: 'block', condition: { urlFilter: 'adsbygoogle.js' } },
+  },
+  {
+    line: 'img.example.com$image',
+    expect: {
+      kind: 'network', emit: true, action: 'block',
+      condition: { urlFilter: 'img.example.com', resourceTypes: ['image'] },
+    },
+  },
+  { line: 'bad.example.com$badfilter', expect: { kind: 'network', emit: false } },
 ];

@@ -72,6 +72,7 @@ export function trustedPreventDomBypass(methodPath = '', targetProp = '') {
     // cross-origin the real window comes back, so legitimate embeds
     // (postMessage and the like) keep working.
     Object.defineProperty(elem, 'contentWindow', {
+      __proto__: null,
       configurable: true,
       get() {
         try { void embedded.location.href; } catch { return embedded; }

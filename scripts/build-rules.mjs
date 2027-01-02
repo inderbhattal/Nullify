@@ -81,6 +81,28 @@ import {
 } from '../src/shared/redirect-resources.js';
 import { cancellationCondition, isMatchAllPattern } from './redirect-exceptions.mjs';
 import { buildBlockIndex, joinRedirectRule } from './redirect-rule-join.mjs';
+import {
+  equalParts,
+  hostsBlockedOutright,
+  isShippedSiteGroup,
+  joinDomainType,
+  listedHostsFor,
+  siteGroupKey,
+  siteGroupOf,
+} from './redirect-rule-sites.mjs';
+import {
+  HEADER_OF_KIND,
+  HEADER_RULE_ID_START,
+  INLINE_POLICIES,
+  PERMISSIONS_REFUSED,
+  conditionsOf,
+  exceptionHalves,
+  frameHalves,
+  headerValueProblem,
+  hostOfPattern,
+  narrowHalf,
+  takeHeaderOption,
+} from './header-rules.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const RULES_DIR = path.resolve(__dirname, '../rules');
@@ -413,9 +435,11 @@ const RESOURCE_TYPE_MAP = {
  * the domain, and `$denyallow=` lost the exclusion that kept a CDN reachable.
  */
 const IGNORABLE_OPTIONS = new Set([
-  // Cannot be expressed in MV3; other options on the rule still apply.
-  'inline-script',
-  'inline-font',
+  // NOT here: `inline-script` and `inline-font`. They used to be, as "cannot
+  // be expressed", and the rest of the line shipped: `||host^$inline-script`
+  // as a block of every request to the host. They are request types of their
+  // own, which parseOptions records and parseLine turns into header filters
+  // (scripts/header-rules.mjs).
   // NOT here: `empty` and `mp4`. They are redirect shorthands, and were
   // ignored only while there was no resource library; parseOptions maps them.
   // NOT here: `all`. It used to be, on the reasoning that ignoring it yields
@@ -425,6 +449,8 @@ const IGNORABLE_OPTIONS = new Set([
 
 let ruleIdCounter = 1;
 let exceptionIdCounter = 1000000;
+// Header rules neither block nor allow; see HEADER_RULE_ID_START.
+let headerIdCounter = HEADER_RULE_ID_START;
 
 function nextId(isException = false) { 
   return isException ? exceptionIdCounter++ : ruleIdCounter++; 
@@ -605,10 +631,135 @@ function splitPatternAndOptions(rawRule) {
 }
 
 /**
+ * The host a line names when the line is nothing but a host, or null.
+ *
+ * The malware list writes the hosts and addresses it lists one to a line:
+ * `1.92.101.221`, `bad.example.com`. uBlock Origin, which it is written for,
+ * reads a line that is only a hostname, with no option on it, as `||host^`.
+ * Read the ABP way, as text to look for anywhere in the URL, the address
+ * above also matches `21.92.101.221`, and the name any URL that mentions it.
+ *
+ * "Only a host" is kept narrow, so that a substring filter is never taken
+ * for one:
+ *   - an IPv4 address written as four decimal numbers, each 0 to 255 with no
+ *     leading zero (uBO reads an address as a hostname only when its last
+ *     number has two digits or more; to the list they are all addresses);
+ *   - or a name of two labels or more, each starting and ending with a letter
+ *     or a digit, whose last label is a suffix the public suffix list has.
+ * `adsbygoogle.js` and `pixel.gif` are therefore not hosts, and neither is
+ * `host.example`: nothing is registered under those endings. `.zip`, `.mov`,
+ * `.sh` and `.pl` are suffixes, so a line that is only `setup.zip` is a host;
+ * a filter for such a file is written with something else on it (`/setup.zip`).
+ *
+ * This is the one definition of it. `parseLine` rewrites such a line to
+ * `||host^`, and everything after it (`$badfilter` keys, the limit, the merge
+ * into `requestDomains`) sees only that spelling.
+ */
+const IPV4_OCTET = '(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)';
+const IPV4_ADDRESS = new RegExp(`^${IPV4_OCTET}(?:\\.${IPV4_OCTET}){3}$`);
+const HOST_LINE_LABEL = '[a-z0-9](?:[a-z0-9_-]{0,61}[a-z0-9])?';
+const HOST_LINE_NAME = new RegExp(`^(?:${HOST_LINE_LABEL}\\.)+([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)$`);
+
+function hostLineOf(text) {
+  if (typeof text !== 'string' || text.length > 253) return null;
+  if (IPV4_ADDRESS.test(text)) return text;
+  const name = text.toLowerCase();
+  const match = HOST_LINE_NAME.exec(name);
+  if (!match || !isPublicSuffix(match[1])) return null;
+  return name;
+}
+
+/**
+ * The host a filter names when its line is a host line: a host with nothing
+ * else on it, or with `$badfilter` and nothing else, which is the line that
+ * cancels a host line.
+ *
+ * What such a `$badfilter` cancels is what it cancels in uBO, which these
+ * lists are written for:
+ *   - A name, or an address whose last number has two digits or more, is a
+ *     hostname to uBO whether it is written `host` or `||host^`. They are one
+ *     filter: either spelling with `$badfilter` cancels either spelling.
+ *   - An address whose last number has one digit is text to uBO when it is
+ *     alone on its line (`HOST_LINE_UBO_TEXT`), and a hostname only when it
+ *     is written `||address^`. They are two filters there, so they are two
+ *     here (`canonicalNetworkKey`), although both compile to the same rule:
+ *       - `5.6.7.8$badfilter` cancels the line `5.6.7.8`, and the address is
+ *         no longer blocked;
+ *       - it does not cancel a filter written `||5.6.7.8^`, and
+ *         `||5.6.7.8^$badfilter` does not cancel the line.
+ *     uBO's unbreak list relies on that: `2.87.160.7$badfilter` followed by
+ *     `||2.87.160.7^` cancels the malware list's line and blocks the address
+ *     itself. Were the two one filter, the pair would cancel its own second
+ *     line and leave the address unblocked.
+ */
+const HOST_LINE_UBO_TEXT = /\.\d$/;
+function hostLineIn(pattern, optionsStr) {
+  return optionsStr === '' || optionsStr.trim() === 'badfilter' ? hostLineOf(pattern) : null;
+}
+
+/**
+ * The header filters a line's `inline-script` / `inline-font` stand for: one
+ * each, over the line's own pattern and scope (scripts/header-rules.mjs).
+ */
+function inlineHeaderLines(pattern, options, exception) {
+  const lines = [];
+  for (const [flag, kind] of [['inlineScript', 'inline-script'], ['inlineFont', 'inline-font']]) {
+    if (!options[flag]) continue;
+    lines.push({
+      type: exception ? 'header-exception' : 'header-modifier',
+      pattern,
+      options,
+      exception,
+      // An exception names the type, not a policy.
+      header: { kind, value: exception ? null : INLINE_POLICIES[kind] },
+    });
+  }
+  return lines;
+}
+
+/**
+ * A line that carries `csp`: a filter that adds a response header, or an
+ * exception to such filters. Neither is ever a network rule. A line that
+ * carries `permissions=` is neither: see `PERMISSIONS_REFUSED`.
+ */
+function headerLine({ name, value }, pattern, options, exception) {
+  if (name === 'permissions') return skip(PERMISSIONS_REFUSED);
+  const clash = options.redirect !== null ? 'redirect='
+    : options.redirectRule !== null ? 'redirect-rule='
+      : options.removeparam !== null ? 'removeparam='
+        : options.popup ? 'popup'
+          : (options.inlineScript || options.inlineFont) ? 'inline-script or inline-font'
+            : options.cosmeticScopeException ? 'a cosmetic scope'
+              : null;
+  if (clash !== null) {
+    return skip(`header-modifier-unsupported: $${name} with ${clash} on one line is not a filter on documents`);
+  }
+  if (exception) {
+    // The value only says which filters' policy is excepted; none, all of them.
+    return { type: 'header-exception', pattern, options, exception: true, header: { kind: name, value: value === '' ? null : value } };
+  }
+  const problem = headerValueProblem(value);
+  if (problem !== null) return skip(`header-modifier-value: $${name}: ${problem}`);
+  return { type: 'header-modifier', pattern, options, exception: false, header: { kind: name, value } };
+}
+
+/**
  * Parse a single filter line into a structured rule object.
  * Returns a rule, SKIP_SILENT (comment/blank), or `{ skip, reason }`.
+ *
+ * A network filter that also names `inline-script` or `inline-font` is two
+ * filters from one line: the result carries the header filters as
+ * `companions`, and `parseFilterList` files each where it belongs.
  */
 function parseLine(line) {
+  const parsed = parseLineAlone(line);
+  if (parsed.type === 'network' && (parsed.options.inlineScript || parsed.options.inlineFont)) {
+    parsed.companions = inlineHeaderLines(parsed.pattern, parsed.options, parsed.exception);
+  }
+  return parsed;
+}
+
+function parseLineAlone(line) {
   line = line.trim();
 
   if (!line || line.startsWith('!') || line.startsWith('[')) return SKIP_SILENT;
@@ -678,16 +829,21 @@ function parseLine(line) {
   const isException = line.startsWith('@@');
   const rawRule = isException ? line.slice(2) : line;
 
-  const [pattern, optionsStr] = splitPatternAndOptions(rawRule);
+  const [writtenPattern, writtenOptions] = splitPatternAndOptions(rawRule);
+  // A line that is only a host names that host (see `hostLineOf`).
+  const lineHost = hostLineIn(writtenPattern, writtenOptions);
+  const pattern = lineHost === null ? writtenPattern : `||${lineHost}^`;
 
-  if (/(^|,)csp(=|,|$)/.test(optionsStr)) {
-    // Neither direction is translated. Skipping the block form is merely a
-    // parity gap; the exception form previously fell through to a network
-    // `allow`, which disabled all blocking on the domain instead of only
-    // relaxing CSP injection there.
-    return skip(isException
-      ? 'csp-exception: not translated; emitting a network allow would disable all blocking on the domain'
-      : 'csp-modifier: Chrome MV3 DNR cannot inject CSP response headers via a block rule; needs modifyHeaders which we do not translate yet');
+  // `csp=` and `permissions=` come off first: their value is a policy, with
+  // commas of its own, and the option parser splits at commas.
+  // (Most lines have neither word in them; nothing is allocated for those.)
+  let optionsStr = writtenOptions;
+  let headerOption = null;
+  if (writtenOptions.includes('csp') || writtenOptions.includes('permissions')) {
+    ({ rest: optionsStr, option: headerOption } = takeHeaderOption(writtenOptions));
+  }
+  if (headerOption?.repeated) {
+    return skip(`header-modifier-unsupported: $${headerOption.name} with a second header option on one line is not a filter on documents`);
   }
 
   const options = parseOptions(optionsStr);
@@ -696,6 +852,11 @@ function parseLine(line) {
     lastUnsupportedOption = null;
     return skip(`unsupported-option: ${offending} — dropping the rule rather than shipping it broadened`);
   }
+
+  // A header filter, or an exception to header filters. The exception must
+  // not go on from here: as a network exception it would be an `allow` of
+  // everything it matches, where the list asked for no injected policy.
+  if (headerOption !== null) return headerLine(headerOption, pattern, options, isException);
 
   if (isException && options.cosmeticScopeExceptions.length > 0) {
     const domains = dedupeDomains([
@@ -721,6 +882,16 @@ function parseLine(line) {
     return skip('cosmetic-line-in-network-path: unrecognised cosmetic syntax, not a URL pattern');
   }
 
+  // `inline-script` or `inline-font` with no request type beside it: the
+  // line is a header filter and nothing else. It used to lose the option and
+  // ship the rest, which for `||host^$inline-script` is a block of every
+  // request to the host, and for the `@@` form an allow of every one.
+  if ((options.inlineScript || options.inlineFont)
+    && options.resourceTypes.length === 0 && !options.all && !options.popup) {
+    const [first, ...others] = inlineHeaderLines(pattern, options, isException);
+    return others.length > 0 ? { ...first, companions: others } : first;
+  }
+
   // `@@…$redirect-rule` (and `@@…$redirect=`, which uBO reads the same way)
   // does not allow the request: it withholds the stand-in and leaves the
   // request blocked. It is a directive about OTHER filters' redirects, which
@@ -743,12 +914,17 @@ function parseLine(line) {
   // only where a shipped block rule covers the same URL
   // (scripts/redirect-rule-join.mjs); on its own it still compiles to
   // nothing. The site-wide form (`*$script,redirect-rule=…,domain=…`) asks
-  // for a stand-in for whatever is blocked on a site, and stays skipped.
+  // for a stand-in for whatever is blocked on a site: the build joins it to
+  // the hosts each ruleset file blocks outright
+  // (scripts/redirect-rule-sites.mjs). A pattern that is neither has no join.
   // (With `$badfilter` the line is a directive that cancels such a filter;
   // the build resolves those in the same pass.)
   if (options.redirectRule !== null) {
     if (pattern.startsWith('||')) {
       return { type: 'redirect-rule', pattern, options, exception: false };
+    }
+    if (isMatchAllPattern(pattern)) {
+      return { type: 'redirect-rule-site', pattern, options, exception: false };
     }
     return skip('redirect-rule-unsupported: uBO applies redirect-rule= only when another filter blocks; DNR cannot express the conditionality, so emitting an unconditional redirect over-applies');
   }
@@ -791,6 +967,8 @@ function parseLine(line) {
     pattern,
     options,
     exception: isException,
+    ...(lineHost !== null && { hostLine: true }),
+    ...(lineHost !== null && HOST_LINE_UBO_TEXT.test(lineHost) && { textToUbo: true }),
   };
 }
 
@@ -906,6 +1084,10 @@ function parseOptions(optionsStr) {
     matchCase: false,
     popup: false,
     all: false,
+    // `inline-script` / `inline-font`: request types no network rule has.
+    // parseLine makes a header filter of each (scripts/header-rules.mjs).
+    inlineScript: false,
+    inlineFont: false,
     // §5.6 — `document`/`doc` is the ONLY type the line names. Settled after
     // the loop; networkFilterToDNR reads it on `@@` lines.
     documentException: false,
@@ -1051,10 +1233,11 @@ function parseOptions(optionsStr) {
     } else if (optName === 'popup') {
       options.popup = true;
       options.resourceTypes.push('main_frame');
-    } else if (optName === 'inline-script') {
-      // Manifest V3 can't block inline scripts.
-      // We don't skip the rule, we just ignore this specific option
-      // so other options in the same rule (like $script) still apply.
+    } else if (optName === 'inline-script' || optName === 'inline-font') {
+      // A request type of its own: the scripts (or fonts) written into the
+      // document. Named, it is a header filter beside whatever else the line
+      // says; negated, it leaves out a type no network rule reaches anyway.
+      if (!negated) options[optName === 'inline-script' ? 'inlineScript' : 'inlineFont'] = true;
     } else if (COSMETIC_SCOPE_OPTIONS.has(optName)) {
       // Cosmetic-scope exception hints — we no longer flip `important`
       // here. Setting the priority-bumped important flag used to mask real
@@ -1744,13 +1927,16 @@ function convertNetworkFilter(parsed, conversionOptions = {}) {
   // An explicit type alongside it is contradictory; uBO keeps the superset,
   // so we do too. On an exception this is a plain `allow` over the same set
   // — `allowAllRequests` is `$document`'s job, not `$all`'s.
-  const includedTypes = options.all ? [...SECURITY_LIST_RESOURCE_TYPES] : options.resourceTypes;
+  // `$popup,document` names the navigation twice. A list with a type in it
+  // twice is not a list Chrome is documented to accept, and it made the rule
+  // differ from every other rule that means the same thing.
+  const includedTypes = options.all ? [...SECURITY_LIST_RESOURCE_TYPES] : [...new Set(options.resourceTypes)];
   // DNR wants ONE of the two type lists; a type in both is rejected at
   // index time and the whole rule is lost (§7.7c). With an include set,
   // emit include minus exclude; if nothing is left the line asks for
   // nothing. An exclusion with no include set stays excludedResourceTypes.
   let resourceTypes = includedTypes;
-  let excludedResourceTypes = options.excludedResourceTypes;
+  let excludedResourceTypes = [...new Set(options.excludedResourceTypes)];
   if (includedTypes.length > 0 && excludedResourceTypes.length > 0) {
     resourceTypes = includedTypes.filter((t) => !excludedResourceTypes.includes(t));
     if (resourceTypes.length === 0) {
@@ -2070,6 +2256,12 @@ function canonicalNetworkKey(parsed) {
     mc: o.matchCase === true,
     pop: o.popup === true,
     all: o.all === true,
+    // A bare address uBO reads as text is not the filter `||address^` to a
+    // `$badfilter`, though it compiles to the same rule (see `hostLineIn`).
+    ...(parsed.textToUbo === true && { text: true }),
+    // `X$script,badfilter` is not the filter `X$script,inline-script`.
+    ...(o.inlineScript === true && { is: true }),
+    ...(o.inlineFont === true && { if: true }),
   });
 }
 
@@ -2136,7 +2328,20 @@ function parseFilterList(text) {
   // redirect only if a block rule that ships — in any list — covers it, so
   // the build resolves them once every list's rules are final.
   const redirectRuleCandidates = [];
+  // Site-wide `$redirect-rule=` lines (`*$script,redirect-rule=…,domain=…`),
+  // with their text: each is joined, with the others of its group, to the
+  // hosts every ruleset file blocks outright, once the files are cut.
+  const redirectRuleSiteCandidates = [];
+  // `$csp=`, `$inline-script`, `$inline-font` lines and the
+  // `@@` lines against them, with their text. They block nothing and an
+  // exception to them allows nothing, so they are kept out of the network
+  // rules; the build compiles them once every list is parsed, because an
+  // exception narrows filters in any list (`resolveHeaderFilters`).
+  const headerFilters = [];
+  const headerExceptions = [];
   const skippedRecords = []; // [{ reason, line }]
+  // Lines that were only a host or an address, read as `||host^`.
+  let hostLines = 0;
 
   for (const line of text.split('\n')) {
     const parsed = parseLine(line);
@@ -2147,12 +2352,24 @@ function parseFilterList(text) {
       continue;
     }
 
+    // (Tested before anything is allocated: this runs for every line of
+    // every list, and a few dozen of them are header lines.)
+    if (parsed.companions !== undefined || parsed.type === 'header-modifier' || parsed.type === 'header-exception') {
+      for (const header of [parsed, ...(parsed.companions ?? [])]) {
+        if (header.type === 'header-modifier') headerFilters.push({ parsed: header, line: line.trim() });
+        else if (header.type === 'header-exception') headerExceptions.push({ parsed: header, line: line.trim() });
+      }
+    }
+
     if (parsed.type === 'network') {
       networkRules.push(parsed);
+      if (parsed.hostLine) hostLines += 1;
     } else if (parsed.type === 'redirect-exception') {
       redirectExceptions.push({ parsed, line: line.trim() });
     } else if (parsed.type === 'redirect-rule') {
       redirectRuleCandidates.push({ parsed, line: line.trim() });
+    } else if (parsed.type === 'redirect-rule-site') {
+      redirectRuleSiteCandidates.push({ parsed, line: line.trim() });
     } else if (parsed.type === 'cosmetic-scope-exception') {
       if (parsed.scopes.includes('generichide') || parsed.scopes.includes('elemhide')) {
         genericCosmeticExceptionDomains.push(...parsed.domains);
@@ -2185,6 +2402,7 @@ function parseFilterList(text) {
 
   return {
     networkRules: survivingNetworkRules,
+    hostLines,
     badfilterKeys,
     cosmeticRules,
     cosmeticExceptions,
@@ -2193,6 +2411,9 @@ function parseFilterList(text) {
     scriptletExceptions,
     redirectExceptions,
     redirectRuleCandidates,
+    redirectRuleSiteCandidates,
+    headerFilters,
+    headerExceptions,
     skippedRecords,
   };
 }
@@ -2295,6 +2516,482 @@ function reportUnshippedRedirectRules(candidates) {
   return { emitted, skipped };
 }
 
+// ---------------------------------------------------------------------------
+// Site-wide `$redirect-rule=` → one redirect per ruleset file, over the hosts
+// that file blocks outright (scripts/redirect-rule-sites.mjs)
+// ---------------------------------------------------------------------------
+
+/**
+ * Room kept in every ruleset file for the site-wide join, which is appended
+ * once the file has been cut: it depends on what the cut left in the file.
+ * It is one rule per party and 10,000 hosts, a handful per file; the build
+ * fails rather than write more than this.
+ */
+const SITE_JOIN_ROOM = 64;
+
+/** The rules the join wrote, and the shields written for it: `assertSiteJoinsYield` tells them from stand-ins. */
+const siteJoinRules = new WeakSet();
+const siteShieldRules = new WeakSet();
+
+const isUnderName = (name, domain) => name === domain || name.endsWith(`.${domain}`);
+const literalDomains = (names) => normalizeDomainList(names.filter((name) => !name.includes('*'))).domains;
+/** Whether a filter's type options reach a request type. */
+const optionsReach = (options, type) => !options.excludedResourceTypes.includes(type)
+  && (options.all || options.resourceTypes.length === 0 || options.resourceTypes.includes(type));
+
+/**
+ * Take `names` out of a group's sites: a site at or under one of them is no
+ * longer joined, and a name under a site that stays is one the join rules
+ * exclude (`excludedInitiatorDomains`).
+ */
+function leaveSitesOut(group, names) {
+  group.sites = group.sites.filter((site) => !names.some((name) => isUnderName(site, name)));
+  for (const name of names) {
+    if (group.sites.some((site) => name !== site && isUnderName(name, site)) && !group.excludedSites.includes(name)) group.excludedSites.push(name);
+  }
+}
+
+/**
+ * `@@*$script,redirect-rule,domain=site`: no stand-in on that site at all.
+ *
+ * For the `$redirect=` filters that is "a block for each redirect this build
+ * emits" and stays refused (`redirect-exception-wildcard`, logged when the
+ * exceptions are collected). For the join it is nothing but the site taken
+ * out of the list. An exception narrower than a site (a party, a method, a
+ * `to=`, a `~site`) is not applied as if it were the whole site.
+ */
+function applySiteWideExceptions(group, parsedLists) {
+  for (const list of parsedLists) {
+    for (const { parsed, line } of list.redirectExceptions ?? []) {
+      const { pattern, options } = parsed;
+      if (options.badfilter || !isMatchAllPattern(pattern)) continue;
+      // Only one that `resolveRedirectExceptions` kept and could not apply.
+      const record = list.skippedRecords.find((entry) => entry.line === line && entry.reason.startsWith('redirect-exception-wildcard'));
+      if (!record) continue;
+      const { token } = parseRedirectValue(options.redirectRule ?? options.redirect ?? '');
+      if (token !== '' && resolveRedirectResource(token)?.name !== group.resource.name) continue;
+      if (!group.types.every((type) => optionsReach(options, type))) continue;
+      if (options.thirdParty !== null || options.excludedInitiatorDomains.length > 0
+        || options.requestDomains.length > 0 || options.excludedRequestDomains.length > 0
+        || options.requestMethods.length > 0 || options.excludedRequestMethods.length > 0
+        || options.responseHeaders.length > 0) continue;
+      const sites = literalDomains(options.initiatorDomains);
+      if (options.initiatorDomains.length > 0 && sites.length === 0) continue; // entities only: no site to take out
+      if (sites.length === 0) group.sites = []; // on every site
+      else leaveSitesOut(group, sites);
+      group.siteExceptions += 1;
+      record.reason = 'redirect-exception-site-wide: applied to the site-wide redirect-rule join, by leaving its sites out of it; '
+        + 'a stand-in that a $redirect= filter serves there is not withheld, which would take a block rule for each one';
+    }
+  }
+}
+
+/**
+ * Keep a group's join clear of the `$redirect=` stand-ins it would be level
+ * with, and return the filters that have to be written once more for it.
+ *
+ * The join is a redirect in the band of every unranked stand-in, and between
+ * two redirects of one priority DNR promises nothing (Chromium gives it to
+ * the rule without a urlFilter, which is the join). A stand-in that serves
+ * something else than the join does must keep its requests, so for each such
+ * filter, in any list, that can answer a request of the group's types on a
+ * joined site:
+ *
+ *   - anchored on a host (or limited by `to=`): the join leaves that host
+ *     out (`group.yieldHosts`);
+ *   - limited to sites by `domain=`: those sites are not joined;
+ *   - neither — `/prebid-ads.js$script,redirect=prebid-ads.js`, a path on
+ *     any host and any site — there is nothing the join could leave out.
+ *     The filter is compiled a second time, for the joined sites and with a
+ *     rank, which puts it one band up: where its lists would have put it had
+ *     they ranked it against a site-wide `noopjs` (`RANKED_REDIRECT_STEP`).
+ *     That copy (a "shield") follows its filter into the filter's own file.
+ *
+ * A shield is level with the ranked stand-ins and above a `redirect=none`
+ * block of the plain band. It and the join both keep off the hosts such a
+ * filter names WHOLE; for a URL that two filters with a path both name, the
+ * shield may answer where a ranked stand-in answered before. That is the one
+ * thing here that is not exact.
+ *
+ * A ranked stand-in is a band above the join, an `$important` one further
+ * up, and `redirect=none` is a block, which beats a redirect it is level
+ * with: none of those can lose a request to it.
+ *
+ * @returns {Map<object, object[]>} parsed filter → its shields
+ */
+function standInsToYieldTo(group, parsedLists) {
+  const sameAnswer = (resource) => group.types.every((type) =>
+    JSON.stringify(redirectTargetFor(resource, type)) === JSON.stringify(redirectTargetFor(group.resource, type)));
+  const sites = [];
+  const unshieldable = []; // filters on every site with no host: [parsed, token]
+  const whole = new Set(); // hosts a ranked stand-in or a `redirect=none` names whole
+  for (const list of parsedLists) {
+    for (const parsed of list.networkRules) {
+      const { options, pattern } = parsed;
+      if (parsed.exception || options.redirect === null || options.badfilter || options.important) continue;
+      if (!group.types.some((type) => optionsReach(options, type))) continue;
+      const { token, priority: rank } = parseRedirectValue(options.redirect);
+      const where = hostOfPattern(pattern);
+      if (rank > 0 || token === REDIRECT_NONE) {
+        if (where.kind === 'host' && where.whole) whole.add(where.host);
+        continue;
+      }
+      const resource = resolveRedirectResource(token);
+      if (!resource || sameAnswer(resource)) continue; // a plain block, or the answer the join gives
+      // The sites it is limited to. Entity entries are never written; a
+      // filter with nothing else is no rule at all.
+      const own = literalDomains(options.initiatorDomains);
+      if (options.initiatorDomains.length > 0 && own.length === 0) continue;
+      const met = own.filter((name) => group.sites.some((site) => isUnderName(site, name) || isUnderName(name, site)));
+      if (own.length > 0 && met.length === 0) continue; // on no joined site
+      const to = literalDomains(options.requestDomains);
+      if (where.kind === 'host') group.yieldHosts.add(where.host);
+      else if (to.length > 0) for (const host of to) group.yieldHosts.add(host);
+      else if (own.length > 0) sites.push(...met);
+      else unshieldable.push([parsed, token]);
+    }
+  }
+  if (sites.length > 0) leaveSitesOut(group, sites);
+  for (const host of whole) group.yieldHosts.add(host);
+
+  const shields = new Map();
+  for (const [parsed, token] of unshieldable) {
+    const { options } = parsed;
+    const on = group.sites.filter((site) => !options.excludedInitiatorDomains.some((out) => isUnderName(site, out)));
+    if (on.length === 0) continue;
+    shields.set(parsed, [{
+      ...parsed,
+      options: {
+        ...options,
+        resourceTypes: [...group.types],
+        excludedResourceTypes: [],
+        all: false,
+        initiatorDomains: on,
+        excludedInitiatorDomains: [...options.excludedInitiatorDomains, ...group.excludedSites],
+        excludedRequestDomains: [...new Set([...options.excludedRequestDomains, ...whole])],
+        redirect: `${token}:1`,
+      },
+    }]);
+    group.shields += 1;
+  }
+  return shields;
+}
+
+/**
+ * Sort every list's site-wide `$redirect-rule=` filters into the groups the
+ * build joins (`SHIPPED_SITE_GROUPS`), and log the rest in their own lists.
+ *
+ * A group's sites are those of all its filters, from every list: which lists
+ * are on is not known at build time, and the rule stands in the file of the
+ * blocks, not of the filter (see the module). Sites a `@@*$…redirect-rule`
+ * exception names are then taken out, and so is whatever a `$redirect=`
+ * stand-in needs the join to keep clear of (`standInsToYieldTo`).
+ *
+ * Call it after `resolveRedirectExceptions`, as the build does.
+ *
+ * @param {Array<{ redirectRuleSiteCandidates?: object[], redirectExceptions?: object[], networkRules: object[], skippedRecords: object[] }>} parsedLists
+ * @returns {{ groups: object[], shields: Map<object, object[]>, filters: { total: number, grouped: number, skipped: number } }}
+ *   each group: `{ key, types, party, resource, sites, excludedSites,
+ *   yieldHosts, members, … }` and counters that `joinSiteRedirects` fills in
+ *   as the files are joined. `shields` goes to `buildDNRRules` as
+ *   `conversionOptions.siteShields`.
+ */
+function resolveSiteRedirectRules(parsedLists) {
+  const keyOf = (parsed) => `${canonicalNetworkKey(parsed)}\n${parsed.options.redirectRule}`;
+
+  // `X$badfilter` cancels the filter X wherever it is written.
+  const cancelledBy = new Map(); // key → the lists holding a directive for it
+  for (const list of parsedLists) {
+    for (const { parsed } of list.redirectRuleSiteCandidates ?? []) {
+      if (!parsed.options.badfilter) continue;
+      const key = keyOf(parsed);
+      if (!cancelledBy.has(key)) cancelledBy.set(key, new Set());
+      cancelledBy.get(key).add(list);
+    }
+  }
+
+  const groups = new Map();
+  const filters = { total: 0, grouped: 0, skipped: 0 };
+  for (const list of parsedLists) {
+    for (const { parsed, line } of list.redirectRuleSiteCandidates ?? []) {
+      if (parsed.options.badfilter) continue;
+      filters.total += 1;
+      const refuse = (reason) => {
+        list.skippedRecords.push({ reason, line });
+        filters.skipped += 1;
+      };
+      const cancelling = cancelledBy.get(keyOf(parsed));
+      if (cancelling) {
+        refuse(cancelling.has(list)
+          ? 'badfilter-suppressed: cancelled by a matching $badfilter rule in this list'
+          : 'badfilter-suppressed-cross-list: cancelled by a matching $badfilter rule in another shipped list');
+        continue;
+      }
+      const { token, priority: rank } = parseRedirectValue(parsed.options.redirectRule);
+      const resource = token === '' ? null : resolveRedirectResource(token);
+      const placed = siteGroupOf(parsed.options, resource, rank);
+      if (placed.skip) {
+        refuse(placed.skip);
+        continue;
+      }
+      // An entity (`name.*`) is not a DNR domain; the sites that are spelled
+      // out still get their stand-ins.
+      const domains = literalDomains(parsed.options.initiatorDomains);
+      if (domains.length === 0) {
+        refuse('redirect-rule-site-entity-only: every site it names is an entity (name.*) or cannot be encoded, and DNR has no entity scope');
+        continue;
+      }
+      if (!isShippedSiteGroup(placed.group)) {
+        refuse('redirect-rule-site-group-not-built: every group of site-wide redirect-rule filters repeats each file\'s blocked hosts, '
+          + 'about 2.5 MB of rules a group; only the groups in SHIPPED_SITE_GROUPS (scripts/redirect-rule-sites.mjs) are built');
+        continue;
+      }
+      const key = siteGroupKey(placed.group);
+      if (!groups.has(key)) {
+        groups.set(key, {
+          ...placed.group, key, resource, sites: new Set(), excludedSites: [], yieldHosts: new Set(), members: [],
+          named: 0, siteExceptions: 0, shields: 0, rules: 0, withheld: 0, hosts: 0, bytes: 0, files: 0,
+        });
+      }
+      const group = groups.get(key);
+      for (const site of domains) group.sites.add(site);
+      group.members.push({ line, source: list });
+      filters.grouped += 1;
+    }
+  }
+
+  const shields = new Map();
+  for (const group of groups.values()) {
+    group.sites = [...group.sites].sort();
+    group.named = group.sites.length;
+    applySiteWideExceptions(group, parsedLists);
+    for (const [parsed, copies] of standInsToYieldTo(group, parsedLists)) shields.set(parsed, [...(shields.get(parsed) ?? []), ...copies]);
+    group.excludedSites.sort();
+  }
+  return { groups: [...groups.values()], shields, filters };
+}
+
+/**
+ * The site-wide stand-ins for one ruleset file: for each group, redirect
+ * rules over the hosts `fileRules` block outright, and a block wherever a
+ * `@@…$redirect-rule` exception withholds the stand-in.
+ *
+ * `fileRules` are the file's rules as it was cut. What is returned goes into
+ * that same file and nowhere else: each rule names a host only because a
+ * block rule of this file blocks it.
+ *
+ * @param {object[]} fileRules
+ * @param {{ groups: object[] }} siteRedirects  from `resolveSiteRedirectRules`
+ * @param {{ redirectExceptions?: object[] }} [corpus]
+ * @returns {object[]} the rules to append
+ */
+function joinSiteRedirects(fileRules, siteRedirects, { redirectExceptions = [] } = {}) {
+  const added = [];
+  const lastTwoLabels = (host) => host.split('.').slice(-2).join('.');
+  for (const group of siteRedirects.groups) {
+    if (group.sites.length === 0) continue;
+    // Plain blocks only. Over an `$important` block the stand-in would sit in
+    // the band of the `$important` stand-ins, with those to keep clear of.
+    const blocked = hostsBlockedOutright(fileRules, {
+      types: group.types,
+      bareHostOf: (rule) => mergeableHostOf(rule),
+      bands: [DNR_PRIORITY.BLOCK],
+    });
+    const priority = DNR_PRIORITY.REDIRECT;
+    const siteSuffixes = new Set(group.sites.map(lastTwoLabels));
+    const yieldHosts = [...group.yieldHosts];
+    const own = [];
+    // One target per request type (an XHR is answered inline): `redirectVariants`.
+    for (const { typeFields, redirect } of redirectVariants(group.resource, group.types, [])) {
+      for (const entry of blocked) {
+        const domainType = joinDomainType(entry.party, group.party);
+        if (domainType === undefined) continue;
+        let hosts = entry.hosts;
+        // A block for first-party requests only is stood on where the host
+        // can be first-party to a joined site, which takes the same site.
+        if (domainType === 'firstParty') hosts = hosts.filter((host) => siteSuffixes.has(lastTwoLabels(host)));
+        // A host a stand-in is anchored on, or a host under it, is not named.
+        if (yieldHosts.length > 0) hosts = hosts.filter((host) => !yieldHosts.some((name) => isUnderName(host, name)));
+        if (hosts.length === 0) continue;
+        const scope = {
+          initiatorDomains: [...group.sites],
+          ...(group.excludedSites.length > 0 && { excludedInitiatorDomains: [...group.excludedSites] }),
+          resourceTypes: [...typeFields.resourceTypes],
+          ...(domainType !== null && { domainType }),
+        };
+        for (const part of equalParts(hosts, MAX_HOSTS_PER_MERGED_RULE)) {
+          // …and one under a named host is excluded by name.
+          const named = new Set(part);
+          const excluded = yieldHosts.filter((name) => {
+            for (let dot = name.indexOf('.'); dot !== -1; dot = name.indexOf('.', dot + 1)) {
+              if (named.has(name.slice(dot + 1))) return true;
+            }
+            return false;
+          });
+          const rule = {
+            id: nextId(false),
+            priority,
+            condition: { requestDomains: part, ...(excluded.length > 0 && { excludedRequestDomains: excluded }), ...scope },
+            action: { type: 'redirect', redirect },
+          };
+          siteJoinRules.add(rule);
+          own.push(rule);
+          group.hosts += part.length;
+        }
+
+        // Where an exception withholds the stand-in, a block at the SAME
+        // priority takes the request back (scripts/redirect-exceptions.mjs).
+        // The redirect is, host for host, `||host^$…,redirect-rule=…,domain=sites`,
+        // and is compared with the exception as that filter: the block is
+        // never wider than the redirect, and there is none for a host this
+        // file does not block. An exception on a host ABOVE blocked hosts
+        // reaches each of them (`listedHostsFor`).
+        const listed = new Set(hosts);
+        for (const redirectException of redirectExceptions) {
+          for (const reached of listedHostsFor(redirectException.pattern, listed)) {
+            const exception = reached.pattern === null
+              ? redirectException
+              : { ...redirectException, pattern: reached.pattern, urlFilter: reached.pattern };
+            const condition = cancellationCondition({
+              condition: { urlFilter: `||${reached.host}^`, isUrlFilterCaseSensitive: false, ...scope },
+              pattern: `||${reached.host}^`,
+              resourceName: group.resource.name,
+              important: group.important,
+            }, exception);
+            if (!condition) continue;
+            redirectException.matches += 1;
+            own.push({ id: nextId(false), priority, condition, action: { type: 'block' } });
+            group.withheld += 1;
+          }
+        }
+      }
+    }
+    if (own.length > 0) {
+      group.files += 1;
+      group.rules += own.length;
+      group.bytes += own.reduce((sum, rule) => sum + JSON.stringify(rule).length + 2, 0);
+    }
+    added.push(...own);
+  }
+  if (added.length > SITE_JOIN_ROOM) {
+    throw new Error(`the site-wide redirect-rule join wants ${added.length} rules in one ruleset file; ${SITE_JOIN_ROOM} are kept free for it (SITE_JOIN_ROOM)`);
+  }
+  return added;
+}
+
+/**
+ * Cut one list's rules into its files, with the site-wide stand-ins of each
+ * file appended to it: room for them is left in every file, and each file's
+ * are made from the blocks the cut put in that file.
+ *
+ * @returns {{ shards: object[][], overflow: number, joined: number }}
+ */
+function cutIntoFiles(rules, parts, tied, siteRedirects, corpus = {}) {
+  const room = siteRedirects.groups.some((group) => group.sites.length > 0) ? SITE_JOIN_ROOM : 0;
+  const { shards, overflow } = sliceIntoShards(rules, parts, MAX_PER_FILE - room, tied);
+  let joined = 0;
+  for (const shard of shards) {
+    const own = joinSiteRedirects(shard, siteRedirects, corpus);
+    shard.push(...own);
+    joined += own.length;
+  }
+  return { shards, overflow, joined };
+}
+
+/**
+ * The last word on the join, said about the rules as they will be written:
+ * no rule of it can be level with a stand-in that answers differently.
+ *
+ * `standInsToYieldTo` arranges that from the filters' text. This looks at
+ * what came out, every ruleset together, and throws for a redirect of the
+ * join's priority that serves something else, reaches a request type of a
+ * join rule, and is neither kept apart from it (by the hosts it names or the
+ * sites it is limited to) nor shielded by a copy one band up in its own file.
+ * A build that cannot show that is not written.
+ *
+ * @param {object[][]} files  every ruleset file's rules
+ */
+function assertSiteJoinsYield(files) {
+  const joins = files.flatMap((rules) => rules.filter((rule) => siteJoinRules.has(rule)));
+  if (joins.length === 0) return 0;
+  const named = new Map(joins.map((join) => [join, new Set(join.condition.requestDomains)]));
+  const reach = (condition, type) => (condition.resourceTypes ? condition.resourceTypes.includes(type) : !(condition.excludedResourceTypes ?? ['main_frame']).includes(type));
+  const related = (a, b) => isUnderName(a, b) || isUnderName(b, a);
+  /** Whether `join` can answer a request to `host` (or to a name under it). */
+  const joinReaches = (join, host) => {
+    if ((join.condition.excludedRequestDomains ?? []).some((out) => isUnderName(host, out))) return false;
+    const names = named.get(join);
+    for (let name = host; ;) {
+      if (names.has(name)) return true;
+      const dot = name.indexOf('.');
+      if (dot === -1) break;
+      name = name.slice(dot + 1);
+    }
+    return join.condition.requestDomains.some((name) => name.endsWith(`.${host}`));
+  };
+  let checked = 0;
+  for (const rules of files) {
+    for (const rule of rules) {
+      if (rule.action.type !== 'redirect' || rule.action.redirect.transform || siteJoinRules.has(rule) || siteShieldRules.has(rule)) continue;
+      const c = rule.condition;
+      const hosts = c.urlFilter === undefined && c.regexFilter === undefined
+        ? (c.requestDomains ?? null)
+        : (() => { const where = hostOfPattern(c.urlFilter ?? '/regex/'); return where.kind === 'host' ? [where.host] : (c.requestDomains ?? null); })();
+      for (const join of joins) {
+        if (join.priority !== rule.priority || JSON.stringify(join.action) === JSON.stringify(rule.action)) continue;
+        if (!join.condition.resourceTypes.some((type) => reach(c, type))) continue;
+        checked += 1;
+        if (c.domainType !== undefined && join.condition.domainType !== undefined && c.domainType !== join.condition.domainType) continue;
+        if (c.initiatorDomains !== undefined && !c.initiatorDomains.some((site) =>
+          join.condition.initiatorDomains.some((joined) => related(site, joined))
+          && !(join.condition.excludedInitiatorDomains ?? []).some((out) => isUnderName(site, out)))) continue;
+        if (hosts !== null && !hosts.some((host) => joinReaches(join, host))) continue;
+        const shielded = rules.some((other) => siteShieldRules.has(other) && other.priority === rule.priority + RANKED_REDIRECT_STEP
+          && other.condition.urlFilter === c.urlFilter && other.condition.regexFilter === c.regexFilter
+          && JSON.stringify(other.action) === JSON.stringify(rule.action)
+          && join.condition.initiatorDomains.every((site) => other.condition.initiatorDomains.includes(site)
+            || (c.excludedInitiatorDomains ?? []).some((out) => isUnderName(site, out))));
+        if (shielded) continue;
+        throw new Error(`the site-wide redirect-rule join (rule ${join.id}) is level with the stand-in rule ${rule.id} `
+          + `(${c.urlFilter ?? c.regexFilter ?? 'no pattern'} → ${JSON.stringify(rule.action.redirect)}) and could answer its requests; `
+          + 'see standInsToYieldTo in scripts/build-rules.mjs');
+      }
+    }
+  }
+  return checked;
+}
+
+/**
+ * Close the books on the site-wide join once every file is written: the
+ * filters of a group that found no blocked host in any file are logged.
+ *
+ * @returns {{ filters: number, unshipped: number, rules: number, withheld: number, hosts: number, bytes: number, files: number }}
+ */
+function reportSiteRedirectRules(siteRedirects) {
+  const totals = { filters: 0, unshipped: 0, rules: 0, withheld: 0, hosts: 0, bytes: 0, files: 0 };
+  for (const group of siteRedirects.groups) {
+    totals.rules += group.rules;
+    totals.withheld += group.withheld;
+    totals.hosts += group.hosts;
+    totals.bytes += group.bytes;
+    totals.files = Math.max(totals.files, group.files);
+    if (group.rules > 0) {
+      totals.filters += group.members.length;
+      continue;
+    }
+    totals.unshipped += group.members.length;
+    for (const { line, source } of group.members) {
+      source.skippedRecords.push({
+        reason: group.sites.length === 0
+          ? 'redirect-rule-site-no-site-left: every site of its group is one an exception, or a stand-in of another filter, takes out of the join'
+          : 'redirect-rule-site-no-block: no ruleset file blocks a host outright for the requests it answers, so it has nothing to stand on',
+        line,
+      });
+    }
+  }
+  return totals;
+}
+
 /**
  * Sort a corpus's `@@…$redirect-rule` lines into the ones the compiler can
  * apply and the ones it cannot, which go to their list's skip log now.
@@ -2370,6 +3067,315 @@ function reportUnmatchedRedirectExceptions(redirectExceptions) {
   return unmatched;
 }
 
+// ---------------------------------------------------------------------------
+// $csp=, $inline-script, $inline-font → modifyHeaders rules
+// ---------------------------------------------------------------------------
+//
+// What these filters mean, why they are `modifyHeaders` rules in the block
+// band, and how an exception is applied without ever being an `allow`, is in
+// scripts/header-rules.mjs. This is the part that needs the rest of the
+// compiler: the pattern and the scope of such a filter are an ordinary
+// filter's and are converted as one, the rules are numbered here, and every
+// line that does not become a rule is accounted for in its list's skip log.
+
+const FRAME_TYPES = ['main_frame', 'sub_frame'];
+
+/**
+ * The kinds of document a header line is about.
+ *
+ * On a `$csp=` line the types are the line's own: `$doc`
+ * or `$frame` choose one, none means both. `inline-script` and `inline-font`
+ * ARE the line's type for this purpose, and a type beside them belongs to the
+ * network filter the line also is.
+ */
+function headerFrameTypes({ header, options }) {
+  if (header.kind === 'inline-script' || header.kind === 'inline-font') return [...FRAME_TYPES];
+  const left = FRAME_TYPES.filter((type) => !options.excludedResourceTypes.includes(type));
+  if (options.all || options.resourceTypes.length === 0) return left;
+  return left.filter((type) => options.resourceTypes.includes(type));
+}
+
+/**
+ * The DNR condition of a header filter's pattern and scope, without request
+ * types — or the reason it has none.
+ *
+ * Asked of the converter, with a stand-in filter for frames: everything it
+ * checks for a block (a pattern Chrome would refuse, an anchor on a public
+ * suffix, an entity in a domain list, a regex too costly to ship) holds for a
+ * header rule on the same requests. The stand-in's rule is not kept and the
+ * id it took is given back.
+ */
+function headerBaseCondition({ pattern, options }) {
+  const standIn = {
+    type: 'network',
+    pattern,
+    exception: false,
+    // (`redirect=` belongs to the network filter a line with `inline-script`
+    // beside a request type also is; a header filter has no use for it.)
+    options: {
+      ...options,
+      resourceTypes: ['sub_frame'],
+      excludedResourceTypes: [],
+      all: false,
+      badfilter: false,
+      redirect: null,
+      redirectRule: null,
+      removeparam: null,
+    },
+  };
+  const drops = [];
+  const sink = _currentDropSink;
+  const ids = [ruleIdCounter, exceptionIdCounter];
+  _currentDropSink = drops;
+  let rules;
+  try {
+    rules = convertNetworkFilter(standIn);
+  } finally {
+    _currentDropSink = sink;
+    [ruleIdCounter, exceptionIdCounter] = ids;
+  }
+  if (!rules || rules.length !== 1 || rules[0].action.type !== 'block') {
+    return { reason: drops[0]?.reason ?? 'the pattern and scope do not convert to a DNR condition' };
+  }
+  const { resourceTypes: _frames, ...condition } = rules[0].condition;
+  return { condition };
+}
+
+/**
+ * A `@@…$csp` line as the hosts and sites it names, per frame type — or
+ * `{ unusable }`. A scope this cannot write down exactly in the direction
+ * that matters is refused: an exception applied to more than it names takes
+ * a policy off documents nobody excepted.
+ */
+function prepareHeaderException(parsed) {
+  const { pattern, options, header } = parsed;
+  const positive = (names, excluded, label) => {
+    // "Everywhere but there" would have to be turned inside out.
+    if (excluded.length > 0) return { unusable: `header-exception-scope: ~entries in ${label} cannot be written as an exclusion from a rule` };
+    const literal = names.filter((name) => !name.includes('*'));
+    if (names.length > 0 && literal.length === 0) return { unusable: `header-exception-scope: only entity.* entries in ${label}, and DNR has no entity scope` };
+    const { domains, unencodable } = normalizeDomainList(literal);
+    if (unencodable.length > 0) return { unusable: `header-exception-scope: an entry of ${label} is not encodable as an ASCII domain` };
+    return { domains: domains.length > 0 ? domains : null, entities: names.length - literal.length, named: names.length };
+  };
+  const sites = positive(options.initiatorDomains, options.excludedInitiatorDomains, '$domain=');
+  if (sites.unusable) return sites;
+  const to = positive(options.requestDomains, options.excludedRequestDomains, '$to=');
+  if (to.unusable) return to;
+  if (options.requestMethods.length > 0 || options.excludedRequestMethods.length > 0 || options.responseHeaders.length > 0) {
+    return { unusable: 'header-exception-scope: a $method= or $header= condition on an exception is not translated' };
+  }
+  const shape = exceptionHalves({
+    pattern,
+    kind: header.kind,
+    frameTypes: headerFrameTypes(parsed),
+    sites: sites.domains,
+    to: to.domains,
+    thirdParty: options.thirdParty,
+  });
+  if (shape.unusable) return { unusable: `header-exception-pattern: ${shape.unusable}` };
+  // Entity entries (`name.*`) cannot be written and are left out: the
+  // exception is applied for the sites that are spelled out, and says so.
+  return { halves: shape.halves, entities: sites.entities + to.entities, named: sites.named + to.named };
+}
+
+/**
+ * Compile every list's header filters, with every list's exceptions applied.
+ *
+ * Corpus-wide for the reason `$badfilter` and `@@…$redirect-rule` are: the
+ * lists that write the exceptions are not the lists that write the filters.
+ * Which lists the user has switched on is not known here; an exception from
+ * a list that is off still applies, which errs toward injecting less.
+ *
+ * Nothing is returned for a line that did not become a rule; its reason is
+ * pushed to its own list's `skippedRecords`.
+ *
+ * @param {Array<{ headerFilters?: object[], headerExceptions?: object[], skippedRecords: object[] }>} parsedLists
+ * @returns {{ rules: Map<object, object[]>, tied: Set<object>, lineOf: Map<object, string>,
+ *             filters: { total: number, emitted: number, partial: number },
+ *             exceptions: { total: number, applied: number, widened: number, unmatched: number, unusable: number, partial: number } }}
+ *   `partial` counts the lines that became rules for less than they name (an
+ *   entity among their sites, or one frame type that cannot be written);
+ *   each has a `header-…-partial` record in its list's skip log.
+ *   `rules` maps each parsed list to the DNR rules its header filters became,
+ *   in list order. `tied` holds every rule but the first of one filter: they
+ *   go in the same ruleset file (`sliceIntoShards`). `lineOf` is the line each
+ *   rule came from.
+ */
+function resolveHeaderFilters(parsedLists) {
+  const keyOf = (parsed) => `${canonicalNetworkKey(parsed)}\n${parsed.header.kind}\n${parsed.header.value ?? ''}`;
+  const linesOf = (parsed) => [...(parsed.headerFilters ?? []), ...(parsed.headerExceptions ?? [])];
+
+  // `X$badfilter` cancels the line X wherever it is written. The directive
+  // is neither a filter nor an exception.
+  const cancelledBy = new Map(); // key → the lists holding a directive for it
+  for (const list of parsedLists) {
+    for (const { parsed } of linesOf(list)) {
+      if (!parsed.options.badfilter) continue;
+      const key = keyOf(parsed);
+      if (!cancelledBy.has(key)) cancelledBy.set(key, new Set());
+      cancelledBy.get(key).add(list);
+    }
+  }
+  /** Whether a line is out of the build: a directive, or cancelled by one (logged here). */
+  const cancelled = (list, parsed, line) => {
+    if (parsed.options.badfilter) return true;
+    const cancelling = cancelledBy.get(keyOf(parsed));
+    if (!cancelling) return false;
+    list.skippedRecords.push({
+      reason: cancelling.has(list)
+        ? 'badfilter-suppressed: cancelled by a matching $badfilter rule in this list'
+        : 'badfilter-suppressed-cross-list: cancelled by a matching $badfilter rule in another shipped list',
+      line,
+    });
+    return true;
+  };
+
+  const counts = { total: 0, applied: 0, widened: 0, unmatched: 0, unusable: 0, partial: 0 };
+  const exceptions = [];
+  for (const list of parsedLists) {
+    for (const { parsed, line } of list.headerExceptions ?? []) {
+      if (cancelled(list, parsed, line)) continue;
+      counts.total += 1;
+      const prepared = prepareHeaderException(parsed);
+      if (prepared.unusable) {
+        counts.unusable += 1;
+        list.skippedRecords.push({ reason: prepared.unusable, line });
+        continue;
+      }
+      if (prepared.entities > 0) {
+        counts.partial += 1;
+        list.skippedRecords.push({
+          reason: `header-exception-partial: ${prepared.entities} of the ${prepared.named} sites it names are entities (name.*), which DNR cannot name; it is applied for the other ${prepared.named - prepared.entities} only`,
+          line,
+        });
+      }
+      exceptions.push({ kind: parsed.header.kind, value: parsed.header.value, halves: prepared.halves, list, line, narrowed: 0, widened: 0 });
+    }
+  }
+
+  const rules = new Map();
+  const tied = new Set();
+  const lineOf = new Map();
+  const filters = { total: 0, emitted: 0, partial: 0 };
+  for (const list of parsedLists) {
+    const listRules = [];
+    const seen = new Set();
+    for (const { parsed, line } of list.headerFilters ?? []) {
+      if (cancelled(list, parsed, line)) continue;
+      filters.total += 1;
+      const refuse = (reason) => list.skippedRecords.push({ reason, line });
+
+      const frameTypes = headerFrameTypes(parsed);
+      if (frameTypes.length === 0) {
+        refuse('header-modifier-no-document: the types the line names are not a page or a frame, and a policy is added to documents only');
+        continue;
+      }
+      // A policy for every document there is, from one line of a list: the
+      // converter takes a request type for a scope, and a header filter's
+      // type is not one it was given. It has to name a host or a site.
+      if (isMatchAllPattern(parsed.pattern)
+        && parsed.options.initiatorDomains.length === 0 && parsed.options.requestDomains.length === 0) {
+        refuse('header-modifier-unscoped: no pattern and no site — it would add its policy to every page and frame');
+        continue;
+      }
+      const base = headerBaseCondition(parsed);
+      if (base.reason) {
+        refuse(`header-modifier-not-converted: ${base.reason}`);
+        continue;
+      }
+      const split = frameHalves({ condition: base.condition, pattern: parsed.pattern, kind: parsed.header.kind, frameTypes });
+      let { halves } = split;
+      if (halves.length === 0) {
+        refuse(`header-modifier-matches-nothing: ${split.reasons[0]}`);
+        continue;
+      }
+
+      // An `$important` filter is one an exception does not reach.
+      for (const exception of parsed.options.important ? [] : exceptions) {
+        if (exception.kind !== parsed.header.kind) continue;
+        if (exception.value !== null && exception.value !== parsed.header.value) continue;
+        halves = halves.flatMap((half) => {
+          const against = exception.halves.find((candidate) => candidate.type === half.type);
+          if (!against) return [half];
+          const result = narrowHalf(half, against);
+          if (result.effect === 'none') return [half];
+          exception.narrowed += 1;
+          if (result.widened) exception.widened += 1;
+          return result.half === null ? [] : [result.half];
+        });
+      }
+      if (halves.length === 0) {
+        refuse('header-modifier-excepted: every document it names is one a header exception covers');
+        continue;
+      }
+
+      const priority = parsed.options.important ? DNR_PRIORITY.IMPORTANT_BLOCK : DNR_PRIORITY.BLOCK;
+      const action = {
+        type: 'modifyHeaders',
+        responseHeaders: [{
+          header: HEADER_OF_KIND[parsed.header.kind],
+          operation: 'append',
+          value: parsed.header.value,
+        }],
+      };
+      const own = [];
+      for (const condition of conditionsOf(halves)) {
+        const key = JSON.stringify([priority, condition, action]);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        own.push({ id: headerIdCounter++, priority, condition, action });
+      }
+      if (own.length === 0) {
+        refuse('header-modifier-duplicate: another line of this list compiles to the same rules');
+        continue;
+      }
+      filters.emitted += 1;
+      // Converted, but for less than the line names: say so, with the count.
+      // (Each of these errs toward adding the policy to fewer documents.)
+      const named = parsed.options.initiatorDomains.length + parsed.options.requestDomains.length;
+      const entities = [...parsed.options.initiatorDomains, ...parsed.options.requestDomains].filter((name) => name.includes('*')).length;
+      const partial = [];
+      if (entities > 0) {
+        partial.push(`${entities} of the ${named} sites it names are entities (name.*), which DNR cannot name; the policy is added on the other ${named - entities} only`);
+      }
+      if (split.reasons.length > 0) {
+        partial.push(`it is written for ${split.halves.map((half) => (half.type === 'main_frame' ? 'pages' : 'frames')).join(' and ')} only: ${split.reasons[0]}`);
+      }
+      if (partial.length > 0) {
+        filters.partial += 1;
+        list.skippedRecords.push({ reason: `header-modifier-partial: ${partial.join('; ')}`, line });
+      }
+      for (const [index, rule] of own.entries()) {
+        listRules.push(rule);
+        lineOf.set(rule, line);
+        if (index > 0) tied.add(rule);
+      }
+    }
+    rules.set(list, listRules);
+  }
+
+  for (const exception of exceptions) {
+    if (exception.narrowed === 0) {
+      counts.unmatched += 1;
+      exception.list.skippedRecords.push({
+        reason: 'header-exception-unmatched: no header rule this build emits can meet it, so there is nothing to take out',
+        line: exception.line,
+      });
+      continue;
+    }
+    counts.applied += 1;
+    if (exception.widened === 0) continue;
+    counts.widened += 1;
+    exception.list.skippedRecords.push({
+      reason: 'header-exception-widened: applied, but to more than it names — DNR can leave a host or an embedding site out of a rule, not a path, a party, or one host on one site',
+      line: exception.line,
+    });
+  }
+
+  return { rules, tied, lineOf, filters, exceptions: counts };
+}
+
 /** Action types that carve an exception out of some other rule. */
 const EXCEPTION_ACTION_TYPES = new Set(['allow', 'allowAllRequests']);
 
@@ -2397,6 +3403,229 @@ function orderRulesForSharding(dnrRules) {
   return [...exceptions, ...rest];
 }
 
+// ---------------------------------------------------------------------------
+// Bare `||host^` filters → shared `requestDomains` rules
+// ---------------------------------------------------------------------------
+//
+// Four rules in five that the lists compile to are `||host^` and nothing
+// else. As a `urlFilter` rule each costs some 200 bytes of JSON and one unit
+// of Chrome's static-rule allowance, of which an extension is guaranteed only
+// 30,000. A `requestDomains` entry means the same thing, "this host or a
+// subdomain of it" (uBO Lite compiles its hostname filters this way), so
+// filters that differ in nothing but the host share one rule.
+//
+// What is equivalent, and so what is merged:
+//   - the filter is exactly `||host^`: the host or a subdomain, then a
+//     separator or the end of the URL. On any scheme and any port that is
+//     precisely "the request's host is `host` or under it". Without the `^`
+//     (`||ads.example` also matches `ads.example.evil.test`), with a path, a
+//     wildcard or an end anchor, it says something else and keeps its rule;
+//   - `host` is a plain DNS hostname of two labels or more, decided by its
+//     letters alone. Addresses, single labels, underscores, the root-dot
+//     spelling and punycode labels are a few hundred filters and stay as
+//     they are;
+//   - the rule is a plain block or a plain exception, matched without regard
+//     to case, and not already limited by request domain;
+//   - everything else the filter asks for (its band, resource types, party,
+//     initiator sites, methods, response headers) rides along unchanged: only
+//     hosts whose rules agree on all of it share a rule.
+//
+// Not merged, whatever its shape: a rule that is not the only rule of its
+// filter, and a block that a `$redirect-rule=` is joined to. Both are kept in
+// place by `tied`, and the redirect has to stay directly behind its block.
+//
+// The one difference, and it is a fact, not a guess: Chromium takes a
+// trailing dot off the request's host before it compares it with
+// `requestDomains` (its own unit test has `domain.com` matching
+// `http://domain.com.`), and `^` in a urlFilter does not match a dot. So a
+// merged block also blocks its host in the root-dot spelling, `ads.example.`,
+// which `||ads.example^` let through. It is the same server and a spelling
+// pages do not use, so this blocks only what the filter's author meant to
+// block. What must not happen is an excepted host being blocked there because
+// its exception did not follow, so a bare host exception always takes this
+// form too, even alone in its group. An exception with a path keeps its
+// urlFilter and does not cover the root-dot spelling of that path.
+
+/**
+ * The most hosts one merged rule names.
+ *
+ * Chrome documents no limit on a `requestDomains` list and uBO Lite ships
+ * far longer ones, so this is not about what Chrome accepts. It bounds what is
+ * lost if Chrome ever refuses one: a rule that fails to index is dropped
+ * whole, and with it every host in it. The cost of the cap is a handful of
+ * extra rules per list.
+ */
+const MAX_HOSTS_PER_MERGED_RULE = 10000;
+
+/**
+ * How many hosts a group needs before it is written in the other form.
+ *
+ * A block alone in its group gains nothing from it and keeps the rule it
+ * has. An exception is different: it has to match the same spellings of its
+ * host as the merged block it is written against (see the note above), so
+ * every bare host exception is converted, however few share its conditions.
+ */
+const MIN_HOSTS_TO_MERGE = Object.freeze({ block: 2, allow: 1, allowAllRequests: 1 });
+
+const BARE_HOST_FILTER = /^\|\|([^|/*?^:]+)\^$/;
+const MERGEABLE_HOSTNAME = /^(?!-)[a-z0-9-]{1,63}(?<!-)(?:\.(?!-)[a-z0-9-]{1,63}(?<!-))+$/;
+// A last label that is a number in decimal or in `0x` hex makes the whole
+// host an IPv4 address to a URL parser (`192.0.2.7`, but also `1.2.3` and
+// `0x7f.1`): what a request to it is compared against is the address in its
+// canonical form, not these letters.
+const NUMERIC_LAST_LABEL = /^(?:\d+|0x[0-9a-f]*)$/;
+// A punycode label is a valid name or not according to IDNA tables, which
+// differ between parsers and between versions of one parser. Whether such a
+// host merges must not depend on the Node that runs the build, so it never
+// does: the filter keeps its urlFilter rule, which is right either way.
+const PUNYCODE_LABEL = /(?:^|\.)xn--/;
+
+/**
+ * The host of a DNR rule that is a bare `||host^` block or exception and may
+ * move into a `requestDomains` rule, or null. See the note above for each
+ * refusal. Decided by string checks only: the same answer on every platform.
+ *
+ * @param {{ condition: object, action: object }} rule
+ * @returns {string|null} the host, lower-cased
+ */
+function mergeableHostOf(rule) {
+  const { condition, action } = rule ?? {};
+  if (!action || !Object.hasOwn(MIN_HOSTS_TO_MERGE, action.type) || Object.keys(action).length !== 1) return null;
+  if (typeof condition?.urlFilter !== 'string') return null;
+  // `$match-case` on a host filter can only ever match a lower-case host, and
+  // not a host the filter wrote in capitals. Not the same rule; leave it.
+  if (condition.isUrlFilterCaseSensitive !== false) return null;
+  if (condition.regexFilter !== undefined
+    || condition.requestDomains !== undefined
+    || condition.excludedRequestDomains !== undefined) return null;
+
+  const match = BARE_HOST_FILTER.exec(condition.urlFilter);
+  if (!match) return null;
+  const host = match[1].toLowerCase();
+  if (host.length > 253 || !MERGEABLE_HOSTNAME.test(host)) return null;
+  if (PUNYCODE_LABEL.test(host)) return null;
+  if (NUMERIC_LAST_LABEL.test(host.slice(host.lastIndexOf('.') + 1))) return null;
+  return host;
+}
+
+/**
+ * Replace the bare host rules among `dnrRules` with `requestDomains` rules.
+ *
+ * A group is the hosts whose rules share an action, a band and every other
+ * condition. It becomes as few rules as the cap allows, of equal size, each
+ * standing in the place, and under the id, of the first host in it; the rules
+ * around keep their order. Reusing that id keeps a block below the range the
+ * compiler gives to exceptions, which is how the service worker's statistics
+ * tell the two apart.
+ *
+ * @param {object[]} dnrRules one list's rules, in order
+ * @param {object} options
+ * @param {Set<object>} options.eligible the rules that are the whole of their
+ *   filter and carry no joined redirect; nothing else is considered
+ * @param {object[]} [options.droppedRecords] receives a record for a host
+ *   that was already in its group
+ * @returns {{ rules: object[], merged: Set<object>, hosts: number }}
+ */
+function mergeHostBlocks(dnrRules, { eligible, droppedRecords = [] }) {
+  const groups = new Map();
+  for (const rule of dnrRules) {
+    if (!eligible.has(rule)) continue;
+    const host = mergeableHostOf(rule);
+    if (host === null) continue;
+    const { urlFilter: _urlFilter, isUrlFilterCaseSensitive: _caseSensitive, ...rest } = rule.condition;
+    // The action is part of the key: a ranked `$redirect=none` block and a
+    // plain exception share a band.
+    const key = JSON.stringify([rule.action.type, rule.priority, rest]);
+    let group = groups.get(key);
+    if (!group) {
+      group = { rest, members: [], placed: new Set(), duplicates: [] };
+      groups.set(key, group);
+    }
+    if (group.placed.has(host)) {
+      // `||Ads.example^` after `||ads.example^`: one host, written twice.
+      group.duplicates.push(rule);
+    } else {
+      group.placed.add(host);
+      group.members.push({ rule, host });
+    }
+  }
+
+  // member rule → the merged rule that stands in its place, or null when the
+  // host went into a rule that already stands somewhere earlier.
+  const replacement = new Map();
+  const merged = new Set();
+  let hosts = 0;
+  for (const group of groups.values()) {
+    const { members } = group;
+    if (members.length < MIN_HOSTS_TO_MERGE[members[0].rule.action.type]) continue;
+    for (const rule of group.duplicates) {
+      droppedRecords.push({
+        reason: 'dedup: duplicate of another DNR rule (same condition+priority+action)',
+        pattern: rule.condition.urlFilter,
+      });
+      replacement.set(rule, null);
+    }
+    // As few rules as the cap allows, equal to within one host: 10,001 hosts
+    // are rules of 5,001 and 5,000, not a full one and a rule of one.
+    const parts = Math.ceil(members.length / MAX_HOSTS_PER_MERGED_RULE);
+    const smaller = Math.floor(members.length / parts);
+    const larger = members.length % parts; // this many rules hold one host more
+    let current = null;
+    let started = 0;
+    let nextStart = 0;
+    for (const [index, { rule, host }] of members.entries()) {
+      if (index === nextStart) {
+        nextStart += smaller + (started < larger ? 1 : 0);
+        started += 1;
+        current = {
+          id: rule.id,
+          priority: rule.priority,
+          condition: { requestDomains: [], ...structuredClone(group.rest) },
+          action: { type: rule.action.type },
+        };
+        merged.add(current);
+        replacement.set(rule, current);
+      } else {
+        replacement.set(rule, null);
+      }
+      current.condition.requestDomains.push(host);
+      hosts += 1;
+    }
+  }
+
+  const rules = [];
+  for (const rule of dnrRules) {
+    if (!replacement.has(rule)) {
+      rules.push(rule);
+      continue;
+    }
+    const standIn = replacement.get(rule);
+    if (standIn !== null) rules.push(standIn);
+  }
+  return { rules, merged, hosts };
+}
+
+/**
+ * The options every list is converted with, in the build and in the tests
+ * that check what the build ships: one place, so a test cannot quietly
+ * convert some other way.
+ *
+ * @param {string} listId
+ * @param {{ redirectExceptions?: object[], joinedRedirects?: Map<object, object[]> }} corpus
+ *   what was resolved across all the lists before any is converted
+ */
+function conversionOptionsFor(listId, { redirectExceptions, joinedRedirects, siteShields } = {}) {
+  return {
+    coverDocuments: SECURITY_LIST_IDS.has(listId),
+    redirectExceptions,
+    joinedRedirects,
+    // `$redirect=` filters to compile once more for the site-wide join
+    // (`standInsToYieldTo`): parsed filter → its ranked, site-scoped copies.
+    siteShields,
+    mergeHostBlocks: true,
+  };
+}
+
 /**
  * Convert parsed network rules to DNR rules, deduplicate, and return.
  * Populates `droppedRecords` with every rejection + dedup drop.
@@ -2414,12 +3643,20 @@ function orderRulesForSharding(dnrRules) {
  * A tied rule is deduplicated against the others behind the same block and
  * against nothing else: a look-alike elsewhere in the list may end up in a
  * different file, and each has to be present where its own file is enabled.
+ *
+ * With `conversionOptions.mergeHostBlocks`, the bare `||host^` blocks and
+ * exceptions are then merged into `requestDomains` rules (`mergeHostBlocks`, above), and
+ * `hostMerge` says which rules those are and how many hosts they hold.
+ * Without it every filter keeps a rule of its own, as before.
  */
 function buildDNRRules(networkRules, conversionOptions = {}) {
   const dnrRules = [];
   const seen = new Set();
   const droppedRecords = [];
   const tied = new Set();
+  // Rules that are the whole of their filter and have no redirect joined to
+  // them: the only ones a host merge may take out of their place.
+  const standsAlone = new Set();
   const joinedRedirects = conversionOptions.joinedRedirects;
 
   const prevSink = _currentDropSink;
@@ -2474,7 +3711,17 @@ function buildDNRRules(networkRules, conversionOptions = {}) {
       // rule: the second target of a `$redirect=`, and above all the blocks
       // that withhold it where a `@@…$redirect-rule` exception applies.
       for (let i = 1; i < own.length; i++) tied.add(own[i]);
+      // A stand-in the site-wide join cannot keep clear of is written once
+      // more, a band up and for the joined sites; the copy goes where the
+      // filter goes, and is withheld by the same exceptions.
+      for (const shield of (own.length > 0 && conversionOptions.siteShields?.get(parsed)) || []) {
+        for (const rule of emit(shield).kept) {
+          tied.add(rule);
+          siteShieldRules.add(rule);
+        }
+      }
       const standingOn = joinedRedirects?.get(parsed);
+      if (own.length === 1 && !standingOn) standsAlone.add(own[0]);
       // A block that was dropped, or was a duplicate of one emitted earlier
       // (possibly into an earlier file), is not here to stand on. The twin
       // of a duplicate covers the same URLs and carries its own join.
@@ -2491,7 +3738,11 @@ function buildDNRRules(networkRules, conversionOptions = {}) {
     _currentDropSink = prevSink;
   }
 
-  return { dnrRules, droppedRecords, tied };
+  if (!conversionOptions.mergeHostBlocks) {
+    return { dnrRules, droppedRecords, tied, hostMerge: { rules: new Set(), hosts: 0 } };
+  }
+  const { rules, merged, hosts } = mergeHostBlocks(dnrRules, { eligible: standsAlone, droppedRecords });
+  return { dnrRules: rules, droppedRecords, tied, hostMerge: { rules: merged, hosts } };
 }
 
 /**
@@ -2717,6 +3968,7 @@ function commitStagedRules(stagingDir, targetDir = RULES_DIR) {
     'cosmetic-rules.json',
     'scriptlet-rules.json',
     'filter-sources.json',
+    'filter-sources.version.json',
   ]);
 
   const stagedNames = new Set(fs.readdirSync(stagingDir).map((name) => name));
@@ -2822,6 +4074,36 @@ function assertStaticRulePriorityBands(rulesDirOverride = null) {
       }
     }
 
+    // 3. A compiled header rule sits in a block band and nowhere else. Chrome
+    //    applies one only above every matching allow, so a header rule in or
+    //    over the allow band would add its policy to a page an exception, or
+    //    `@@…$document`, was written to leave alone. And its id is in the
+    //    range the service worker's statistics know as "modified, not
+    //    blocked" — which nothing else may be in.
+    if (entry.id !== 'system-unbreak') {
+      for (const rule of rules) {
+        const isHeaderRule = rule?.action?.type === 'modifyHeaders';
+        if ((rule?.id >= HEADER_RULE_ID_START) !== isHeaderRule) {
+          violations.push(
+            `  - ${entry.id} rule ${rule?.id}: ids from ${HEADER_RULE_ID_START} are for modifyHeaders rules and for nothing else ` +
+            `(action "${rule?.action?.type}")`
+          );
+        }
+        if (!isHeaderRule) continue;
+        const priority = rule?.priority ?? 1;
+        if (priority !== DNR_PRIORITY.BLOCK && priority !== DNR_PRIORITY.IMPORTANT_BLOCK) {
+          violations.push(
+            `  - ${entry.id} rule ${rule.id}: a modifyHeaders rule at priority ${priority}; it belongs in a block band ` +
+            `(${DNR_PRIORITY.BLOCK} or ${DNR_PRIORITY.IMPORTANT_BLOCK}), below the allows that must switch it off`
+          );
+        }
+        const types = rule.condition?.resourceTypes;
+        if (!Array.isArray(types) || types.length === 0 || !types.every((type) => FRAME_TYPES.includes(type))) {
+          violations.push(`  - ${entry.id} rule ${rule.id}: a modifyHeaders rule must name main_frame, sub_frame or both`);
+        }
+      }
+    }
+
     if (entry.id !== 'system-unbreak') continue;
 
     const baseAllows = rules.filter((r) =>
@@ -2897,6 +4179,44 @@ const DNR_LIMITS = {
   GUARANTEED_MINIMUM_ENABLED: 30000,
 };
 
+/**
+ * What the build says about Chrome's static-rule allowance.
+ *
+ * An extension is guaranteed GUARANTEED_MINIMUM_STATIC_RULES enabled rules.
+ * Past that it draws on a pool shared with every other extension, and a
+ * ruleset that does not fit is not enabled. Whether the lists fit is decided
+ * by the lists and moves with every refresh, so it is not an assertion
+ * anywhere: it is printed, with the margin, every time the rules are built.
+ *
+ * @param {{ enabledSum: number, totalSum: number }} counts rules in the
+ *   rulesets the manifest enables, and in all of them
+ * @returns {{ lines: string[], warnings: string[] }}
+ */
+function describeStaticRuleBudget({ enabledSum, totalSum }) {
+  const guaranteed = DNR_LIMITS.GUARANTEED_MINIMUM_ENABLED;
+  const margin = (count) => (count <= guaranteed ? `${guaranteed - count} to spare` : `${count - guaranteed} over`);
+  const lines = [
+    `     ─ against the ${guaranteed} static rules Chrome guarantees an extension — `
+    + `enabled by default: ${enabledSum} (${margin(enabledSum)}), every ruleset: ${totalSum} (${margin(totalSum)})`,
+  ];
+  const warnings = [];
+  if (enabledSum > guaranteed) {
+    warnings.push(
+      `enabled-by-default sum (${enabledSum}) exceeds GUARANTEED_MINIMUM_STATIC_RULES (${guaranteed}). ` +
+      `On a constrained Chrome profile (no global pool headroom), some rulesets may be silently dropped. ` +
+      `Run chrome.declarativeNetRequest.getAvailableStaticRuleCount() in the SW inspector to confirm headroom on target machines.`
+    );
+  }
+  if (totalSum > guaranteed) {
+    warnings.push(
+      `every ruleset together (${totalSum}) exceeds GUARANTEED_MINIMUM_STATIC_RULES (${guaranteed}). ` +
+      `With every list switched on, ${totalSum - guaranteed} rules come out of the pool Chrome shares between extensions; ` +
+      `when that pool has no room the service worker leaves the lowest-priority rulesets off.`
+    );
+  }
+  return { lines, warnings };
+}
+
 function verifyDnrBudget(rulesDirOverride = null) {
   const manifestPath = path.resolve(__dirname, '../manifest.json');
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
@@ -2913,8 +4233,8 @@ function verifyDnrBudget(rulesDirOverride = null) {
   // chrome.declarativeNetRequest.getAvailableStaticRuleCount()), which on
   // current Chrome is high enough that extensions routinely ship enabled-sum
   // well above the guaranteed minimum without issue.
-  const warnings = [];
   let enabledSum = 0;
+  let totalSum = 0;
   let enabledRegexSum = 0;
   const lines = [];
 
@@ -2945,6 +4265,7 @@ function verifyDnrBudget(rulesDirOverride = null) {
         `  - ${entry.id}: ${regexCount} regex rules > ${DNR_LIMITS.REGEX_RULES_PER_RULESET} per-ruleset cap`
       );
     }
+    totalSum += rules.length;
     if (entry.enabled) {
       enabledSum += rules.length;
       enabledRegexSum += regexCount;
@@ -2952,17 +4273,13 @@ function verifyDnrBudget(rulesDirOverride = null) {
     lines.push(`     ${entry.enabled ? '●' : '○'} ${entry.id.padEnd(24)} ${String(rules.length).padStart(6)} rules / ${String(regexCount).padStart(4)} regex`);
   }
 
-  if (enabledSum > DNR_LIMITS.GUARANTEED_MINIMUM_ENABLED) {
-    warnings.push(
-      `enabled-by-default sum (${enabledSum}) exceeds GUARANTEED_MINIMUM_STATIC_RULES (${DNR_LIMITS.GUARANTEED_MINIMUM_ENABLED}). ` +
-      `On a constrained Chrome profile (no global pool headroom), some rulesets may be silently dropped. ` +
-      `Run chrome.declarativeNetRequest.getAvailableStaticRuleCount() in the SW inspector to confirm headroom on target machines.`
-    );
-  }
+  const budget = describeStaticRuleBudget({ enabledSum, totalSum });
+  const warnings = budget.warnings;
 
   log('\n📊 DNR rule budget:');
   for (const line of lines) log(line);
   log(`     ─ enabled-by-default total: ${enabledSum} rules / ${enabledRegexSum} regex (per-ruleset caps: ${DNR_LIMITS.RULES_PER_RULESET} / ${DNR_LIMITS.REGEX_RULES_PER_RULESET})`);
+  for (const line of budget.lines) log(line);
 
   if (hardViolations.length > 0) {
     throw new Error(
@@ -2974,6 +4291,22 @@ function verifyDnrBudget(rulesDirOverride = null) {
   log('✅ DNR per-ruleset budget verified');
 }
 
+/**
+ * A ruleset file: one rule to a line, nothing between the tokens.
+ *
+ * Chrome parses every enabled ruleset when the extension is installed or
+ * updated, and these files are most of the package. Indented, a third of
+ * their bytes were spaces. A line per rule keeps them readable enough to grep
+ * and to diff, which one long line would not be.
+ *
+ * @param {object[]} rules
+ * @returns {string}
+ */
+function serializeRuleset(rules) {
+  if (rules.length === 0) return '[]\n';
+  return `[\n${rules.map((rule) => JSON.stringify(rule)).join(',\n')}\n]\n`;
+}
+
 function writeBuildOutputs({ rulesetOutputs, cosmeticRules, scriptletRules, filterSources }, outDir = RULES_DIR) {
   fs.mkdirSync(outDir, { recursive: true });
 
@@ -2983,7 +4316,7 @@ function writeBuildOutputs({ rulesetOutputs, cosmeticRules, scriptletRules, filt
   const rulesetCounts = {};
   for (const [filename, rules] of Object.entries(rulesetOutputs)) {
     const outPath = path.join(outDir, filename);
-    fs.writeFileSync(outPath, JSON.stringify(rules, null, 2));
+    fs.writeFileSync(outPath, serializeRuleset(rules));
     log(`✅ ${filename} — ${rules.length} DNR rules written`);
     const rulesetId = filename.replace(/\.json$/, '');
     rulesetCounts[rulesetId] = rules.length;
@@ -3011,6 +4344,30 @@ function writeBuildOutputs({ rulesetOutputs, cosmeticRules, scriptletRules, filt
   const filterSourcesPath = path.join(outDir, 'filter-sources.json');
   fs.writeFileSync(filterSourcesPath, JSON.stringify(filterSources, null, 2));
   log(`✅ filter-sources.json — ${Object.keys(filterSources).length} list sources`);
+  log(`✅ filter-sources.version.json — sha256 ${writeFilterSourcesVersion(outDir).sha256.slice(0, 12)}…`);
+}
+
+/**
+ * Write the version record for the filter-sources.json that is in `dir`:
+ * its SHA-256 and its size, as rules/filter-sources.version.json.
+ *
+ * The service worker has to know on every start whether the packaged sources
+ * are the ones its index was built from. It used to find out by fetching the
+ * 7 MB file, parsing it, writing it back out as a string and hashing that.
+ * It now reads this record instead (`loadPackagedSourcesDigest` in
+ * src/background/service-worker.js). The file is read back here rather than
+ * passed in as text, so what is hashed is what is on disk; and the record is
+ * one of the generated files `commitStagedRules` never carries over, so a
+ * build cannot ship new sources beside an old record.
+ *
+ * @param {string} dir the directory the build is writing into
+ * @returns {{sha256: string, bytes: number}} the record written
+ */
+export function writeFilterSourcesVersion(dir) {
+  const bytes = fs.readFileSync(path.join(dir, 'filter-sources.json'));
+  const record = { sha256: createHash('sha256').update(bytes).digest('hex'), bytes: bytes.length };
+  fs.writeFileSync(path.join(dir, 'filter-sources.version.json'), `${JSON.stringify(record)}\n`);
+  return record;
 }
 
 function buildSampleRulesetOutputs() {
@@ -3247,6 +4604,18 @@ function generateSampleScriptletRules() {
 // ---------------------------------------------------------------------------
 
 /**
+ * The host a filter names as a whole, or null: `||host^`. A line that is
+ * nothing but a hostname or an address is that filter by the time it gets
+ * here (`hostLineOf`, in `parseLine`); a line that only looks like one,
+ * `adsbygoogle.js`, is not.
+ */
+const WHOLE_HOST_ANCHORED = /^\|\|([^/*?^]+)\^?$/;
+function wholeHostOf(pattern) {
+  const match = WHOLE_HOST_ANCHORED.exec(pattern);
+  return match ? match[1] : null;
+}
+
+/**
  * Score a parsed network rule by its expected coverage breadth.
  * Higher score = block more traffic = keep when budget is tight.
  *
@@ -3271,8 +4640,8 @@ function scoreNetworkRule(rule) {
   if (options.important) score += 500;
 
   // Pattern breadth
-  if (/^\|\|[^/*?^]+\^?$/.test(pattern)) {
-    score += 300;                              // Domain-only anchor (broadest)
+  if (wholeHostOf(pattern) !== null) {
+    score += 300;                              // A whole host (broadest)
   } else if (pattern.startsWith('||')) {
     score += 150;                              // Domain anchor + path
   } else if (pattern.startsWith('|https://') || pattern.startsWith('|http://')) {
@@ -3302,24 +4671,157 @@ function scoreNetworkRule(rule) {
   return score;
 }
 
+// --- What a whole-host filter covers -----------------------------------------
+//
+// Over its limit, a list does not spend room on a path filter when a filter
+// on the whole host already blocks everything the path filter would. "Already
+// blocks everything" is a claim about the rules the two compile to, so that is
+// where it is decided: the host filter's block rule must match every request
+// the path filter's rules match, and at no lower a priority. Then, whatever
+// else is in the ruleset, the path filter's rules are never the ones that
+// decide, and leaving them out changes nothing.
+//
+// A path that is `$important` under a plain host filter is therefore not
+// covered (another band: it still blocks where an exception allows the host),
+// nor is one that redirects or strips a parameter (another action), nor one
+// that reaches a request the host filter does not (a navigation, another
+// party, a site the host filter is kept off).
+
+/** The types a DNR condition reaches: the ones it names, or all but the ones it leaves out. */
+function typeReachOf(condition) {
+  if (condition.resourceTypes !== undefined) return { only: new Set(condition.resourceTypes) };
+  // With neither list a rule matches everything but a navigation; with only
+  // the excluded list, everything that is not in it.
+  return { allBut: new Set(condition.excludedResourceTypes ?? ['main_frame']) };
+}
+
+function typesCover(broad, narrow) {
+  const b = typeReachOf(broad);
+  const n = typeReachOf(narrow);
+  if (b.only) return n.only !== undefined && [...n.only].every((type) => b.only.has(type));
+  if (n.only) return [...n.only].every((type) => !b.allBut.has(type));
+  return [...b.allBut].every((type) => n.allBut.has(type));
+}
+
+const isUnder = (name, domains) => domains.some((domain) => name === domain || name.endsWith(`.${domain}`));
+const sameList = (a, b) => (a === undefined || b === undefined
+  ? a === b
+  : a.length === b.length && a.every((name, index) => name === b[index]));
+
+/**
+ * Whether every host that passes `narrow`'s included and excluded lists of
+ * one kind (the initiator's, or the request's) passes `broad`'s too.
+ *
+ * Chrome's documentation says an excluded list "takes precedence over" the
+ * included one. Chromium does not do that: of the entries a host is under,
+ * the longest decides, and the excluded one only on a tie
+ * (`DoesHostMatchDomainLists`, components/url_pattern_index). A rule that
+ * names `sub.a.example` and excludes `a.example` therefore does match
+ * `sub.a.example`, and a rule that is merely kept off `a.example` does not
+ * cover it. So:
+ *   - the same two lists on both sides are the same test;
+ *   - where `broad` names hosts, `narrow` must name hosts too, each under
+ *     one of them;
+ *   - where `broad` is kept off hosts, a `narrow` that names hosts must name
+ *     none above or below one of those (then no host it matches is under
+ *     one), and a `narrow` that names none must itself be kept off every one
+ *     of them, or off a parent.
+ */
+function domainListsCover(broadIn, broadOut, narrowIn, narrowOut) {
+  if (sameList(broadIn, narrowIn) && sameList(broadOut, narrowOut)) return true;
+  if (broadIn !== undefined && !(narrowIn !== undefined && narrowIn.every((name) => isUnder(name, broadIn)))) return false;
+  if (broadOut === undefined) return true;
+  if (narrowIn !== undefined) {
+    return narrowIn.every((name) => !isUnder(name, broadOut) && !broadOut.some((out) => isUnder(out, [name])));
+  }
+  return narrowOut !== undefined && broadOut.every((name) => isUnder(name, narrowOut));
+}
+
+const WHOLE_HOST_URL_FILTER = /^\|\|([^/*?^|]+)\^?$/;
+/**
+ * Whether `broad`, a filter on a whole host, matches every URL `narrow` does:
+ * `narrow` is anchored on the same host and goes on with a character that
+ * ends a host in a URL. (`||host*` and `||host.evil.example` go on past it.)
+ * A case-sensitive `broad` is not trusted to: a host is lower case in a URL,
+ * and `||Host^$match-case` matches none.
+ */
+function urlFilterCovers(broad, narrow) {
+  if (typeof broad.urlFilter !== 'string' || typeof narrow.urlFilter !== 'string') return false;
+  if (broad.isUrlFilterCaseSensitive === true) return false;
+  const whole = WHOLE_HOST_URL_FILTER.exec(broad.urlFilter.toLowerCase());
+  if (!whole) return false;
+  const start = `||${whole[1]}`;
+  const under = narrow.urlFilter.toLowerCase();
+  return under.startsWith(start) && under.length > start.length && '/^:'.includes(under[start.length]);
+}
+
+const CONDITIONS_COMPARED = new Set([
+  'urlFilter', 'isUrlFilterCaseSensitive', 'resourceTypes', 'excludedResourceTypes', 'domainType',
+  'initiatorDomains', 'excludedInitiatorDomains', 'requestDomains', 'excludedRequestDomains',
+  'requestMethods', 'excludedRequestMethods',
+]);
+
+/** Whether block rule `broad` blocks every request block rule `narrow` blocks, at no lower a priority. */
+function blockRuleCovers(broad, narrow) {
+  if (broad.action.type !== 'block' || narrow.action.type !== 'block') return false;
+  if (broad.priority < narrow.priority) return false;
+  const b = broad.condition;
+  const n = narrow.condition;
+  // A condition on the broad rule that is not compared below is a way for it
+  // to be the narrower of the two.
+  if (!Object.keys(b).every((key) => CONDITIONS_COMPARED.has(key))) return false;
+  return urlFilterCovers(b, n)
+    && typesCover(b, n)
+    && (b.domainType === undefined || b.domainType === n.domainType)
+    && domainListsCover(b.initiatorDomains, b.excludedInitiatorDomains, n.initiatorDomains, n.excludedInitiatorDomains)
+    && domainListsCover(b.requestDomains, b.excludedRequestDomains, n.requestDomains, n.excludedRequestDomains)
+    && (b.requestMethods === undefined
+      || (n.requestMethods !== undefined && n.requestMethods.every((method) => b.requestMethods.includes(method))))
+    && (b.excludedRequestMethods === undefined
+      || (n.excludedRequestMethods !== undefined && b.excludedRequestMethods.every((method) => n.excludedRequestMethods.includes(method))));
+}
+
+/** The host a host-anchored pattern starts with, whatever follows it. */
+const ANCHORED_HOST = /^\|\|([^/*?^:|]+)/;
+
 /**
  * Trim `networkRules` (parsed ABP objects) to at most `limit` entries
  * using three passes:
  *
- *  1. Early dedup — drop rules with identical (pattern + exception + important + types)
- *     before scoring, so duplicates don't consume budget.
+ *  1. Early dedup — drop a filter that says exactly what an earlier one said
+ *     (`canonicalNetworkKey`, the form `$badfilter` is matched on), so repeats
+ *     do not take up the limit.
  *
- *  2. Score & sort — rank surviving rules by coverage breadth (see scoreNetworkRule).
+ *  2. Rank — exceptions first, then the filters that name a whole host or
+ *     address, then everything else; within each, by coverage breadth (see
+ *     scoreNetworkRule). A host is worth more than any one path under some
+ *     other host, and since bare hosts share `requestDomains` rules it is
+ *     also nearly free: a list over its limit keeps all of them and fills
+ *     what is left with paths. Among paths that score the same the hosts
+ *     take turns, each in the list's own order: the malware list is sorted by
+ *     name and nearly all of it is files under two code-hosting domains, so
+ *     in list order one of those took every place from its own on and the
+ *     hosts sorted after it got none.
  *
- *  3. Subsumption filter — once we have a domain-only anchor rule (||domain.com^),
- *     skip any more-specific rule whose pattern is anchored to the same domain
- *     (e.g. ||domain.com/specific/path) — it's already covered.
+ *  3. Subsumption filter — once a whole-host filter (||domain.com^) is kept,
+ *     a filter anchored under the same host (||domain.com/specific/path) is
+ *     skipped when the host filter covers it (see `blockRuleCovers`).
+ *
+ * `conversionOptions` are the list's (`conversionOptionsFor`): what a filter
+ * covers depends on what it compiles to, and on the malware list a filter
+ * without types reaches the navigation too.
  */
-function smartTruncate(networkRules, limit) {
-  // Pass 1: early ABP-level dedup
+function smartTruncate(networkRules, limit, conversionOptions = {}) {
+  // Pass 1: early ABP-level dedup. Two filters can only say the same thing if
+  // they have the same pattern, so the full key is worked out only where a
+  // pattern repeats: on the list this runs on, that is almost nowhere, and a
+  // key for each of several hundred thousand filters was most of the pass.
+  const timesWritten = new Map();
+  for (const r of networkRules) timesWritten.set(r.pattern, (timesWritten.get(r.pattern) ?? 0) + 1);
   const abpSeen = new Set();
   networkRules = networkRules.filter(r => {
-    const key = `${r.pattern}|${r.exception ? 1 : 0}|${r.options.important ? 1 : 0}|${r.options.resourceTypes.join(',')}`;
+    if (timesWritten.get(r.pattern) === 1) return true;
+    const key = canonicalNetworkKey(r);
     if (abpSeen.has(key)) return false;
     abpSeen.add(key);
     return true;
@@ -3328,89 +4830,48 @@ function smartTruncate(networkRules, limit) {
 
   if (networkRules.length <= limit) return networkRules;
 
-  // Pass 2: score & sort descending
-  networkRules.sort((a, b) => scoreNetworkRule(b) - scoreNetworkRule(a));
+  // Pass 2: rank. Each rule is scored once, not once per comparison: the list
+  // this runs on is the one with several hundred thousand filters. Among the
+  // filters that are neither exceptions nor whole hosts, a host's first filter
+  // is in the first round, its second in the second, and so on.
+  const rounds = new Map();
+  const ranked = networkRules.map((rule) => {
+    const tier = rule.exception ? 0 : (wholeHostOf(rule.pattern) !== null ? 1 : 2);
+    const host = tier === 2 ? ANCHORED_HOST.exec(rule.pattern)?.[1].toLowerCase() : undefined;
+    const round = host === undefined ? 0 : (rounds.get(host) ?? 0);
+    if (host !== undefined) rounds.set(host, round + 1);
+    return { rule, tier, score: scoreNetworkRule(rule), round };
+  });
+  ranked.sort((a, b) => a.tier - b.tier || b.score - a.score || a.round - b.round);
+  networkRules = ranked.map(({ rule }) => rule);
 
-  // Pass 3: subsumption — domain-only anchors subsume path-specific anchors,
-  // but ONLY when the broader rule's resourceTypes is a superset of the
-  // narrower rule's. Otherwise ||ads.foo (no types) wrongly subsumes
-  // ||ads.foo$image, which actually covers a different request set.
-  // dominantDomains: domain -> Set<resourceType> | null (null = all types)
-  const dominantDomains = new Map();
+  // Pass 3: subsumption. What a filter compiles to is asked of the converter,
+  // with the ids it hands out put back: nothing here is shipped.
+  const compiledFor = (rule) => {
+    const ids = [ruleIdCounter, exceptionIdCounter];
+    try {
+      return networkFilterToDNRRules(rule, { coverDocuments: conversionOptions.coverDocuments === true });
+    } finally {
+      [ruleIdCounter, exceptionIdCounter] = ids;
+    }
+  };
+  // host -> the block rules of the whole-host filters kept so far
+  const hostBlocks = new Map();
   const selected = [];
-
-  const typeSetFor = (rule) => {
-    const types = rule.options?.resourceTypes;
-    return Array.isArray(types) && types.length > 0 ? new Set(types) : null;
-  };
-
-  const domainSetFor = (rule) => {
-    const domains = rule.options?.initiatorDomains || [];
-    const reqDomains = rule.options?.requestDomains || [];
-    if (domains.length === 0 && reqDomains.length === 0) return null;
-    return new Set([...domains, ...reqDomains]);
-  };
-
-  const broaderCoversNarrower = (broaderTypes, narrowerTypes) => {
-    // Broader has no resourceTypes constraint → matches all types → always covers.
-    if (broaderTypes === null) return true;
-    // Narrower has no constraint but broader does → broader is NOT a superset.
-    if (narrowerTypes === null) return false;
-    for (const t of narrowerTypes) if (!broaderTypes.has(t)) return false;
-    return true;
-  };
-
-  const broaderDomainsCoverNarrower = (broaderDomains, narrowerDomains) => {
-    // Broader has no domain restriction → covers everything.
-    if (broaderDomains === null) return true;
-    // Narrower has no restriction but broader does → broader does NOT cover.
-    if (narrowerDomains === null) return false;
-    for (const d of narrowerDomains) if (!broaderDomains.has(d)) return false;
-    return true;
-  };
 
   for (const r of networkRules) {
     if (selected.length >= limit) break;
 
-    const isDomainOnly = /^\|\|([^/*?^]+)\^?$/.exec(r.pattern);
-    if (isDomainOnly && !r.exception) {
-      const existing = dominantDomains.get(isDomainOnly[1]);
-      const incomingTypes = typeSetFor(r);
-      const incomingDomains = domainSetFor(r);
-      // Track the broadest rule per domain — null wins for each dimension.
-      if (!existing) {
-        dominantDomains.set(isDomainOnly[1], {
-          types: incomingTypes === null ? null : new Set(incomingTypes),
-          domains: incomingDomains === null ? null : new Set(incomingDomains),
-        });
-      } else {
-        if (incomingTypes === null) {
-          existing.types = null;
-        } else if (existing.types !== null) {
-          for (const t of incomingTypes) existing.types.add(t);
-        }
-        if (incomingDomains === null) {
-          existing.domains = null;
-        } else if (existing.domains !== null) {
-          for (const d of incomingDomains) existing.domains.add(d);
-        }
-      }
-      selected.push(r);
-      continue;
-    }
-
-    if (!r.exception && r.pattern.startsWith('||')) {
-      const domainMatch = /^\|\|([^/*?^]+)/.exec(r.pattern);
-      if (domainMatch && dominantDomains.has(domainMatch[1])) {
-        const broaderEntry = dominantDomains.get(domainMatch[1]);
-        const broaderTypes = broaderEntry.types;
-        const broaderDomains = broaderEntry.domains;
-        const narrowerTypes = typeSetFor(r);
-        const narrowerDomains = domainSetFor(r);
-        if (broaderCoversNarrower(broaderTypes, narrowerTypes) &&
-            broaderDomainsCoverNarrower(broaderDomains, narrowerDomains)) {
-          continue;
-        }
+    // (An exception compiles to no block rule: it neither covers nor is covered.)
+    const host = ANCHORED_HOST.exec(r.pattern)?.[1].toLowerCase();
+    if (host !== undefined) {
+      if (wholeHostOf(r.pattern) !== null) {
+        const blocks = compiledFor(r).filter((rule) => rule.action.type === 'block');
+        if (blocks.length > 0) hostBlocks.set(host, [...(hostBlocks.get(host) ?? []), ...blocks]);
+      } else if (hostBlocks.has(host)) {
+        const blocks = hostBlocks.get(host);
+        // (A filter that compiles to nothing is covered too: it blocks nothing.)
+        if (compiledFor(r).every((rule) => blocks.some((block) => blockRuleCovers(block, rule)))) continue;
       }
     }
 
@@ -3458,6 +4919,38 @@ async function main() {
 function assertRustParserAvailable(ready, { sampleMode = false } = {}) {
   if (ready || sampleMode) return;
   throw new Error('Rust parser unavailable — run `npm run build:wasm` before `npm run build:rules`');
+}
+
+/**
+ * What one list ships, settled before anything is converted: its filters
+ * without those another list's `$badfilter` cancels, cut to the list's limit.
+ * The build's second phase, and the step a test of "what the build ships" has
+ * to apply too.
+ *
+ * @param {string} listId
+ * @param {{ networkRules: object[] }} parsed
+ * @param {Set<string>} corpusBadfilterKeys every list's `$badfilter` keys
+ */
+function shippedNetworkRules(listId, parsed, corpusBadfilterKeys) {
+  const config = LIST_CONFIG[listId] || { parts: 1, totalLimit: MAX_PER_FILE };
+  const { rules: unsuppressed, suppressed: crossListSuppressed } =
+    applyBadfilterSuppression(parsed.networkRules, corpusBadfilterKeys);
+  // Clamp the configured limit to what the shards can physically hold —
+  // a totalLimit above parts*MAX_PER_FILE used to let up to 5,000 rules
+  // vanish at the shard writer with no skip-log record (§5.47).
+  const limit = effectiveListLimit(config);
+  const beforeLimit = unsuppressed.length;
+  const networkRules = beforeLimit > limit
+    ? smartTruncate(unsuppressed, limit, conversionOptionsFor(listId))
+    : unsuppressed;
+  return {
+    config,
+    limit,
+    networkRules,
+    crossListSuppressed,
+    beforeLimit,
+    truncatedCount: beforeLimit - networkRules.length,
+  };
 }
 
 async function buildFromVendoredLists(stagingDir) {
@@ -3519,6 +5012,9 @@ async function buildFromVendoredLists(stagingDir) {
 
       const parsed = parseFilterList(text);
       log(`   Parsed ${list.id}: ${parsed.networkRules.length} network, ${parsed.cosmeticRules.length} cosmetic, ${parsed.scriptletRules.length} scriptlets, ${parsed.skippedRecords.length} skipped`);
+      if (parsed.hostLines > 0) {
+        log(`   🏷️  ${list.id}: ${parsed.hostLines} lines that are only a host or an address, read as ||host^`);
+      }
       loadedLists.push({ list, text, parsed });
     } catch (err) {
       failures.push(list.id);
@@ -3555,12 +5051,11 @@ async function buildFromVendoredLists(stagingDir) {
   const shipped = [];
   for (const { list, text, parsed } of loadedLists) {
     try {
-      const config = LIST_CONFIG[list.id] || { parts: 1, totalLimit: MAX_PER_FILE };
-
       // Phase-1 already removed what this list's own badfilters cancel; this
-      // pass removes what every OTHER list's badfilters cancel.
-      const { rules: unsuppressed, suppressed: crossListSuppressed } =
-        applyBadfilterSuppression(parsed.networkRules, corpusBadfilterKeys);
+      // removes what every OTHER list's badfilters cancel, then applies the
+      // list's limit.
+      const { config, limit, networkRules, crossListSuppressed, beforeLimit, truncatedCount } =
+        shippedNetworkRules(list.id, parsed, corpusBadfilterKeys);
       for (const rule of crossListSuppressed) {
         parsed.skippedRecords.push({
           reason: 'badfilter-suppressed-cross-list: cancelled by a matching $badfilter rule in another shipped list',
@@ -3570,23 +5065,11 @@ async function buildFromVendoredLists(stagingDir) {
       if (crossListSuppressed.length > 0) {
         log(`   🚫 ${list.id}: ${crossListSuppressed.length} rules cancelled by another list's $badfilter`);
       }
-      let networkRules = unsuppressed;
-
-      // Clamp the configured limit to what the shards can physically hold —
-      // a totalLimit above parts*MAX_PER_FILE used to let up to 5,000 rules
-      // vanish at the shard writer with no skip-log record (§5.47).
-      const limit = effectiveListLimit(config);
       if ((config.totalLimit ?? limit) > limit) {
         console.warn(`   ⚠️  ${list.id}: totalLimit ${config.totalLimit} exceeds shard capacity ${limit} (${config.parts || 1} × ${MAX_PER_FILE}); using ${limit}`);
       }
-
-      let truncatedCount = 0;
-      if (networkRules.length > limit) {
-        const before = networkRules.length;
-        log(`   ⚠️  Rule count (${before}) exceeds limit for ${list.id}. Applying smart selection to ${limit}...`);
-        networkRules = smartTruncate(networkRules, limit);
-        truncatedCount = before - networkRules.length;
-        log(`   ✂️  Smart selection: ${networkRules.length} rules kept (${truncatedCount} trimmed by smartTruncate)`);
+      if (beforeLimit > limit) {
+        log(`   ⚠️  Rule count (${beforeLimit}) exceeds limit for ${list.id}: smart selection kept ${networkRules.length}, host and address lines first (${truncatedCount} trimmed by smartTruncate)`);
       }
 
       shipped.push({ list, text, parsed, config, networkRules, truncatedCount });
@@ -3604,6 +5087,15 @@ async function buildFromVendoredLists(stagingDir) {
   // behind them, and which rule: each is compiled directly after that rule.
   const redirectRules = resolveRedirectRuleCandidates(shipped);
 
+  // `$csp=` and its kin: compiled here, for every list at once, because an
+  // exception in one list narrows the filters of another. They block nothing
+  // and stand on no other rule, so nothing above had to be settled first.
+  const headerRules = resolveHeaderFilters(shipped.map(({ parsed }) => parsed));
+
+  // Site-wide `$redirect-rule=` filters, sorted into the groups that are
+  // built. Their rules are made per ruleset file, below, once each is cut.
+  const siteRedirects = resolveSiteRedirectRules(shipped.map(({ parsed }) => parsed));
+
   // -------------------------------------------------------------------------
   // Phase 3 — compile each list.
   // -------------------------------------------------------------------------
@@ -3614,7 +5106,10 @@ async function buildFromVendoredLists(stagingDir) {
         try {
           sourceBundle = parseFilterSourceWithRust(text);
         } catch (err) {
-          console.warn(`   ⚠️  Rust parse_filter_source failed for ${list.id} (${err.message}); using JS fallback.`);
+          // The WASM side throws a JSON string, not an Error, when it refuses
+          // its input (`input_too_large` past 16 MiB): say what it said.
+          const reason = err instanceof Error ? err.message : String(err);
+          console.warn(`   ⚠️  Rust parse_filter_source failed for ${list.id} (${reason}); using JS fallback.`);
         }
       }
       if (!sourceBundle) sourceBundle = buildSourceBundleFallback(parsed);
@@ -3623,11 +5118,14 @@ async function buildFromVendoredLists(stagingDir) {
       // §4.5: when this snapshot was taken, for the SW's freshness model.
       sourceBundle.generatedAt = generatedAtFor(list.id);
 
-      const { dnrRules, droppedRecords, tied } = buildDNRRules(networkRules, {
-        coverDocuments: SECURITY_LIST_IDS.has(list.id),
+      const { dnrRules, droppedRecords, tied, hostMerge } = buildDNRRules(networkRules, conversionOptionsFor(list.id, {
         redirectExceptions,
         joinedRedirects: redirectRules.joined,
-      });
+        siteShields: siteRedirects.shields,
+      }));
+      if (hostMerge.hosts > 0) {
+        log(`   🧩 ${list.id}: ${hostMerge.hosts} bare hosts (blocks and exceptions) written as ${hostMerge.rules.size} requestDomains rules`);
+      }
 
       // A security list that cannot block a navigation is not doing its job.
       // Fail the build rather than shipping one silently, the way the malware
@@ -3644,9 +5142,24 @@ async function buildFromVendoredLists(stagingDir) {
 
       // Split and stage rules for a single final write. Exceptions first —
       // see orderRulesForSharding — and a redirect that stands on a block
-      // rule in that rule's file — see sliceIntoShards.
-      const shardable = orderRulesForSharding(dnrRules);
-      const { shards, overflow: capacityOverflow } = sliceIntoShards(shardable, config.parts || 1, MAX_PER_FILE, tied);
+      // rule in that rule's file — see sliceIntoShards. The list's header
+      // rules come right behind its exceptions: they are few, and in the
+      // first file they are on whenever the list is. The rules of one header
+      // filter are tied to each other like those of any filter.
+      const ownHeaderRules = headerRules.rules.get(parsed) ?? [];
+      if (ownHeaderRules.length > 0) {
+        log(`   🧾 ${list.id}: ${ownHeaderRules.length} modifyHeaders rules from its $csp= / $inline-script filters`);
+      }
+      const shardable = orderRulesForSharding([...ownHeaderRules, ...dnrRules]);
+      // The site-wide stand-ins come last: each file's are made from the
+      // blocks that ended up in that file, and go into it (`cutIntoFiles`).
+      const { shards, overflow: capacityOverflow, joined: siteJoined } = cutIntoFiles(
+        shardable, config.parts || 1,
+        ownHeaderRules.length > 0 ? new Set([...tied, ...headerRules.tied]) : tied,
+        siteRedirects, { redirectExceptions });
+      if (siteJoined > 0) {
+        log(`   ↪️  ${list.id}: ${siteJoined} rules for site-wide $redirect-rule= filters, over the hosts its files block outright`);
+      }
 
       // Belt and braces for §5.47: anything beyond shard capacity would
       // vanish at the writer, so record it rather than losing it silently.
@@ -3700,6 +5213,29 @@ async function buildFromVendoredLists(stagingDir) {
 
   const unmatchedExceptions = reportUnmatchedRedirectExceptions(redirectExceptions);
   log(`↩️  redirect exceptions: ${redirectExceptions.length - unmatchedExceptions} applied, ${unmatchedExceptions} matched no shipped redirect\n`);
+  {
+    const { filters, exceptions } = headerRules;
+    const written = [...headerRules.rules.values()].reduce((sum, rules) => sum + rules.length, 0);
+    log(`🧾 header filters ($csp=, $inline-script, $inline-font): ${filters.emitted} of ${filters.total} written as ${written} modifyHeaders rules, `
+      + `${filters.partial} of them for less than the line names; `
+      + `exceptions: ${exceptions.applied} of ${exceptions.total} applied by narrowing those rules (${exceptions.widened} to more than they name, ${exceptions.partial} in part), `
+      + `${exceptions.unmatched} met no rule, ${exceptions.unusable} could not be written\n`);
+  }
+  {
+    // Said of the rules as they will be written, every file together: no
+    // rule of the join can be level with a stand-in that answers differently.
+    const compared = assertSiteJoinsYield(Object.values(rulesetOutputs));
+    const site = reportSiteRedirectRules(siteRedirects);
+    const { filters, groups } = siteRedirects;
+    const sum = (key) => groups.reduce((total, group) => total + (typeof group[key] === 'number' ? group[key] : group[key].length ?? group[key].size), 0);
+    log(`↪️  $redirect-rule= (site-wide): ${site.filters} of ${filters.total} joined, for ${sum('sites')} of the ${sum('named')} sites they name — `
+      + `${site.rules - site.withheld} redirects in ${site.files} ruleset files, naming the ${site.hosts} hosts those files block outright, `
+      + `and ${site.withheld} blocks for exceptions: ${(site.bytes / 1e6).toFixed(2)} MB of rules; `
+      + `${filters.skipped} are of a group that is not built or cannot be written, ${site.unshipped} found no blocked host`);
+    log(`   kept clear of the $redirect= stand-ins it would be level with: ${sum('yieldHosts')} hosts left out, `
+      + `${sum('named') - sum('sites')} sites not joined (${sum('siteExceptions')} site-wide exceptions applied), ${sum('shields')} filters written once more a band up; `
+      + `${compared} pairs of a join rule and a stand-in checked in what was written\n`);
+  }
   const joinedRedirectRules = reportUnshippedRedirectRules(redirectRules.candidates);
   log(`↪️  $redirect-rule= (host-anchored): ${joinedRedirectRules.emitted} of ${redirectRules.candidates.length + redirectRules.skipped} emitted, each next to a shipped block that covers it; ${redirectRules.skipped} have no such block, ${joinedRedirectRules.skipped} did not convert\n`);
   for (const { listId, parseSkips, dnrDrops, truncatedCount, capacityOverflow } of skipLogs) {
@@ -3738,6 +5274,7 @@ async function buildFromVendoredLists(stagingDir) {
 
 export {
   parseLine,
+  hostLineOf,
   splitPatternAndOptions,
   estimateRegexNfaCost,
   MAX_REGEX_NFA_COST,
@@ -3748,7 +5285,25 @@ export {
   reportUnmatchedRedirectExceptions,
   resolveRedirectRuleCandidates,
   reportUnshippedRedirectRules,
+  resolveHeaderFilters,
+  HEADER_RULE_ID_START,
+  resolveSiteRedirectRules,
+  joinSiteRedirects,
+  cutIntoFiles,
+  assertSiteJoinsYield,
+  reportSiteRedirectRules,
+  SITE_JOIN_ROOM,
   sliceIntoShards,
+  mergeableHostOf,
+  mergeHostBlocks,
+  conversionOptionsFor,
+  shippedNetworkRules,
+  smartTruncate,
+  blockRuleCovers,
+  describeStaticRuleBudget,
+  serializeRuleset,
+  MAX_HOSTS_PER_MERGED_RULE,
+  SECURITY_LIST_IDS,
   MAX_INLINE_REDIRECT_BYTES,
   RANKED_REDIRECT_STEP,
   buildSourceBundleFallback,

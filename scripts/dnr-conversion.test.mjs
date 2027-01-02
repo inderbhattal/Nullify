@@ -300,8 +300,9 @@ test('semantic modifiers we do not implement drop the whole rule', () => {
     // (§4.2) — off here, so the rule is dropped rather than unconditional.
     '||example.com^$header=via',
     '||example.com^$replace=/a/b/',
-    '||example.com^$permissions=geolocation',
     '||example.com^$strict3p',
+    // (`$permissions=` and `$csp=` are no longer here: they are header
+    // filters now, and never network rules. scripts/header-rules.test.mjs.)
   ];
 
   for (const line of cases) {
@@ -317,8 +318,10 @@ test('an unknown option drops the rule even alongside options we do understand',
   assert.equal(parsed.skip, true);
 });
 
-test('benign no-op options are still ignorable, keeping the rest of the rule', () => {
-  // Ignoring these cannot broaden the rule, so they must not cost us coverage.
+test('an option beside a request type leaves that type\'s rule as it was', () => {
+  // `inline-script` is a type of its own (a header filter, see
+  // scripts/header-rules.test.mjs); the `script` half of the line is the
+  // block it always was.
   assert.deepEqual(
     convert('||ads.example.com^$script,inline-script'),
     block({ urlFilter: '||ads.example.com^', resourceTypes: ['script'] }),
@@ -741,12 +744,18 @@ test('7.7 (didn\'t re-break): an exclusion with no include set is still excluded
   );
 });
 
-test('$csp exceptions are skipped, not converted to a network allow', () => {
-  // $csp is not translated in either direction. Emitting an allow for the
-  // exception form disables all network blocking on the domain.
-  for (const line of ['@@||example.com^$csp', '@@||example.com^$csp=script-src']) {
+test('$csp exceptions are never converted to a network allow', () => {
+  // An allow for the exception form disables all network blocking on the
+  // domain, where the list asked for no injected policy. They are applied by
+  // narrowing the header rules instead (scripts/header-rules.test.mjs); to
+  // the network pipeline they are not filters at all.
+  for (const line of ['@@||example.com^$csp', '@@||example.com^$csp=script-src', '@@||example.com^$inline-script']) {
     const parsed = parseLine(line);
-    assert.equal(parsed.skip, true, `${line} must be skipped`);
+    assert.equal(parsed.type, 'header-exception', line);
+    assert.equal(networkFilterToDNR(parsed), null, `${line} must not convert as a network filter`);
+    const list = parseFilterList(line);
+    assert.deepEqual(list.networkRules, [], line);
+    assert.deepEqual(buildDNRRules(list.networkRules).dnrRules, [], line);
   }
 });
 
@@ -984,10 +993,21 @@ test('redirect-rule= never converts by itself — uBO applies it only when anoth
   assert.deepEqual(networkFilterToDNRRules(anchored), []);
   assert.deepEqual(buildDNRRules([anchored]).dnrRules, [], 'not even when handed straight to the converter');
 
-  // Every other form is still refused where it is parsed.
+  // The site-wide form is handed to the build too, for its own join: the
+  // hosts each ruleset file blocks outright (scripts/redirect-rule-sites.mjs).
+  // By itself it converts to nothing either.
   for (const line of [
     '*$script,redirect-rule=noopjs,domain=site.example',
     '$script,redirect-rule=noopjs,domain=site.example',
+  ]) {
+    const parsed = parseLine(line);
+    assert.equal(parsed.type, 'redirect-rule-site', line);
+    assert.equal(networkFilterToDNR(parsed), null, line);
+    assert.deepEqual(buildDNRRules([parsed]).dnrRules, [], line);
+  }
+
+  // Every other form is still refused where it is parsed.
+  for (const line of [
     '/ads/banner.$image,redirect-rule=1x1.gif',
     '*.svg#$image,redirect-rule=1x1.gif',
   ]) {

@@ -363,7 +363,7 @@ async function main() {
     'Paste tests/fixtures/detectors/user-filters.txt into the blocker\'s own filters first.',
     'Each page load prints its result here. Ctrl+C to stop.',
   ].join('\n'));
-  process.on('SIGINT', () => { running.close().then(() => process.exit(0)); });
+  process.on('SIGINT', () => { void running.close().then(() => process.exit(0)); });
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

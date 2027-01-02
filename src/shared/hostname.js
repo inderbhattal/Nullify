@@ -1,7 +1,12 @@
 /**
  * Hostname normalization helpers used by the allowlist and site-scoped lookups.
+ *
+ * This module imports the public-suffix table (psl.js, 84 KB of source), and a
+ * bundle that imports this module carries the table. What needs no table is in
+ * hostname-core.js.
  */
 import { ancestorDomains, isPublicSuffix } from './psl.js';
+import { hostnameOf, trimDots, uniqueHostnames, withoutWww } from './hostname-core.js';
 
 /**
  * Convert a user-entered hostname or URL-ish string into a canonical hostname.
@@ -13,41 +18,10 @@ import { ancestorDomains, isPublicSuffix } from './psl.js';
  * @returns {string}
  */
 export function normalizeHostname(input, { stripWww = true } = {}) {
-  if (typeof input !== 'string') return '';
-
-  let value = input.trim().toLowerCase();
-  if (!value) return '';
-
-  const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(value)
-    ? value
-    : `${value.startsWith('//') ? 'http:' : 'http://'}${value}`;
-
-  try {
-    const url = new URL(withScheme);
-    value = url.hostname.toLowerCase();
-  } catch {
-    const cutoff = value.search(/[/?#]/);
-    if (cutoff !== -1) value = value.slice(0, cutoff);
-    value = value.replace(/^[^@]*@/, '');
-
-    const colonCount = (value.match(/:/g) || []).length;
-    if (colonCount === 1) {
-      value = value.replace(/:\d+$/, '');
-    }
-  }
-
-  value = value.replace(/^\.+|\.+$/g, '');
-
-  if (stripWww && value.startsWith('www.') && value.includes('.', 4)) {
-    const stripped = value.slice(4);
-    // Don't collapse www.<public-suffix> — e.g. `www.co.uk` must not become
-    // the bare suffix `co.uk`, which would allowlist every site on that TLD.
-    if (!isPublicSuffix(stripped)) {
-      value = stripped;
-    }
-  }
-
-  return value;
+  const value = hostnameOf(input);
+  // Don't collapse www.<public-suffix> — e.g. `www.co.uk` must not become
+  // the bare suffix `co.uk`, which would allowlist every site on that TLD.
+  return stripWww ? withoutWww(value, isPublicSuffix) : value;
 }
 
 /**
@@ -90,17 +64,7 @@ export function isValidAllowlistDomain(domain) {
  * @returns {string[]}
  */
 export function normalizeAllowlist(domains) {
-  const seen = new Set();
-  const normalized = [];
-
-  for (const domain of Array.isArray(domains) ? domains : []) {
-    const value = normalizeHostname(domain);
-    if (!value || seen.has(value)) continue;
-    seen.add(value);
-    normalized.push(value);
-  }
-
-  return normalized;
+  return uniqueHostnames((Array.isArray(domains) ? domains : []).map((domain) => normalizeHostname(domain)));
 }
 
 /**
@@ -123,7 +87,7 @@ export function normalizeAllowlist(domains) {
  * @returns {string[]}
  */
 export function entityKeys(hostname) {
-  const host = String(hostname || '').trim().toLowerCase().replace(/^\.+|\.+$/g, '');
+  const host = trimDots(String(hostname || '').trim().toLowerCase());
   if (!host || host.includes(':') || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) return [];
   const chain = [...ancestorDomains(host)];
   // A TLD the list does not name is still a public suffix (the list's implicit

@@ -37,6 +37,7 @@ import {
 import {
   AD_SCRIPTS,
   BAIT_SCRIPTS,
+  HANDOVER,
   MARKERS,
   STAND_IN_MEDIA,
   TRAP_KEYS,
@@ -54,6 +55,16 @@ import {
   parseExtensionIds,
   probeCrossRealmToString,
   probeGlobals,
+  probeHandoverAnswer,
+  probeWindowReuse,
+  REUSE_FRAME,
+  runPopupReuse,
+  POPUP_PAGE,
+  POPUP_KEY,
+  probeOpenerReach,
+  REACH_WATCHER,
+  REACH_MARKS,
+  probeBaitElements,
   probeHeadScriptRace,
   probeNativeShape,
   probeStackTraces,
@@ -67,6 +78,7 @@ import {
   watchCalls,
 } from './fixtures/detectors/probes.mjs';
 import { REDIRECT_RESOURCE_DIR, redirectResourceFiles, resolveRedirectResource } from '../src/shared/redirect-resources.js';
+import { GREETING, ROLE_BOOT, ROLE_RELAY, ROLE_TABLE } from '../src/shared/scriptlet-channel.js';
 import { loadServiceWorker } from './sw-harness/sw-loader.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -474,7 +486,9 @@ test('the user-filter compiler accepts every suggested line', {
   assert.deepEqual(compiled.droppedLines, [], 'a dropped line is a probe that can never run');
   assert.deepEqual(compiled.scriptletRules.map((rule) => rule.name).sort(), [...TRAP_KEYS].sort());
   for (const rule of compiled.scriptletRules) assert.deepEqual(rule.domains, [FIXTURE_HOSTNAME]);
-  assert.deepEqual(compiled.cosmeticRules.domainSpecific, { [FIXTURE_HOSTNAME]: [`.${MARKERS.userHiddenClass}`] });
+  assert.deepEqual(compiled.cosmeticRules.domainSpecific, {
+    [FIXTURE_HOSTNAME]: [`.${MARKERS.userHiddenClass}`, `.${MARKERS.userProceduralClass}:has-text(procedural bait)`],
+  });
   assert.equal(compiled.dnrRules.length, 1);
   assert.deepEqual(compiled.dnrRules[0].condition.resourceTypes, ['script']);
   assert.ok(compiled.dnrRules[0].condition.urlFilter.endsWith(`/bait/${MARKERS.userBlockedScript}`));
@@ -511,7 +525,7 @@ test('the inline head script is first, self-contained, and names the traps probe
  * Run the page's inline first script in a bare realm with a hand-cranked
  * clock and timer queue, so the test decides when each "trap" appears.
  */
-function runInlineScript({ variant = 'plain' } = {}) {
+function runInlineScript({ variant = 'plain', prepare = null } = {}) {
   const html = read('index.html');
   const source = /<script nonce="__NONCE__">([\s\S]*?)<\/script>/.exec(html)[1];
   const clock = { now: 5 };
@@ -533,6 +547,7 @@ function runInlineScript({ variant = 'plain' } = {}) {
     clearInterval: () => {},
     fetch: (url) => { fetches.push(url); return new Promise(() => {}); },
   });
+  if (prepare) prepare(realm);
   vm.runInContext(source, context);
   return {
     realm, clock, timers, fetches,
@@ -701,12 +716,15 @@ function fakePage({ blocker, brokenClip = null }) {
     getElementById: () => null,
     createElement: makeElement,
     querySelectorAll: () => [],
+    // Nothing on this page listens for a hand-over greeting.
+    dispatchEvent: () => true,
   };
   const suppressed = (fn) => blocker && /__probe(Timer|Interval)Needle/.test(String(fn));
   const win = {
     __detectors: early,
     location: { href: 'http://detectors.localhost:8787/', hostname: 'detectors.localhost' },
     navigator: { userAgent: 'TestBrowser/1.0' },
+    CustomEvent,
     JSON: { parse: JSON.parse, stringify: JSON.stringify },
     Object: { defineProperty: Object.defineProperty },
     Function: { prototype: { toString: Function.prototype.toString } },
@@ -751,9 +769,302 @@ function fakePage({ blocker, brokenClip = null }) {
 
 const EVERY_PROBE = [
   'filters-active', 'head-script-race', 'native-shape', 'cross-realm-tostring', 'timer-id',
-  'new-globals', 'stack-trace-url', 'web-accessible-files', 'bait-elements', 'bait-scripts', 'ad-scripts',
-  'stand-in-url', 'stand-in-media',
+  'new-globals', 'handover-answer', 'window-reuse', 'opener-reach', 'stack-trace-url', 'web-accessible-files', 'bait-elements', 'bait-scripts',
+  'ad-scripts', 'stand-in-url', 'stand-in-media',
 ];
+
+// ---------------------------------------------------------------------------
+// window-reuse: a fact about the browser, asked without any blocker
+// ---------------------------------------------------------------------------
+
+/**
+ * A page that can make frames. `keepsWindow`: the browser hands the loaded
+ * document the Window the initial about:blank had. `loads`: false models a
+ * page policy that refuses the frame.
+ */
+function framePage({ keepsWindow, loads = true }) {
+  const makeWindow = (href) => {
+    const capturing = new Map();
+    return {
+      Array: { prototype: {} },
+      location: { href },
+      CustomEvent: class { constructor(type) { this.type = type; } },
+      addEventListener(type, fn, capture) { if (capture) capturing.set(type, [...(capturing.get(type) || []), fn]); },
+      document: { dispatchEvent(event) { for (const fn of capturing.get(event.type) || []) fn(event); return true; } },
+    };
+  };
+  const frames = [];
+  const doc = {
+    body: {
+      appendChild(frame) {
+        frame.contentWindow = makeWindow('about:blank');
+        frames.push(frame);
+        queueMicrotask(() => {
+          if (!loads) return;
+          const target = 'http://detectors.localhost:8787/' + frame.src;
+          if (keepsWindow) frame.contentWindow.location.href = target;
+          else frame.contentWindow = makeWindow(target);
+          for (const fn of frame.onLoad) fn();
+        });
+      },
+    },
+    createElement: () => ({
+      onLoad: [],
+      removed: false,
+      addEventListener(type, fn) { if (type === 'load') this.onLoad.push(fn); },
+      remove() { this.removed = true; },
+    }),
+  };
+  const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms <= 100 ? ms : 10); });
+  return { ctx: { win: {}, doc, sleep }, frames };
+}
+
+test('window-reuse: a browser that keeps the frame\'s Window is reported, with what survived', async () => {
+  const { ctx, frames } = framePage({ keepsWindow: true });
+  const probe = await probeWindowReuse(ctx);
+  assert.equal(probe.status, 'info', 'a fact about the browser, not a tell');
+  assert.deepEqual(probe.details.kept, { windowProperty: true, intrinsic: true, listener: true });
+  assert.match(probe.summary, /keeps a frame's Window.*windowProperty, intrinsic, listener survived/);
+  assert.ok(frames[0].src.startsWith(REUSE_FRAME + '?probe='), 'a same-origin document of the fixture\'s own');
+  assert.equal(frames[0].removed, true, 'the frame is taken out again');
+});
+
+test('window-reuse: a browser that gives the document a fresh Window is reported as such', async () => {
+  const probe = await probeWindowReuse(framePage({ keepsWindow: false }).ctx);
+  assert.equal(probe.status, 'info');
+  assert.deepEqual(probe.details.kept, { windowProperty: false, intrinsic: false, listener: false });
+  assert.match(probe.summary, /fresh Window/);
+});
+
+test('window-reuse: skipped where the page\'s policy refuses the frame, or there are no frames', async () => {
+  const refused = await probeWindowReuse(framePage({ keepsWindow: true, loads: false }).ctx);
+  assert.equal(refused.status, 'skipped');
+  assert.match(refused.summary, /did not load/);
+
+  const none = await probeWindowReuse(fakePage({ blocker: false }));
+  assert.equal(none.status, 'skipped', 'the stand-in page of this suite has no frames');
+});
+
+// ---------------------------------------------------------------------------
+// window-reuse, the pop-up variant: prepared, disowned, then loaded
+// ---------------------------------------------------------------------------
+
+/**
+ * A window as `window.open('')` hands it to the page that opened it: a handle
+ * that stays the same object while the document behind it changes. A browser
+ * that `keepsWindow` loads the next document into the same Window; another
+ * gives it a fresh one. The loaded document runs popup.html's own script.
+ */
+function fakePopup({ keepsWindow, loads = true, disowns = true }) {
+  const fresh = (opener) => ({ Array: { prototype: {} }, opener, listeners: [], closed: false });
+  let inner = fresh({ location: { href: 'http://detectors.localhost:8787/' } });
+  const navigations = [];
+  const handle = new Proxy({}, {
+    get(_, key) {
+      if (key === 'addEventListener') return (type, fn) => { inner.listeners.push([type, fn]); };
+      if (key === 'close') return () => { inner.closed = true; };
+      if (key === 'navigations') return navigations;
+      if (key === 'isClosed') return inner.closed;
+      return inner[key];
+    },
+    set(_, key, value) {
+      if (key === 'opener') {
+        inner.opener = value === null && disowns ? null : inner.opener;
+        return true;
+      }
+      if (key !== 'location') {
+        inner[key] = value;
+        return true;
+      }
+      navigations.push(String(value));
+      if (!loads) return true;
+      if (!keepsWindow) inner = fresh(inner.opener);
+      // popup.html, as its first script:
+      const report = {
+        windowProperty: inner.__probePopupReuse === 1,
+        intrinsic: inner.Array.prototype.__probePopupReuse === 1,
+        openerNull: inner.opener === null,
+      };
+      for (const [type, fn] of inner.listeners) if (type === 'probe-popup-reuse') fn();
+      inner.__probePopupReport = report;
+      return true;
+    },
+  });
+  return handle;
+}
+const quick = () => Promise.resolve();
+
+test('window-reuse, pop-up: a browser that keeps a disowned pop-up\'s Window is found out', async () => {
+  const popup = fakePopup({ keepsWindow: true });
+  const opened = [];
+  const outcome = await runPopupReuse({ win: { open: (...args) => { opened.push(args); return popup; } }, sleep: quick });
+  assert.deepEqual(outcome, { kept: { windowProperty: true, intrinsic: true, listener: true }, openerNull: true });
+  assert.equal(opened[0][0], '', 'an empty window: its first document is the opener\'s to write to');
+  assert.ok(popup.navigations[0].startsWith(POPUP_PAGE + '?probe='), 'then a same-origin document of the fixture\'s own');
+  assert.equal(popup.isClosed, true, 'the window is closed again');
+});
+
+test('window-reuse, pop-up: a fresh Window, a disown that did not take, a blocked pop-up and a silent one are each told apart', async () => {
+  const fresh = await runPopupReuse({ win: { open: () => fakePopup({ keepsWindow: false }) }, sleep: quick });
+  assert.deepEqual(fresh, { kept: { windowProperty: false, intrinsic: false, listener: false }, openerNull: true });
+
+  const stillOwned = await runPopupReuse({ win: { open: () => fakePopup({ keepsWindow: true, disowns: false }) }, sleep: quick });
+  assert.equal(stillOwned.openerNull, false);
+
+  assert.match((await runPopupReuse({ win: { open: () => null }, sleep: quick })).error, /blocked/);
+  assert.match((await runPopupReuse({ win: { open: () => fakePopup({ keepsWindow: true, loads: false }) }, sleep: quick })).error, /did not load/);
+});
+
+/** The frame variant skipped (this stand-in has no frames), and whatever the click left behind. */
+async function reuseAfterClick(outcome) {
+  const page = fakePage({ blocker: false });
+  const removed = [];
+  page.win.sessionStorage = {
+    getItem: (key) => (key === POPUP_KEY && outcome !== undefined ? JSON.stringify(outcome) : null),
+    removeItem: (key) => { removed.push(key); },
+  };
+  return { probe: await probeWindowReuse(page), removed };
+}
+
+test('window-reuse: the pop-up variant\'s outcome is part of the line, once', async () => {
+  const kept = await reuseAfterClick({ kept: { windowProperty: true, intrinsic: true, listener: false }, openerNull: true });
+  assert.equal(kept.probe.status, 'info', 'a fact about the browser, even where the frame variant could not run');
+  assert.match(kept.probe.summary, /disowned pop-up kept its Window.*windowProperty, intrinsic survived/);
+  assert.match(kept.probe.summary, /opener reads null/);
+  assert.deepEqual(kept.probe.details.popup, { kept: { windowProperty: true, intrinsic: true, listener: false }, openerNull: true });
+  assert.deepEqual(kept.removed, [POPUP_KEY], 'shown for the one load after the click');
+
+  const fresh = await reuseAfterClick({ kept: { windowProperty: false, intrinsic: false, listener: false }, openerNull: true });
+  assert.equal(fresh.probe.status, 'info');
+  assert.match(fresh.probe.summary, /pop-up.*fresh Window/);
+
+  const visible = await reuseAfterClick({ kept: { windowProperty: true, intrinsic: false, listener: false }, openerNull: false });
+  assert.match(visible.probe.summary, /opener can still be read/);
+
+  const failed = await reuseAfterClick({ error: 'the pop-up was blocked: allow it and click again' });
+  assert.equal(failed.probe.status, 'skipped');
+  assert.match(failed.probe.summary, /blocked/);
+
+  const notAsked = await reuseAfterClick(undefined);
+  assert.equal(notAsked.probe.status, 'skipped');
+  assert.match(notAsked.probe.summary, /Prepare a pop-up/);
+  assert.equal(notAsked.probe.details.popup, null);
+});
+
+test('window-reuse, pop-up: the document it loads is served, loads nothing, and shares every name with the page', () => {
+  const popup = read(POPUP_PAGE);
+  assert.deepEqual(resolveRequestPath('/' + POPUP_PAGE), { variant: 'plain', rel: POPUP_PAGE, needsSlash: false });
+  assert.doesNotMatch(popup, /\bfetch\(|XMLHttpRequest|\bimport\b|src=|=>|\bconst\b|\blet\b/, 'plain ES5, and nothing but its own script');
+  const probes = read('probes.mjs');
+  for (const name of ['__probePopupReuse', 'probe-popup-reuse', '__probePopupReport']) {
+    assert.ok(popup.includes(name), `the pop-up document never uses ${name}`);
+    assert.ok(probes.includes(name), `probes.mjs never uses ${name}`);
+  }
+  assert.match(popup, /window\.opener === null/, 'it says whether it was disowned, as its own world sees it');
+  assert.match(read('index.html'), /<button id="prepare-popup" type="button">/);
+  assert.ok(read('main.mjs').includes('runPopupReuse'), 'the button runs the variant');
+});
+
+// ---------------------------------------------------------------------------
+// opener-reach: a window that holds a handle to this one, watching it reload
+// ---------------------------------------------------------------------------
+
+const watchedLoad = (reach, late = undefined) => ({ __detectors: { reach }, __probeReach: late });
+
+test('opener-reach: not asked for, the probe is skipped and says how to ask', () => {
+  for (const win of [{}, { __detectors: {} }, watchedLoad({ watched: false, property: null, heard: false })]) {
+    const result = probeOpenerReach({ win });
+    assert.equal(result.status, 'skipped');
+    assert.match(result.summary, /Watch a reload/);
+  }
+});
+
+test('opener-reach: a watcher that was in the new document before its root element was ahead of document_start', () => {
+  const result = probeOpenerReach({
+    win: watchedLoad({ watched: true, property: { readyState: 'loading', hasRoot: false, polls: 41 }, heard: true }),
+  });
+  assert.equal(result.status, 'info', 'a fact about the browser, not a tell');
+  assert.match(result.summary, /before it had a root element/);
+  assert.match(result.summary, /document_start/);
+  assert.deepEqual(result.details.reached, { property: true, listener: true, beforeRoot: true });
+  assert.doesNotThrow(() => JSON.stringify(result));
+});
+
+test('opener-reach: in after the root element, or not before the first script at all, are told apart', () => {
+  const afterRoot = probeOpenerReach({
+    win: watchedLoad({ watched: true, property: { readyState: 'loading', hasRoot: true, polls: 7 }, heard: false }),
+  });
+  assert.equal(afterRoot.status, 'info');
+  assert.match(afterRoot.summary, /after its root element/);
+  assert.deepEqual(afterRoot.details.reached, { property: true, listener: false, beforeRoot: false });
+
+  const late = probeOpenerReach({
+    win: watchedLoad({ watched: true, property: null, heard: false }, { readyState: 'interactive', hasRoot: true, polls: 90 }),
+  });
+  assert.equal(late.status, 'info');
+  assert.match(late.summary, /did not get into the reloaded document before its first script/);
+  assert.deepEqual(late.details.reached, { property: false, listener: false, beforeRoot: false });
+  assert.equal(late.details.arrivedLater.readyState, 'interactive');
+
+  const never = probeOpenerReach({ win: watchedLoad({ watched: true, property: null, heard: false }) });
+  assert.match(never.summary, /did not get into the reloaded document before its first script/);
+  assert.equal(never.details.arrivedLater, null);
+});
+
+test('opener-reach: the first script records it on a watched reload only, and leaves an ordinary load alone', () => {
+  const plain = runInlineScript();
+  assert.deepEqual(JSON.parse(JSON.stringify(plain.D.reach)), { watched: false, property: null, heard: false });
+  assert.deepEqual([...plain.D.errors], []);
+
+  const removed = [];
+  const watched = runInlineScript({
+    prepare: (realm) => {
+      realm.sessionStorage = {
+        getItem: (key) => (key === 'probe-opener-reach' ? 'watching' : null),
+        removeItem: (key) => { removed.push(key); },
+      };
+      // What the watcher left, before this script:
+      realm.__probeReach = { readyState: 'loading', hasRoot: false, polls: 12 };
+      realm.Event = function Event(type) { this.type = type; };
+      realm.document.dispatchEvent = (event) => {
+        if (event.type === 'probe-opener-reach') realm.__probeReachHeard = true;
+      };
+    },
+  });
+  assert.equal(watched.D.reach.watched, true);
+  assert.equal(watched.D.reach.property.hasRoot, false);
+  assert.equal(watched.D.reach.heard, true, 'the watcher\'s listener heard an event this script dispatched');
+  assert.deepEqual(removed, ['probe-opener-reach'], 'one reload is watched, not the next');
+  assert.deepEqual([...watched.D.errors], []);
+});
+
+test('opener-reach: what the watcher leaves on the window is not counted as a blocker\'s global', async () => {
+  const page = fakePage({ blocker: false });
+  for (const mark of REACH_MARKS) page.win[mark] = true; // written after the first script
+  const result = probeGlobals(page);
+  assert.equal(result.status, 'pass', result.summary);
+});
+
+test('opener-reach: the watcher page is served, reloads its opener and nothing else, and shares every name', () => {
+  const watcher = read(REACH_WATCHER);
+  assert.deepEqual(resolveRequestPath('/' + REACH_WATCHER), { variant: 'plain', rel: REACH_WATCHER, needsSlash: false });
+  assert.match(watcher, /location\.reload\(\)/);
+  assert.doesNotMatch(watcher, /\bfetch\(|XMLHttpRequest|\bimport\b|src=/, 'it loads nothing, and runs nothing but its own script');
+  const inline = /<script nonce="__NONCE__">([\s\S]*?)<\/script>/.exec(read('index.html'))[1];
+  assert.deepEqual([...REACH_MARKS], ['__probeReach', '__probeReachHeard']);
+  for (const name of ['probe-opener-reach', ...REACH_MARKS]) {
+    assert.ok(watcher.includes(name), `the watcher never uses ${name}`);
+    assert.ok(inline.includes(name), `the page's first script never uses ${name}`);
+  }
+  assert.match(read('index.html'), /<button id="watch-reload" type="button">/);
+  assert.ok(read('main.mjs').includes('REACH_WATCHER'), 'the button opens the watcher the probe names');
+});
+
+test('window-reuse: the frame document exists, is served, and runs nothing', () => {
+  const html = fs.readFileSync(new URL('./fixtures/detectors/frame.html', import.meta.url), 'utf8');
+  assert.doesNotMatch(html, /<script/i);
+  assert.deepEqual(resolveRequestPath('/' + REUSE_FRAME), { variant: 'plain', rel: REUSE_FRAME, needsSlash: false });
+});
 
 test('a full run on an untouched page finds nothing to report', async () => {
   const report = await runAll(fakePage({ blocker: false }));
@@ -761,12 +1072,12 @@ test('a full run on an untouched page finds nothing to report', async () => {
   const byId = Object.fromEntries(report.probes.map((probe) => [probe.id, probe]));
 
   assert.equal(report.summary.detected, 0, JSON.stringify(report.probes.filter((p) => p.status === 'detected'), null, 1));
-  for (const id of ['native-shape', 'cross-realm-tostring', 'new-globals', 'web-accessible-files', 'bait-elements', 'bait-scripts', 'ad-scripts', 'stand-in-media']) {
+  for (const id of ['native-shape', 'cross-realm-tostring', 'new-globals', 'handover-answer', 'web-accessible-files', 'bait-elements', 'bait-scripts', 'ad-scripts', 'stand-in-media']) {
     assert.equal(byId[id].status, 'pass', `${id}: ${byId[id].summary}`);
   }
   // Nothing is hooked, so the rule-driven probes have nothing to measure —
   // and this stand-in page's ad scripts call nothing the probe watches.
-  for (const id of ['head-script-race', 'timer-id', 'stack-trace-url', 'stand-in-url']) {
+  for (const id of ['head-script-race', 'timer-id', 'stack-trace-url', 'stand-in-url', 'opener-reach']) {
     assert.equal(byId[id].status, 'skipped', `${id}: ${byId[id].summary}`);
   }
   assert.equal(byId['filters-active'].status, 'info');
@@ -791,6 +1102,7 @@ test('a full run on a page a blocker has worked on reports each tell, by probe',
   assert.equal(byId['timer-id'].status, 'pass', 'its timers still hand back real ids');
   assert.equal(byId['new-globals'].status, 'detected');
   assert.deepEqual(byId['new-globals'].details.addedAfterFirstScript, ['__nullifyBootKey']);
+  assert.equal(byId['handover-answer'].status, 'pass', 'this stand-in blocker has no channel to answer on');
   assert.equal(byId['stack-trace-url'].status, 'pass', 'its errors name nobody');
   assert.equal(byId['web-accessible-files'].status, 'pass');
   assert.equal(byId['bait-elements'].status, 'detected');
@@ -808,7 +1120,11 @@ test('a full run on a page a blocker has worked on reports each tell, by probe',
   assert.deepEqual(byId['stand-in-url'].details.answered, ['adsbygoogle']);
   assert.ok(byId['stand-in-url'].details.callsSeen >= 1);
   assert.equal(byId['stand-in-media'].status, 'pass', byId['stand-in-media'].summary);
-  assert.deepEqual(report.summary, { detected: 7, pass: 5, skipped: 0, info: 1 });
+  // Two skipped: `window-reuse` needs a page that can make frames, and this
+  // stand-in cannot; `opener-reach` runs only when it is asked for.
+  assert.equal(byId['window-reuse'].status, 'skipped');
+  assert.equal(byId['opener-reach'].status, 'skipped');
+  assert.deepEqual(report.summary, { detected: 7, pass: 6, skipped: 2, info: 1 });
 });
 
 test('a stand-in clip that will not play is reported as a clip a player would see fail', async () => {
@@ -1002,6 +1318,68 @@ test('the globals probe reports what arrived after the first script, and what is
   assert.deepEqual(diffNames(['a', 'b', '3', 'c', 'c'], ['a'], ['b']), ['c']);
   assert.equal(looksInjected('__nullifyBootKey'), true);
   assert.equal(looksInjected('requestAnimationFrame'), false);
+});
+
+test('the hand-over probe speaks the protocol the extension speaks', () => {
+  assert.equal(HANDOVER.greeting, GREETING, 'probes.mjs carries its own copy: it is served to a page, not bundled');
+  assert.deepEqual([...HANDOVER.roles].sort(), [ROLE_BOOT, ROLE_RELAY, ROLE_TABLE].sort());
+});
+
+test('the hand-over probe: a cancelled greeting or delivery is an answer, silence is a pass', () => {
+  const sent = [];
+  // A document whose only other listener is `answer`: it may cancel the
+  // event, or dispatch one of its own in reply.
+  const page = (answer) => {
+    const doc = new EventTarget();
+    const send = doc.dispatchEvent.bind(doc);
+    doc.dispatchEvent = (event) => {
+      sent.push(event);
+      const cancelled = answer(event, send) === true;
+      return send(event) && !cancelled;
+    };
+    return { win: { CustomEvent }, doc };
+  };
+
+  const quiet = probeHandoverAnswer(page(() => false));
+  assert.equal(quiet.status, 'pass');
+  assert.deepEqual(quiet.details.rolesTried, ['b', 'r', 't']);
+  assert.equal(sent.length, 6, 'a greeting and a delivery per role');
+  for (const event of sent) assert.equal(event.cancelable, true, 'the answer is read off dispatchEvent\'s return');
+  const greetings = sent.filter((event) => event.type === GREETING);
+  assert.deepEqual(greetings.map((event) => event.detail.slice(0, 2)), ['b:', 'r:', 't:']);
+  for (const event of greetings) assert.match(event.detail, /^[brt]:[0-9a-f]{32}$/, 'well-formed, or a listener would ignore it');
+  const deliveries = sent.filter((event) => event.type !== GREETING);
+  assert.deepEqual(deliveries.map((event) => event.type), greetings.map((event) => event.detail.slice(2)),
+    'each delivery goes to the name its greeting announced');
+  assert.deepEqual(deliveries.map((event) => event.detail), ['[]', '[]', '[]'], 'and asks for nothing to be run');
+
+  // A relay or a table still waiting for its boot answers a boot's greeting
+  // with a greeting of its own: nothing is cancelled, and the page still knows.
+  const greetsBack = probeHandoverAnswer(page((event, send) => {
+    if (event.type === GREETING && event.detail.startsWith('b:')) {
+      send(new CustomEvent(GREETING, { detail: `r:${'ab'.repeat(16)}`, cancelable: true }));
+    }
+    return false;
+  }));
+  assert.equal(greetsBack.status, 'detected');
+  assert.deepEqual(greetsBack.details.answers, ['a greeting sent as "b" was answered with one']);
+
+  // A boot still listening takes one sent as a relay or as a table, then
+  // accepts a delivery on that name.
+  for (const role of ['r', 't']) {
+    let adopted = null;
+    const listeningBoot = probeHandoverAnswer(page((event) => {
+      if (event.type === GREETING && event.detail.startsWith(`${role}:`)) { adopted = event.detail.slice(2); return true; }
+      return event.type === adopted;
+    }));
+    assert.equal(listeningBoot.status, 'detected');
+    assert.deepEqual(listeningBoot.details.answers,
+      [`a greeting sent as "${role}" was taken`, `a delivery on the name sent as "${role}" was taken`]);
+  }
+
+  assert.equal(probeHandoverAnswer({ win: {}, doc: {} }).status, 'skipped');
+  // A page that can dispatch but not listen still reads the cancellations.
+  assert.equal(probeHandoverAnswer({ win: { CustomEvent }, doc: { dispatchEvent: () => false } }).status, 'detected');
 });
 
 test('extension ids are recovered from stack traces and from ?ext=', () => {
@@ -1284,6 +1662,10 @@ test('pasted into My Filters, the lines reach the fixture page and no other', {
   assert.equal(init.error, undefined);
   assert.equal(init.isAllowed, false);
   assert.ok(init.cssText.includes(`.${MARKERS.userHiddenClass}`), 'the cosmetic line reaches the page');
+  // The procedural line reaches it as a rule for the engine, not as CSS.
+  const procedural = `.${MARKERS.userProceduralClass}:has-text(procedural bait)`;
+  assert.deepEqual(init.cosmeticRules.domainSpecific.map((rule) => rule.selector), [procedural]);
+  assert.equal(init.cssText.includes(MARKERS.userProceduralClass), false);
 
   const userRules = [...chrome.declarativeNetRequest._dynamic.values()]
     .filter((rule) => String(rule.condition?.urlFilter || '').includes(MARKERS.userBlockedScript));
@@ -1291,4 +1673,67 @@ test('pasted into My Filters, the lines reach the fixture page and no other', {
   assert.equal(userRules[0].action.type, 'block');
 
   hooks.cancelPendingStatsPersistForTest();
+});
+
+// ---------------------------------------------------------------------------
+// The bait probe: how an element was hidden
+// ---------------------------------------------------------------------------
+
+test('bait-elements tells an inline style from an attribute the page did not set', async () => {
+  // A blocker that hides by hand has two ways that a page can read. The probe
+  // reports which one it met, on the element only a procedural filter hides.
+  async function run(hideProcedural) {
+    const made = [];
+    const doc = {
+      getElementById: () => null,
+      body: { appendChild: (el) => { el.isConnected = true; made.push(el); } },
+      createElement: (tag) => {
+        const attributes = new Map();
+        return {
+          tagName: tag.toUpperCase(),
+          className: '',
+          id: '',
+          textContent: '',
+          isConnected: false,
+          offsetHeight: 250,
+          offsetParent: {},
+          attributes,
+          getAttribute: (name) => attributes.get(name) ?? null,
+          getAttributeNames: () => ['class', ...attributes.keys()],
+        };
+      },
+      querySelectorAll: () => [],
+    };
+    const hiddenBy = (el, name) => el.attributes.has(name);
+    const win = {
+      getComputedStyle: (el) => ({
+        display: hiddenBy(el, 'style') || hiddenBy(el, 'k4x9q2m7ab') ? 'none' : 'block',
+        visibility: 'visible',
+      }),
+    };
+    const sleep = async () => {
+      const target = made.find((el) => el.className.includes(MARKERS.userProceduralClass));
+      assert.ok(target, 'the probe makes an element for the procedural filter');
+      assert.match(target.textContent, /procedural bait/, 'with the text the filter line looks for');
+      hideProcedural(target);
+    };
+    return probeBaitElements({ win, doc, sleep });
+  }
+
+  const inline = await run((el) => el.attributes.set('style', 'display: none !important;'));
+  assert.equal(inline.status, 'detected');
+  assert.deepEqual(inline.details.hiddenByInlineStyle, ['user-procedural-rule']);
+  assert.deepEqual(inline.details.hiddenByAttribute, []);
+  assert.equal(inline.details.userProceduralRuleActive, true);
+
+  const byAttribute = await run((el) => el.attributes.set('k4x9q2m7ab', ''));
+  assert.equal(byAttribute.status, 'detected', 'an attribute is readable too, and is reported');
+  assert.deepEqual(byAttribute.details.hiddenByInlineStyle, []);
+  assert.deepEqual(byAttribute.details.hiddenByAttribute, ['user-procedural-rule']);
+  assert.deepEqual(byAttribute.details.elements['user-procedural-rule'].addedAttributes, ['k4x9q2m7ab']);
+  assert.match(byAttribute.summary, /attribute the page did not set on user-procedural-rule \(k4x9q2m7ab\)/);
+
+  const untouched = await run(() => {});
+  assert.equal(untouched.status, 'pass');
+  assert.equal(untouched.details.userProceduralRuleActive, false);
 });

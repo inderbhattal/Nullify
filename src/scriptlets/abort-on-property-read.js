@@ -33,6 +33,7 @@ export function abortOnPropertyRead(prop) {
       const originalDescriptor = Object.getOwnPropertyDescriptor(obj, p);
 
       Object.defineProperty(obj, p, {
+        __proto__: null,
         configurable: true,
         enumerable: true,
         get() {
@@ -44,6 +45,7 @@ export function abortOnPropertyRead(prop) {
           // data descriptor with no setter, and dropping the page's assignment
           // on that shape broke the page without ever arming the abort.
           Object.defineProperty(obj, p, {
+            __proto__: null,
             configurable: true,
             writable: true,
             value,
@@ -68,6 +70,7 @@ export function abortOnPropertyRead(prop) {
   armedGetters.add(abortGetter);
 
   Object.defineProperty(obj, lastProp, {
+    __proto__: null,
     configurable: true,
     enumerable: descriptor?.enumerable ?? true,
     get: abortGetter,

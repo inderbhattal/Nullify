@@ -1,4 +1,6 @@
-import { functionToString, getExtraArgs, patternToRegex, proxyApply } from './shared-utils.js';
+import {
+  argAt, functionToString, getExtraArgs, patternToRegex, proxyApply,
+} from './shared-utils.js';
 
 /**
  * prevent-add-event-listener.js — Block addEventListener calls whose event
@@ -52,8 +54,8 @@ export function preventAddEventListener(type = '', pattern = '', ...args) {
     let t = '';
     let h = '';
     try {
-      t = String(callArgs[0]);
-      const listener = callArgs[1];
+      t = String(argAt(callArgs, 0));
+      const listener = argAt(callArgs, 1);
       if (typeof listener === 'function') {
         h = functionToString(listener);
       } else if (typeof listener === 'object' && listener !== null) {

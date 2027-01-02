@@ -55,7 +55,10 @@ const CONFIG = {
   BLOOM_FILL_THRESHOLD: 0.5,        // Rebuild bloom filter when fill ratio exceeds this
   BLOOM_BITS_PER_ITEM: 10,          // Bits per item for ~1% false positive rate
   DOMAIN_RULES_CACHE_MAX: 100,      // Max entries in LRU domain rules cache
-  PAGE_BUNDLE_DB_MAX: 250,          // Max page bundles in IndexedDB
+  PAGE_BUNDLE_DB_MAX: 250,          // Page bundles kept in IndexedDB by a pruning pass
+  PAGE_BUNDLE_DB_PRUNE_BATCH: 50,   // How far past that the store may run before a pass is started
+  EARLY_CSS_REPLY_WAIT_MS: 250,     // How long a page reply waits for the early sheet's insertCSS to be answered
+  STATS_QUIET_INTERVAL_MS: 250,     // `quietStats`: one badge update per tab and one session copy of the counters per this long
   FILTER_UPDATE_INTERVAL_MINUTES: 1440,  // 24 hours — also the ceiling for a list's declared Expires
   FILTER_EXPIRES_FLOOR_MINUTES: 120,     // §4.5 (A2a) — floor for a list's declared Expires
   ACTIVE_INDEX_REBUILD_STALL_MS: 120_000, // §5.4 — release a rebuild that never settles
@@ -66,18 +69,20 @@ import {
   getStorageBulk,
   getStorageBulkOrEmpty,
   getStorageOrDefault,
-  setStorage,
+  setStorage as writeStorage,
   StorageKeys,
   StorageReadError,
 } from '../shared/storage.js';
 import {RulesDB} from '../shared/db.js';
-import {BloomFilter} from '../shared/bloom.js';
+import {BloomFilter, BLOOM_MIN_BITS} from '../shared/bloom.js';
 import {fetchAndExpand, parseFilterList, parseExpiresHeader, COSMETIC_SCOPE_OPTIONS} from '../shared/filter-parser.js';
 import {
   entityKeys, isValidAllowlistDomain, normalizeAllowlist, normalizeHostname, scopeCoversHostname,
 } from '../shared/hostname.js';
-import { ancestorDomains, isPublicSuffix } from '../shared/psl.js';
+import { ancestorDomains, isPublicSuffix, lookupDomains } from '../shared/psl.js';
+import { answerSuffixQuestion } from '../shared/suffix-answers.js';
 import { encodeBinaryRules } from '../shared/rule-transport.js';
+import { isSelfContainedSelector } from '../shared/css-self-contained.js';
 import { applyScriptletExceptions } from '../shared/filter-syntax.js';
 import {
   PROC_OPS,
@@ -86,6 +91,13 @@ import {
   NATIVE_FUNCTIONAL_PSEUDO_CLASSES,
 } from '../shared/proc-ops.js';
 import { createYouTubeShieldSync } from './youtube-shield-sync.js';
+import { createScriptletRegistration } from './scriptlet-registration.js';
+import { compileScriptletTables } from './scriptlet-tables.js';
+import { splitStyleRules } from './style-rules.js';
+import {
+  EARLY_RUN_MAX_CHARS, EARLY_RUN_MAX_ENTRIES, encodeScriptletSpec, encodeScriptletSpecs,
+} from '../shared/scriptlet-channel.js';
+import { KNOWN_SCRIPTLET_NAMES } from '../shared/scriptlet-names.js';
 import { buildPersonas, detectChromeMajor } from '../shared/personas.js';
 import {
   COSMETIC_SELECTOR_DENYLIST,
@@ -98,7 +110,6 @@ import init, {
   BloomFilter as WasmBloom,
   KeywordMatcher,
   AllowlistMatcher,
-  UrlSanitizer,
   compile_active_filter_index,
   build_allowlist_rules,
   build_css_from_selectors,
@@ -209,7 +220,6 @@ let wasmReadyPromise = null;  // Promise that resolves when WASM is ready
 let trackerMatcher = null;
 // Stateful WASM objects — built once, never rebuilt unless data changes.
 let allowlistMatcher = null;  // AllowlistMatcher: O(1) allowlist checks
-let urlSanitizer = null;      // UrlSanitizer: AC built once for tracking-param stripping
 
 const trackerKeywordsCsv = [
   'telemetry', 'analytics', 'tracking', 'pixel', 'beacon', 'metrics',
@@ -219,6 +229,178 @@ const trackerKeywordsCsv = [
 
 // ---- Memory Cache (High Performance) ----
 let cachedSettings = null;
+
+// ── The worker's own copy of three storage keys ──────────────────────────
+// GET_INIT_DATA read `settings` and the user's scriptlet rules from
+// chrome.storage.local for every frame of every page, and the user's cosmetic
+// rules for every first visit: storage round-trips each reply waited for, to
+// fetch values nothing but this worker writes. `storedOrDefault` answers from
+// the copy kept here instead.
+//
+// A copy is right for as long as every write replaces it, and that is not left
+// to each call site: `setStorage` below is the only way this file writes
+// storage, and no other file writes it at all
+// (tests/sw-harness/sw-stored-copies.test.mjs fails when that stops being
+// true). There is deliberately no `chrome.storage.onChanged` listener doing
+// this job: it would be handed the old and the new value of every write the
+// worker makes, the per-page statistics and the 200 KB filter among them.
+const MEMORY_BACKED_KEYS = new Set([
+  StorageKeys.SETTINGS,
+  StorageKeys.USER_SCRIPTLET_RULES,
+  StorageKeys.USER_COSMETIC_RULES,
+]);
+// key -> the value as storage holds it (null when the key is not stored). A
+// key that is missing here is one the worker does not know the value of.
+const storedCopies = new Map();
+
+/**
+ * Write one key to chrome.storage.local, and replace the worker's copy of it.
+ * Every storage write in this file goes through here.
+ *
+ * The copy is taken before the write goes out and put in place once it has
+ * landed. Taken before, because storage takes the value when it is handed
+ * over: a caller that changes its object while the write is out changes
+ * neither. Put in place after, because a write that is refused (quota) leaves
+ * storage as it was, and then the copy as well.
+ */
+function setStorage(key, value) {
+  // The filter the start read is not the stored one any more.
+  if (key === StorageKeys.BLOOM_FILTER) bloomReadAtStart = null;
+  // A key without a copy goes straight to the writer: the writer's own
+  // promise, settled when it always was. An async function around every write
+  // puts one more step between each write and whatever its caller does next,
+  // and that is enough to swap two Chrome calls whose order is pinned.
+  if (!MEMORY_BACKED_KEYS.has(key)) return writeStorage(key, value);
+  return writeAndKeepCopy(key, value);
+}
+
+async function writeAndKeepCopy(key, value) {
+  const copy = storableCopy(value);
+  await writeStorage(key, value);
+  if (copy) storedCopies.set(key, copy.value);
+  else storedCopies.delete(key);
+}
+
+/**
+ * What storage will hold for `value`, as `{ value }`: what a read would
+ * return, not the caller's object. Null when that cannot be said here, which
+ * is `undefined` (storage does not write it at all) and anything JSON cannot
+ * carry. The worker then has no copy, and asks storage.
+ */
+function storableCopy(value) {
+  try {
+    return { value: JSON.parse(JSON.stringify(value)) };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Take a value that a storage read returned for a copy the worker does not
+ * have yet. A copy it has is never replaced by a read: the worker is the only
+ * writer, so its copy is the latest write, and a read can be answered after a
+ * write that was made later than it.
+ */
+function noteStoredValueRead(key, value) {
+  if (MEMORY_BACKED_KEYS.has(key) && !storedCopies.has(key)) storedCopies.set(key, value ?? null);
+}
+
+/**
+ * `getStorageOrDefault(key, fallback)` for a key in MEMORY_BACKED_KEYS,
+ * answered from the worker's copy.
+ *
+ * Without a copy (the start-up read failed, or a caller got here before it was
+ * answered) storage is asked, as it always was. That read is lenient for the
+ * caller, which gets `fallback` when it fails, and strict for the copy: only a
+ * value storage actually returned is kept, so a failed read is asked again.
+ *
+ * What is returned is the copy itself. Callers read it; none may change it.
+ */
+async function storedOrDefault(key, fallback = null) {
+  if (storedCopies.has(key)) return storedCopies.get(key) ?? fallback;
+  try {
+    noteStoredValueRead(key, await getStorage(key));
+  } catch (err) {
+    if (err instanceof StorageReadError) return fallback;
+    throw err;
+  }
+  return storedCopies.get(key) ?? fallback;
+}
+
+/**
+ * `getStorage(key)` for a key in MEMORY_BACKED_KEYS: the worker's copy when it
+ * has one, and a strict read when it does not, which throws StorageReadError
+ * as `getStorage` does. For the callers that must tell "not stored" from "not
+ * read" because they write on the strength of the answer. A copy only ever
+ * comes from a read that succeeded or a write that landed, so it can stand in
+ * for one.
+ */
+async function storedStrict(key) {
+  if (storedCopies.has(key)) return storedCopies.get(key);
+  const value = await getStorage(key);
+  noteStoredValueRead(key, value);
+  return storedCopies.has(key) ? storedCopies.get(key) : value;
+}
+
+// ── Readings a start takes once ────────────────────────────────────────────
+// A worker start used to read the stored filter twice (once only to see
+// whether there is one: 120 KB each time) and the dynamic rules twice. The
+// first reader now leaves what it read for the second, under two conditions
+// that keep this from ever serving something stale: every write of the key
+// (or of the rules) drops the reading, and the start drops whatever is left
+// when it is done, so nothing is held for the life of the worker.
+
+// A reading is also not kept when a write was issued while the read was out:
+// the answer is then from before the write, and would arrive after the write
+// had already dropped whatever was there to drop.
+
+// The stored filter as stage 1 found it, for `loadBloomFilter` in stage 2:
+// `{ data }`. Only a filter that was found is left here: "nothing stored" and
+// "the read failed" look the same to the lenient read, and then stage 2 asks
+// again. While stage 1's read is out this holds a mark, `{ out: true }`; a
+// write of the filter clears it like any reading (`setStorage`), and the
+// answer is kept only if the mark is still there.
+let bloomReadAtStart = null;
+// The dynamic rules as the start's allowlist check read them, for the privacy
+// rules' comparison that follows. `{ rules }`.
+let dynamicRulesReadAtStart = null;
+// Counts `updateDynamicRules` calls, so a reading that was out while one was
+// issued is never kept.
+let dynamicRuleWrites = 0;
+// `updateDynamicRules` calls that Chrome has not answered yet. A reading asked
+// for while one is out is not kept either: nothing in Chrome's documentation
+// says that a read is answered after every write issued before it, so the
+// worker does not rely on it. If Chrome does answer out of that order, the
+// reading is simply not handed on, and the comparison reads for itself as it
+// always did.
+let dynamicRuleWritesOut = 0;
+// True until the start's background setup has settled: later reads are not
+// kept for anyone.
+let startReadingsWanted = true;
+
+/**
+ * Every write of dynamic rules in this file goes through here, and no other
+ * file writes them (tests/sw-harness/sw-start-readings.test.mjs fails when
+ * that stops being true): a reading taken before a write is dropped by it.
+ * Not `async`: the caller gets Chrome's own promise, issued in the same turn.
+ */
+function updateDynamicRules(options) {
+  dynamicRuleWrites++;
+  dynamicRulesReadAtStart = null;
+  dynamicRuleWritesOut++;
+  const answered = () => { dynamicRuleWritesOut--; };
+  let sent;
+  try {
+    sent = chrome.declarativeNetRequest.updateDynamicRules(options);
+  } catch (err) {
+    answered();
+    throw err;
+  }
+  // Counted back in on the side: what the caller gets is Chrome's promise.
+  Promise.resolve(sent).then(answered, answered);
+  return sent;
+}
+
 let cachedAllowlist = new Set();
 let cachedGenericCss = null;
 let cachedGenericProceduralRules = [];
@@ -255,6 +437,211 @@ function getYouTubeShieldSync() {
 }
 async function syncYouTubeShieldRegistration() {
   return getYouTubeShieldSync().syncRegistration();
+}
+
+// `docStartScriptlets` — the scriptlet boot and its relay as registered
+// content scripts (./scriptlet-registration.js). Lazy for the same reason as
+// the shield sync above. The three-way state is what keeps a user who never
+// stored the flag at exactly the Chrome calls they had before it existed:
+// 'unset' syncs are no-ops, and only a stored `false` goes looking for a
+// registration an earlier flag-on life may have left.
+let _scriptletRegistration = null;
+// What may be registered, as stored under DOC_START_REGISTERED and read with
+// the rest of the memory cache. `docStartRecordKnown` is false until that read
+// has succeeded once in this worker life: a failed read is "not known", which
+// is not the same as "nothing registered".
+let cachedDocStartRecord = null;
+let docStartRecordKnown = false;
+// Set as soon as a frame may hold a live boot, and never cleared in a worker
+// life: documents that loaded before a clean-up keep their boot.
+let docStartHandsOverThisLife = false;
+
+/**
+ * `docStartScriptlets` — which way does a top-level document get its
+ * scriptlets? (A frame is always injected: see GET_INIT_DATA.)
+ *
+ * true: in the GET_INIT_DATA reply, for the registered boot to run, with
+ * SCRIPTLETS_UNDELIVERED as the fallback. false: the worker injects them
+ * before it replies, as it always has.
+ *
+ * The invariant this guards: the worker injects into a frame only when no boot
+ * can have run a table there, because the injection has a double-execution
+ * guard of its own and would run those specs a second time. So the answer
+ * follows what is (or was, in this worker life) registered, not the flag
+ * alone: a flag switched off, or whose key was removed, leaves the pair in
+ * place until the clean-up has run, and pages loaded before that keep it.
+ * When neither the flags nor the record could be read, Chrome is asked.
+ */
+async function docStartHandsOver() {
+  if (docStartHandsOverThisLife) return true;
+  if (isFeatureEnabled('docStartScriptlets') || cachedDocStartRecord?.pair) {
+    docStartHandsOverThisLife = true;
+    return true;
+  }
+  if (docStartRecordKnown) return false; // read, and nothing of ours is registered
+  const registered = await getScriptletRegistration().pairRegistered();
+  if (registered === false) return false;
+  docStartHandsOverThisLife = true; // registered, or Chrome would not say
+  return true;
+}
+
+/**
+ * The id of the document a message came from, for an injection that must
+ * reach that document and no other. Chrome has given every sender one since
+ * 106; without one (nothing the floor of 130 produces) the injection names
+ * the frame, as before.
+ */
+function senderDocumentId(sender) {
+  return typeof sender?.documentId === 'string' && sender.documentId !== '' ? sender.documentId : null;
+}
+
+function docStartFlagState() {
+  if (isFeatureEnabled('docStartScriptlets')) return 'on';
+  return hasStoredFeatureFlag('docStartScriptlets') ? 'off' : 'unset';
+}
+function getScriptletRegistration() {
+  if (_scriptletRegistration) return _scriptletRegistration;
+  _scriptletRegistration = createScriptletRegistration({
+    chrome,
+    runtimeAssetPath,
+    getAllowlist: () => cachedAllowlist,
+    getFlagState: docStartFlagState,
+    reportError: (err) => reportError('scriptlet:registration', err),
+    // The shield's hosts keep the late path in this release: there a table's
+    // scriptlets and the shield would both hook `JSON.parse` and `fetch` at
+    // document_start, in an order Chrome does not promise.
+    shieldMatches: YOUTUBE_SHIELD_TARGETS.map((target) => target.pattern),
+    loadTables: loadScriptletTables,
+    store: {
+      get: () => (docStartRecordKnown ? cachedDocStartRecord : undefined),
+      // On demand, for a caller that runs before the memory cache is read (the
+      // index rebuild in the first stage of start-up does). A failed read
+      // leaves the record not known, and nothing is then written over it.
+      load: async () => {
+        if (docStartRecordKnown) return cachedDocStartRecord;
+        let stored;
+        try {
+          stored = await getStorage(StorageKeys.DOC_START_REGISTERED);
+        } catch (err) {
+          reportError('scriptlet:record', err);
+          return undefined;
+        }
+        if (!docStartRecordKnown) {
+          cachedDocStartRecord = stored ?? null;
+          docStartRecordKnown = true;
+          if (cachedDocStartRecord?.pair) docStartHandsOverThisLife = true;
+        }
+        return cachedDocStartRecord;
+      },
+      set: async (next) => {
+        await setStorage(StorageKeys.DOC_START_REGISTERED, next);
+        cachedDocStartRecord = next;
+        docStartRecordKnown = true;
+        if (next?.pair) docStartHandsOverThisLife = true;
+      },
+    },
+  });
+  return _scriptletRegistration;
+}
+async function syncScriptletRegistration() {
+  return getScriptletRegistration().sync();
+}
+
+/**
+ * The scriptlet tables, compiled from the rules as they are now: the active
+ * index, read back from IndexedDB so a table can never hold what a lookup
+ * would not find, and the user's own rules. Reached only with the flag on and
+ * `chrome.userScripts` answering.
+ */
+async function loadScriptletTables({ userOnly }) {
+  const userRules = await getStorageOrDefault(StorageKeys.USER_SCRIPTLET_RULES, []);
+  if (userOnly) {
+    const { shards, stats } = compileScriptletTables({ userRules, mayRun: mayRunScriptlet });
+    noteScriptletTableBound(stats, true);
+    return shards;
+  }
+  const listRules = await db.getAllScriptletRules();
+  // The scopes of the lists' cosmetic rules: hosts the lists name, under which
+  // an entity-scoped scriptlet (`name.*`) can be entered as well. Keys only,
+  // from the store the same rebuild wrote.
+  //
+  // A read that fails is not fatal: the tables are compiled without those
+  // hosts, and stamped current like any others. Fewer hosts get an entity
+  // rule early until the rules next change, the reply still brings it, and
+  // the failure is in the error report.
+  //
+  // A read that never answers is another matter, and this one is no different
+  // from the rules read above it: neither has a timeout, so the table chain
+  // waits for the rest of this worker's life. Nothing else waits on that
+  // chain but GET_SCRIPTLET_PATH_STATUS, which then does not answer either;
+  // the options page shows its line only once it has one. It ought to say
+  // that it does not know yet. It does not: the line has no such state today.
+  const knownHosts = await db.getAllCosmeticHostnames().catch((err) => {
+    reportError('scriptlet:tableHosts', err);
+    return [];
+  });
+  const { shards, stats } = compileScriptletTables({ listRules, userRules, knownHosts, mayRun: mayRunScriptlet });
+  noteScriptletTableBound(stats, false);
+  return shards;
+}
+
+// What the last compile of each kind of table left to the late path at the
+// compiler's bound (`MAX_ENTITY_WORK` in scriptlet-tables.js), in this worker
+// life: null until that kind has been compiled. The lists' tables and the
+// user's are counted apart there, and the user's is often compiled alone.
+const scriptletTableBound = { lists: null, user: null };
+
+/**
+ * Keep what a compile counted at its bound, for GET_SCRIPTLET_PATH_STATUS, and
+ * leave an entry in the error report when it met the bound: the rules it left
+ * out still run, by the late path, but later than the user may think.
+ */
+function noteScriptletTableBound(stats, userOnly) {
+  const user = stats.userCapped;
+  const lists = stats.entityCapped + stats.exclusionCapped - user;
+  scriptletTableBound.user = user;
+  if (!userOnly) scriptletTableBound.lists = lists;
+  const met = userOnly ? user : lists + user;
+  if (met > 0) {
+    reportError('scriptlet:tableBound', new Error(
+      `The scriptlet-table compile met its bound: ${met} ${userOnly ? 'of the user\'s ' : ''}entries were left to the late path`));
+  }
+}
+/**
+ * Is anything registered, built from the rules as they are, and are its
+ * exclusions current? One small read when nothing changed; a compile of every
+ * rule and sixty registrations on a first flag-on start. So no caller waits
+ * for it: every call site starts it with `void`.
+ */
+function syncScriptletTables() {
+  return getScriptletRegistration().syncTables();
+}
+/**
+ * The rules changed. What the caller waits for is one small write, and only
+ * when tables are registered: the record's token moves, which says that they
+ * were built from other rules than these. So this sits inside the index
+ * rebuild's dirty window and the user-filter apply, before the markers that
+ * certify them are written: if that write fails this rejects, and the marker
+ * stays unwritten. With the flag never stored it makes no call at all.
+ *
+ * The compile is started here and waited for by nobody: the tables are an
+ * accelerator, and until they are rebuilt every frame is still served through
+ * the pair or the fallback. A worker stopped before it finishes finds at its
+ * next start that the stamp's token is not the record's, and compiles then.
+ * It is not started before the memory cache has been read: the tables'
+ * exclusions come from the allowlist in it, and that read starts a sync of its
+ * own when it is done.
+ */
+async function rebuildScriptletTables(options) {
+  const registration = getScriptletRegistration();
+  try {
+    await registration.noteRulesChanged(options);
+  } finally {
+    // Also after a note that failed: the sync tries the same write again, so
+    // this worker life can still make the change good. `void`: the dropped
+    // promise is meant, and failures are reported by the module.
+    if (allowlistCacheTrusted) void registration.syncTables();
+  }
 }
 
 function setCachedDomainRules(hostname, bundle) {
@@ -304,8 +691,47 @@ const FEATURE_DEFAULTS = Object.freeze({
   privacyRulesDiff: true, // §5.2 — A2c: write only the privacy rules that changed
   singleCssInjection: true, // §5.11 — A2f: report the early CSS so the content script can skip its copy
   shieldNoReinject: true, // §5.18 — F2/A2g: do not re-inject an unchanged shield registration
+  // Release 3 — scriptlets reach a page through a registered document_start
+  // boot and the GET_INIT_DATA reply, not through executeScript. OFF for the
+  // release that introduces it.
+  docStartScriptlets: false,
+  // Item 13 — scriptlets added after the YouTube shield was last tuned are not
+  // dispatched on the shield's hosts until this is on (SHIELD_HELD_SCRIPTLETS).
+  shieldHostNewScriptlets: false,
+  // A matched request no longer costs four Chrome calls: the badge, the
+  // session copy of the counters and the logger broadcast are paced (see
+  // "Statistics without a call per request"). OFF for the release that
+  // introduces it.
+  quietStats: false,
+  // The three browser privacy controls are written when what they should be
+  // differs from what this browser session's workers last got Chrome to
+  // accept, not on every worker start (`applyBrowserControlsOnChange`). OFF
+  // for the release that introduces it.
+  privacyApplyOnChange: false,
+  // The user's network rules are replaced by one `updateDynamicRules` call,
+  // which Chrome applies whole or not at all, in place of a removal followed
+  // by an add for every fifty rules (`_applyUserFiltersNow`). OFF for the
+  // release that introduces it.
+  userFiltersOneUpdate: false,
+  // A scriptlet injection names the document that asked for it, not the frame
+  // that document was in (`injectionTarget`). OFF for the release that
+  // introduces it.
+  injectByDocument: false,
+  // Cosmetic stealth, part 1 — a rule that is a plain selector with a
+  // trailing `:style(…)` is written into the page's user-origin sheet, and
+  // the procedural engine no longer applies it as inline styles
+  // (./style-rules.js). OFF for the release that introduces it.
+  declarativeStyleRules: false,
+  // Cosmetic stealth, part 2 — the procedural engine hides an element by
+  // setting an attribute whose name is drawn per document, and the rule that
+  // answers to it rides in the user-origin sheet (`injectEarlyCss`), instead
+  // of writing an inline style. OFF for the release that introduces it.
+  attributeHides: false,
 });
 let cachedFeatureFlags = { ...FEATURE_DEFAULTS };
+// The stored object as read, before defaults are applied: the only place that
+// tells "never set" from "set to its default".
+let cachedStoredFeatureFlags = null;
 let _featureFlagsPromise = null;
 
 /** Same rule as storage.js `getFeatureFlag`: only a stored boolean overrides a default. */
@@ -323,10 +749,18 @@ function isFeatureEnabled(name) {
   return cachedFeatureFlags[name] === true;
 }
 
+/** Has the user (or a release checklist) stored a value for this flag at all? */
+function hasStoredFeatureFlag(name) {
+  return typeof cachedStoredFeatureFlags?.[name] === 'boolean';
+}
+
 function ensureFeatureFlagsLoaded() {
   if (!_featureFlagsPromise) {
     _featureFlagsPromise = getStorageOrDefault(StorageKeys.FEATURE_FLAGS, null)
-      .then((stored) => { cachedFeatureFlags = normalizeFeatureFlags(stored); })
+      .then((stored) => {
+        cachedFeatureFlags = normalizeFeatureFlags(stored);
+        cachedStoredFeatureFlags = stored;
+      })
       .catch((err) => {
         _featureFlagsPromise = null;
         throw err;
@@ -579,15 +1013,34 @@ function hashString(input) {
   return `rv${RULE_DATA_SCHEMA_VERSION}-${(hash >>> 0).toString(16)}`;
 }
 
+/**
+ * The version of the rule data this build carries: the schema number, the
+ * built-in source, the selector denylist and the packaged filter sources.
+ * `ensureRuleDataReady` compares it with the stored stamp on every worker
+ * start, before the worker can answer a page.
+ *
+ * The packaged sources enter it as their digest, the SHA-256 of
+ * rules/filter-sources.json, and as nothing else. The rules build writes that
+ * digest beside the file, and reading it is what a start normally costs:
+ * fetching, parsing, re-serialising and hashing the sources themselves (7 MB
+ * in a release) took 40 ms of a 43 ms start. When the record cannot be read
+ * the worker takes the digest from the sources' bytes, which is the same
+ * value by construction. So one package has one version however its digest
+ * was come by: a record whose read failed once is not an update, and neither
+ * is a package built without one.
+ *
+ * Rejects when the sources cannot be read either. There is then no version,
+ * and a start without one changes nothing (`runRuleDataReadyPass`).
+ */
 async function computeBundledRuleDataVersion() {
   if (!bundledRuleDataVersionPromise) {
     bundledRuleDataVersionPromise = (async () => {
-      const packaged = await loadPackagedFilterSources();
+      const packagedDigest = (await loadPackagedSourcesDigest()) ?? (await digestPackagedSources());
       return hashString(JSON.stringify({
         schema: RULE_DATA_SCHEMA_VERSION,
         core: CORE_FILTER_SOURCE,
         cosmeticSelectorDenylist: COSMETIC_SELECTOR_DENYLIST,
-        packaged: packaged || {},
+        packagedDigest,
       }));
     })().catch((err) => {
       bundledRuleDataVersionPromise = null;
@@ -999,7 +1452,40 @@ function isSafeCssSelector(selector) {
     !trimmed.includes(';') &&
     !isProceduralSelector(trimmed) &&
     hasBalancedSelectorDelimiters(trimmed) &&
-    !hasInvalidUniversalUsage(trimmed);
+    !hasInvalidUniversalUsage(trimmed) &&
+    // Whatever the checks above let through, what is written into a sheet
+    // must end where it says it ends (see `writableSelectors`).
+    isSelfContainedSelector(trimmed);
+}
+
+/**
+ * The selectors of `list` that may be handed to a CSS builder: every
+ * procedural one (those go to the engine, not into a sheet), and every plain
+ * one that is self-contained as a rule's selector
+ * (src/shared/css-self-contained.js).
+ *
+ * The builders join up to 150 selectors into one rule and the rules into one
+ * sheet, and their own gate, here and in the Rust core, balanced brackets and
+ * quotes without reading the text as a style sheet is read. A selector with a
+ * form feed inside a quoted attribute value passed it: to a browser the
+ * string ends at the form feed, and the quote meant to close it opens one
+ * that runs to the end of the sheet. A selector that ended in a backslash
+ * escaped the comma or the brace written after it. Either cost the page every
+ * rule that followed, and nothing said so.
+ *
+ * Checked here, before either builder, so that both paths write the same
+ * sheets. A selector that is refused costs its own rule and nothing else.
+ * Every selector in the vendored lists passes
+ * (src/shared/css-self-contained.test.mjs), so the sheets built from them
+ * are byte for byte what they were. Returns `list` itself when nothing is
+ * refused.
+ */
+function writableSelectors(list) {
+  if (!Array.isArray(list)) return [];
+  const kept = list.filter((selector) => typeof selector !== 'string'
+    || isProceduralSelector(selector)
+    || isSelfContainedSelector(selector.trim()));
+  return kept.length === list.length ? list : kept;
 }
 
 function buildCssFromSelectorList(selectors, declarations) {
@@ -1029,7 +1515,7 @@ let _cssBuilderOverride = null;
  */
 /**
  * An exception (`site#@#selector`, a `~site` exclusion, a user `#@#`) is
- * honoured by leaving the selector OUT of the hide CSS — never by a rule that
+ * honored by leaving the selector OUT of the hide CSS — never by a rule that
  * un-hides it (REVIEW-2026-12 Y1/C1). The previous design injected
  * `selector { display: revert !important }` from the USER origin. `revert`
  * there does not mean "ignore our hide rule"; it rolls the property back to
@@ -1039,18 +1525,23 @@ let _cssBuilderOverride = null;
  * the shield then read as a running ad. `exceptionCss` is kept in the bundle
  * shape, always empty; `rules.exceptions` still reaches the procedural engine.
  */
-function buildPageBundle(rawRules, cssChunkSize = 150) {
+function buildPageBundle(givenRules, cssChunkSize = 150) {
+  const rawRules = {
+    generic: writableSelectors(givenRules.generic),
+    domainSpecific: writableSelectors(givenRules.domainSpecific),
+    exceptions: givenRules.exceptions,
+  };
   const buildWithWasm = _pageBundleBuilderOverride || (wasmReady ? build_page_bundle : null);
   if (buildWithWasm) {
     try {
       const bundle = buildWithWasm(
-        rawRules.generic || [],
-        rawRules.domainSpecific || [],
+        rawRules.generic,
+        rawRules.domainSpecific,
         rawRules.exceptions || [],
         cssChunkSize
       );
       // The core still computes a `revert` sheet for the exception list; it is
-      // never applied. The subtraction inside it is what honours an exception.
+      // never applied. The subtraction inside it is what honors an exception.
       if (bundle && typeof bundle === 'object') bundle.exceptionCss = '';
       return bundle;
     } catch (err) {
@@ -1183,6 +1674,12 @@ async function publishGenericCosmetics(genericSelectors, domainRuleMap) {
 
 function normalizeStoredBundle(bundle) {
   if (!bundle || typeof bundle !== 'object') return null;
+  // `declarativeStyleRules` — the bundle's second set of rules has a binary
+  // copy of its own, stored the same way.
+  if (bundle.sheet && typeof bundle.sheet === 'object') {
+    const sheet = normalizeStoredBundle(bundle.sheet);
+    if (sheet !== bundle.sheet) return normalizeStoredBundle({ ...bundle, sheet });
+  }
 
   if (bundle.cosmeticRulesBinary instanceof Uint8Array || bundle.cosmeticRulesBinary == null) {
     return bundle;
@@ -1209,6 +1706,49 @@ async function loadPackagedFilterSources() {
   } catch {
     return null;
   }
+}
+
+// SHA-256 as lowercase hex: the only thing `loadPackagedSourcesDigest` believes.
+const PACKAGED_SOURCES_DIGEST_SHAPE = /^[0-9a-f]{64}$/;
+
+/**
+ * The digest of rules/filter-sources.json, from the record the rules build
+ * writes beside it (`writeFilterSourcesVersion` in scripts/build-rules.mjs).
+ * A hundred bytes, read instead of the file they describe.
+ *
+ * @returns {Promise<string|null>} null when the record cannot be read or does
+ *   not hold a digest. A file that is missing and a read that failed look
+ *   alike from here, so null says nothing about the package: the caller takes
+ *   the same digest from the sources (`digestPackagedSources`).
+ */
+async function loadPackagedSourcesDigest() {
+  try {
+    const url = chrome.runtime.getURL('rules/filter-sources.version.json');
+    const response = await fetch(url);
+    if (response?.ok === false) return null;
+    const digest = (await response.json())?.sha256;
+    return typeof digest === 'string' && PACKAGED_SOURCES_DIGEST_SHAPE.test(digest) ? digest : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The SHA-256 of rules/filter-sources.json as it is packaged, as lowercase
+ * hex: what the record beside it holds, taken from the file itself. The bytes
+ * are hashed as they are fetched and never parsed.
+ *
+ * Rejects when the file cannot be read: without its sources nothing can be
+ * said about the package, and "no sources" must not pass for a package of its
+ * own with a version of its own.
+ *
+ * @returns {Promise<string>}
+ */
+async function digestPackagedSources() {
+  const response = await fetch(chrome.runtime.getURL('rules/filter-sources.json'));
+  if (response?.ok === false) throw new Error('rules/filter-sources.json could not be read');
+  const digest = await crypto.subtle.digest('SHA-256', await response.arrayBuffer());
+  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
 // ---------------------------------------------------------------------------
@@ -1409,7 +1949,7 @@ async function rebuildActiveRuleIndexFromStoredSources() {
       ];
   const totalDomains = Math.max(bloomHosts.length, 1);
   const newBloom = wasmReady
-    ? new WasmBloom(totalDomains * CONFIG.BLOOM_BITS_PER_ITEM, 4)
+    ? new WasmBloom(Math.max(totalDomains * CONFIG.BLOOM_BITS_PER_ITEM, BLOOM_MIN_BITS), 4)
     : BloomFilter.forCapacity(totalDomains);
 
   await db.putBulkCosmeticRules(merged.cosmetic.domainSpecific || {});
@@ -1426,7 +1966,7 @@ async function rebuildActiveRuleIndexFromStoredSources() {
     const ratio = bloom.fill_ratio();
     if (ratio > CONFIG.BLOOM_FILL_THRESHOLD) {
       console.warn(`[Nullify] Bloom filter saturated (fill ratio: ${ratio.toFixed(2)}). Rebuilding with 2x capacity...`);
-      const largerBloom = new WasmBloom(totalDomains * 20, 4);
+      const largerBloom = new WasmBloom(Math.max(totalDomains * 20, BLOOM_MIN_BITS), 4);
       for (const hostname of bloomHosts) {
         largerBloom.add(hostname || '');
       }
@@ -1461,6 +2001,14 @@ async function rebuildActiveRuleIndexFromStoredSources() {
   _inFlightRules.clear();
   await db.clearPageBundles();
 
+  // `docStartScriptlets` — the tables are a second copy of the scriptlet
+  // index. Inside the same dirty window they are put on record as behind it
+  // (one small write, and only when any are registered); compiling them is
+  // started and not waited for. A worker stopped before this line leaves the
+  // marker set, and the next start repairs the index and says so again; one
+  // stopped after it finds the tables behind at its next start.
+  await rebuildScriptletTables();
+
   // §3.2 — last statement: the index is now fully repopulated, so clear the
   // dirty marker. A rebuild that throws leaves it set on purpose, and the next
   // startup repairs the index.
@@ -1484,6 +2032,29 @@ let _activeIndexRebuildDepth = 0;
 // and *resolved* after it was computed against pre-clear state.
 let _activeIndexRebuildGeneration = 0;
 
+// How many writers of the scriptlet store have started and not finished: an
+// index rebuild from the moment it is queued until its own promise settles,
+// and the legacy ingest while it runs. This is not the depth counter above.
+// The stall timer lets that one go for a rebuild that has hung, so that page
+// bundles can be persisted again; a rebuild that hung may still be writing,
+// and may still finish. One that never settles leaves this above zero for the
+// worker's life, which costs what it always cost: the store is asked.
+let _scriptletStoreWriters = 0;
+
+// What `indexHasGenericScriptlets` last learnt of the index that is there
+// now: `{ answer: Promise<boolean> }`, or null when nothing is known.
+let _genericScriptletProbe = null;
+
+/** A writer of the scriptlet store starts: nothing learnt of the store describes it any more. */
+function scriptletStoreWriterStarted() {
+  _scriptletStoreWriters += 1;
+  _genericScriptletProbe = null;
+}
+
+function scriptletStoreWriterDone() {
+  _scriptletStoreWriters -= 1;
+}
+
 function isActiveIndexRebuildInFlight() {
   return _activeIndexRebuildDepth > 0;
 }
@@ -1492,10 +2063,72 @@ function currentRebuildGeneration() {
   return _activeIndexRebuildGeneration;
 }
 
+// ── How many rebuilds one request can cause ──────────────────────────────
+// A rebuild that outlasts its limit stops holding the queue up (§5.4), so the
+// next one starts beside it. Two rebuilds writing side by side can leave the
+// store from one list and the filter from another, whichever way they
+// interleave, and the only thing that mends that is a rebuild that runs alone.
+// Such a repair must not be able to cause another, or a device on which every
+// rebuild outlasts the limit rebuilds for as long as the worker lives, emptying
+// the active rules and the page bundles each time. So:
+//   - a rebuild is timed from the moment its body starts, not from when it
+//     was queued: one that only waited behind a slow one is not slow;
+//   - a repair is wanted when a rebuild ends that did not run alone, and is
+//     no longer wanted once any rebuild has run alone from start to end;
+//   - the repair is queued only when nothing is running and nothing is
+//     waiting. It is then first in the queue, so its body starts alone, and
+//     the only thing that can start beside it later is a rebuild asked for
+//     from outside, after it;
+//   - hence every repair is preceded by a request from outside that came
+//     after the repair before it. That is also enforced, with a counter: a
+//     repair uses up the requests made since the last one, and is not queued
+//     when there were none.
+// n requests therefore cause at most 2n rebuilds whatever the timings, and a
+// request that nothing overlaps causes exactly one, however slow it is.
+
+// The bodies that are running: `{ overlapped }`, true once another body has
+// been running at the same time.
+const _rebuildBodies = new Set();
+// Rebuilds that are queued and whose body has not started.
+let _rebuildsWaiting = 0;
+// Two bodies have run side by side, and none has run alone since.
+let _rebuildRepairWanted = false;
+// Rebuilds asked for from outside the queue since the last repair was queued.
+let _rebuildRequestsSinceRepair = 0;
+
+function rebuildBodySettled(body) {
+  _rebuildBodies.delete(body);
+  // One that ran alone leaves the index as a single rebuild made it, whatever
+  // went on before. One that did not may have written over another's work.
+  _rebuildRepairWanted = body.overlapped;
+  if (!_rebuildRepairWanted || _rebuildBodies.size > 0 || _rebuildsWaiting > 0) return;
+  _rebuildRepairWanted = false;
+  if (_rebuildRequestsSinceRepair === 0) {
+    // By the reasoning above this cannot happen. If it does, the bound holds
+    // and the index waits for the next request or the next worker.
+    reportError('activeIndexRebuild:repairNotRepeated',
+      new Error('rebuilds overlapped with no request since the last repair; not rebuilding again'));
+    return;
+  }
+  _rebuildRequestsSinceRepair = 0;
+  // Not waited for: nobody asked for this rebuild, and it reports its own end.
+  void enqueueActiveIndexRebuild().catch((err) => reportError('activeIndexRebuild:afterOverlap', err));
+}
+
 function queueActiveIndexRebuild() {
+  _rebuildRequestsSinceRepair += 1;
+  return enqueueActiveIndexRebuild();
+}
+
+function enqueueActiveIndexRebuild() {
   _activeIndexRebuildDepth++;
   _activeIndexRebuildGeneration++;
+  scriptletStoreWriterStarted();
+  _rebuildsWaiting += 1;
 
+  // The limit in force when the rebuild was asked for.
+  const stallMs = CONFIG.ACTIVE_INDEX_REBUILD_STALL_MS;
+  const body = { overlapped: false };
   let released = false;
   let stallTimer = null;
   const release = () => {
@@ -1505,30 +2138,42 @@ function queueActiveIndexRebuild() {
     _activeIndexRebuildDepth--;
     _activeIndexRebuildGeneration++;
   };
+  let moveOn;
+  const unstick = new Promise((resolve) => { moveOn = resolve; });
 
   const run = _activeIndexRebuildChain
     .catch(() => {})
-    .then(() => rebuildActiveRuleIndexFromStoredSources())
-    .finally(release);
-
-  // §5.4 — the depth counter was decremented only in `.finally()`, so a
-  // rebuild that never settles (a hung IndexedDB transaction) pinned it above
-  // zero forever: page-bundle persistence stayed disabled and every future
-  // queued rebuild sat behind a chain link that never resolved. Time-box it.
-  const unstick = new Promise((resolve) => {
-    stallTimer = setTimeout(() => {
-      stallTimer = null;
-      reportError(
-        'activeIndexRebuild:stalled',
-        new Error(`active index rebuild exceeded ${CONFIG.ACTIVE_INDEX_REBUILD_STALL_MS}ms`)
-      );
-      release();
-      resolve();
-    }, CONFIG.ACTIVE_INDEX_REBUILD_STALL_MS);
-    // Node (test harness) only: a pending stall timer must not hold the
-    // process open. `unref` does not exist on Chrome's numeric timer ids.
-    stallTimer?.unref?.();
-  });
+    .then(() => {
+      _rebuildsWaiting -= 1;
+      if (_rebuildBodies.size > 0) {
+        body.overlapped = true;
+        for (const other of _rebuildBodies) other.overlapped = true;
+      }
+      _rebuildBodies.add(body);
+      // §5.4 — the depth counter was decremented only in `.finally()`, so a
+      // rebuild that never settles (a hung IndexedDB transaction) pinned it
+      // above zero forever: page-bundle persistence stayed disabled and every
+      // future queued rebuild sat behind a chain link that never resolved.
+      // Time-box it, from here, where it starts.
+      stallTimer = setTimeout(() => {
+        stallTimer = null;
+        reportError(
+          'activeIndexRebuild:stalled',
+          new Error(`active index rebuild exceeded ${stallMs}ms`)
+        );
+        release();
+        moveOn();
+      }, stallMs);
+      // Node (test harness) only: a pending stall timer must not hold the
+      // process open. `unref` does not exist on Chrome's numeric timer ids.
+      stallTimer?.unref?.();
+      return rebuildActiveRuleIndexFromStoredSources();
+    })
+    // Not in `release`: the stall timer calls that too, for a rebuild that
+    // may still be writing.
+    .finally(scriptletStoreWriterDone)
+    .finally(release)
+    .finally(() => rebuildBodySettled(body));
 
   // The chain advances on whichever comes first, so a stuck rebuild cannot
   // block the queue permanently either.
@@ -1629,7 +2274,15 @@ async function runRuleDataReadyPass() {
   // rewrite of the stored sources — so an unknown version must not read as
   // "changed": report and leave the index alone for this SW life (the boot
   // continues; the next wake retries).
+  // Stage 2 loads this same filter a moment from now (`loadBloomFilter`), so
+  // what is read here is left for it, unless the filter was written while the
+  // read was out (see `bloomReadAtStart`).
+  const bloomReadOut = startReadingsWanted ? { out: true } : null;
+  if (bloomReadOut) bloomReadAtStart = bloomReadOut;
   const existingBloom = await getStorageOrDefault(StorageKeys.BLOOM_FILTER, null);
+  if (bloomReadOut && bloomReadAtStart === bloomReadOut) {
+    bloomReadAtStart = existingBloom ? { data: existingBloom } : null;
+  }
   let storedRuleDataVersion;
   try {
     storedRuleDataVersion = await getStorage(StorageKeys.RULE_DATA_VERSION);
@@ -1781,7 +2434,7 @@ chrome.runtime.onInstalled.addListener(async (details) => {
  */
 async function rearmFilterUpdateAlarmAfterUpdate() {
   const periodInMinutes = filterUpdatePeriodMinutes(await readFilterListsMeta());
-  chrome.alarms.create(ALARM_FILTER_UPDATE, { delayInMinutes: 1, periodInMinutes });
+  void chrome.alarms.create(ALARM_FILTER_UPDATE, { delayInMinutes: 1, periodInMinutes });
 }
 
 // ---- Startup Orchestration (Speed Optimized) ----
@@ -1836,6 +2489,11 @@ function ensureBackgroundSetup() {
   })().catch((err) => {
     _backgroundSetupPromise = null;
     reportError('Background setup', err, { fatal: true });
+  }).finally(() => {
+    // The start is over: what it read for its own later steps is let go.
+    startReadingsWanted = false;
+    bloomReadAtStart = null;
+    dynamicRulesReadAtStart = null;
   });
 
   return _backgroundSetupPromise;
@@ -1878,7 +2536,6 @@ function startInitialization() {
       // Initialize tracker detector using string-based interface
       trackerMatcher = new KeywordMatcher(trackerKeywordsCsv);
       // Pre-build stateful objects — these never need rebuilding unless data changes.
-      urlSanitizer = new UrlSanitizer(trackerKeywordsCsv);
       rebuildAllowlistMatcher();
 
       log('[Nullify] WASM Core initialized');
@@ -1910,11 +2567,11 @@ function startInitialization() {
 }
 
 // Ensure startup begins immediately
-startInitialization();
+void startInitialization();
 
 chrome.runtime.onStartup.addListener(() => {
   registerContextMenus();
-  startInitialization();
+  void startInitialization();
 });
 
 /** Rebuild the AllowlistMatcher after any allowlist mutation. */
@@ -1990,6 +2647,14 @@ async function _rebuildAllowlistStateNow(allowlist) {
   // Dependent caches must be cleared AFTER DNR rules are updated
   domainRulesCache.clear();
   await syncYouTubeShieldRegistration();
+  // `docStartScriptlets` — what an allowlist change waits for is the pair's
+  // exclusions: with no boot on the paused host, a table there delivers to
+  // nobody. The tables' own exclusions are an update of every table, so they
+  // follow without being waited for; if Chrome will not take them the tables
+  // are removed, as before. `void` marks the dropped promise as meant, and
+  // failures are reported by the registration module itself.
+  await syncScriptletRegistration();
+  void syncScriptletTables();
 }
 
 /** Serialized entry point for full allowlist state rebuilds. */
@@ -2012,6 +2677,18 @@ async function refreshMemoryCache() {
       StorageKeys.GENERIC_EXCEPTION_PRONE,
       StorageKeys.GENERIC_COSMETIC_EXCLUDED_DOMAINS,
       StorageKeys.FEATURE_FLAGS,
+      // One more key in a read every start already makes, so that a user who
+      // never enabled `docStartScriptlets` learns "nothing is registered"
+      // without a Chrome call of its own.
+      StorageKeys.DOC_START_REGISTERED,
+      // The user's rules, which the page path answers from memory
+      // (`storedOrDefault`): two more keys here, and no read per frame.
+      StorageKeys.USER_SCRIPTLET_RULES,
+      StorageKeys.USER_COSMETIC_RULES,
+      // What the flags that keep a record were last seen as ("Records kept
+      // for a flag"): one more key again, and for a user who never stored a
+      // flag nothing beyond it.
+      StorageKeys.FLAGS_SEEN,
     ]);
   } catch (err) {
     if (!(err instanceof StorageReadError)) throw err;
@@ -2024,13 +2701,32 @@ async function refreshMemoryCache() {
     // cache as it was; the boot continues and a later wake retries the read.
     reportError('refreshMemoryCache:storageRead', err);
     allowlistCacheTrusted = false;
+    // Nor is it known what the record flags were last seen as.
+    await noteRecordFlags(undefined, { read: false });
     return;
   }
 
   cachedSettings = data[StorageKeys.SETTINGS];
+  for (const key of MEMORY_BACKED_KEYS) noteStoredValueRead(key, data[key]);
   // Lenient by construction: an absent or malformed value is the defaults,
   // and the failed-read branch above leaves the previous cache in place.
   cachedFeatureFlags = normalizeFeatureFlags(data[StorageKeys.FEATURE_FLAGS]);
+  cachedStoredFeatureFlags = data[StorageKeys.FEATURE_FLAGS];
+  // The flags are what they will be for this refresh: settle what the records
+  // kept for them are worth. Started here and waited for at the end, so that
+  // nothing below moves by a turn.
+  const recordFlagsSettling = noteRecordFlags(data[StorageKeys.FLAGS_SEEN]);
+  // Read once in a worker life. After that this worker is the record's only
+  // writer, and what it wrote is newer than a read made before the write: on
+  // an install or an update two of these refreshes overlap, and the one
+  // answered last can be holding the older copy.
+  if (!docStartRecordKnown) {
+    cachedDocStartRecord = data[StorageKeys.DOC_START_REGISTERED] ?? null;
+    docStartRecordKnown = true;
+  }
+  // Before the sync below can clean anything up: pages that are already open
+  // may hold the boot this record speaks of.
+  if (cachedDocStartRecord?.pair) docStartHandsOverThisLife = true;
   const rawAllowlist = data[StorageKeys.ALLOWLIST] || [];
   // §4.8: validation applies to stored state too — a legacy allowlist entry
   // like `co.uk` (persisted before write-side validation existed) must be
@@ -2049,9 +2745,18 @@ async function refreshMemoryCache() {
   // the storage write and then died (SW kill / updateDynamicRules throw)
   // before the allowAllRequests rules landed. The stored list is already
   // normalized in that case, so a normalization-only check never repairs it.
+  const writesBeforeRead = dynamicRuleWrites;
+  const noWriteOut = dynamicRuleWritesOut === 0;
   const existingDynamicRules = await chrome.declarativeNetRequest
     .getDynamicRules()
     .catch(() => null);
+  // The privacy rules are compared with the dynamic rules a moment from now
+  // (`commitPrivacyRulePlan`): this reading serves, unless a write was still
+  // unanswered when it was asked for, or was issued while it was out. Any
+  // write after it drops it (`updateDynamicRules`).
+  if (startReadingsWanted && Array.isArray(existingDynamicRules) && noWriteOut && writesBeforeRead === dynamicRuleWrites) {
+    dynamicRulesReadAtStart = { rules: existingDynamicRules };
+  }
   const dnrAllowRuleCount = Array.isArray(existingDynamicRules)
     ? existingDynamicRules.filter((rule) => rule.id >= DNR_ALLOWLIST_START).length
     : normalizedAllowlist.length; // read failed — assume in sync, don't churn
@@ -2085,7 +2790,13 @@ async function refreshMemoryCache() {
   domainRulesCache.clear();
   if (!allowlistStateRebuilt) {
     await syncYouTubeShieldRegistration();
+    await syncScriptletRegistration();
+    // Not awaited: on a first flag-on start this compiles every table, and
+    // start-up must not wait for an accelerator. Failures are reported by the
+    // registration module itself. `void` marks the dropped promise as meant.
+    void syncScriptletTables();
   }
+  await recordFlagsSettling;
 }
 
 /**
@@ -2156,7 +2867,11 @@ async function ensureLoadedBloomUsable() {
 }
 
 async function loadBloomFilter() {
-  const data = await getStorageOrDefault(StorageKeys.BLOOM_FILTER, null);
+  // What stage 1 read, unless the filter has been written since (an index
+  // rebuild in stage 1 does that), in which case it is read here as before.
+  const atStart = bloomReadAtStart && 'data' in bloomReadAtStart ? bloomReadAtStart : null;
+  bloomReadAtStart = null;
+  const data = atStart ? atStart.data : await getStorageOrDefault(StorageKeys.BLOOM_FILTER, null);
   if (data) {
     try {
       if (typeof data === 'string') {
@@ -2209,6 +2924,8 @@ function checkBloomFillRatio(bloomFilter) {
  * This keeps the Service Worker's memory usage low by not holding rules in RAM.
  */
 async function ingestLegacyRules() {
+  // The scriptlet store is emptied and refilled below, outside the rebuild chain.
+  scriptletStoreWriterStarted();
   try {
     // 1. Ingest Cosmetic Rules
     const cosUrl = chrome.runtime.getURL('rules/cosmetic-rules.json');
@@ -2233,7 +2950,7 @@ async function ingestLegacyRules() {
       (scriptData || []).reduce((n, r) => n + (r.domains?.length || 0), 0) + 1; // +1 for generic ''
 
     const newBloom = wasmReady
-      ? new WasmBloom(domainCount * CONFIG.BLOOM_BITS_PER_ITEM, 4)
+      ? new WasmBloom(Math.max(domainCount * CONFIG.BLOOM_BITS_PER_ITEM, BLOOM_MIN_BITS), 4)
       : BloomFilter.forCapacity(domainCount);
 
     if (Object.keys(domainSpecificRules).length > 0) {
@@ -2271,9 +2988,12 @@ async function ingestLegacyRules() {
     );
 
     await setStorage(StorageKeys.COSMETIC_RULES_VERSION, Date.now());
+    await rebuildScriptletTables();
     log('[AdBlock] Rule indexing and Bloom Filter build complete');
   } catch (err) {
     console.error('[AdBlock] Failed to ingest rules:', err);
+  } finally {
+    scriptletStoreWriterDone();
   }
 }
 
@@ -2307,9 +3027,12 @@ async function initializeDefaults() {
   // defaults; a failed read is reported and re-attempted on the next start.
   // Not rethrown: at the ensureBackgroundSetup call site that would abort
   // privacy rules, rulesets and the update alarm for this SW life.
+  // Answered from the worker's copy when the start has read the settings
+  // already, which is every start but an install's: a copy is a read that
+  // succeeded (`storedStrict`), so the rule above holds.
   let existing;
   try {
-    existing = await getStorage(StorageKeys.SETTINGS);
+    existing = await storedStrict(StorageKeys.SETTINGS);
   } catch (err) {
     if (!(err instanceof StorageReadError)) throw err;
     reportError('initializeDefaults:storageRead', err);
@@ -2360,6 +3083,14 @@ function applyPrivacySettings() {
 }
 
 async function _applyPrivacySettingsNow() {
+  // Everything below is decided by flags (`privacyApplyOnChange`,
+  // `privacyRulesDiff`), so it does not start before they have been read, and
+  // what the record flags were last seen as (`recordFlagsReady`). For the
+  // start's own apply that has long happened. A settings change that arrives
+  // while the worker is still starting reads those two keys itself, one
+  // call, and is applied then: it does not wait for the start, which may be
+  // building the index for seconds, or be stuck.
+  await recordFlagsReady();
   // Strict read (REVIEW-2026-12): everything below treats an absent key as
   // "on" (`!== false`), so a FAILED read used to look like factory defaults —
   // one transient storage fault re-added every header/upgrade/referrer rule
@@ -2367,14 +3098,57 @@ async function _applyPrivacySettingsNow() {
   // browser privacy controls, while the stored settings (and so the options
   // page) still said off. A failed read now changes nothing; the rules already
   // in place stay as they are and the next start or settings change retries.
+  // From the worker's copy where it has one (`storedStrict`): the start has
+  // read the settings by then, and UPDATE_SETTINGS has just written them.
   let settings;
   try {
-    settings = (await getStorage(StorageKeys.SETTINGS)) || {};
+    settings = (await storedStrict(StorageKeys.SETTINGS)) || {};
   } catch (err) {
     if (!(err instanceof StorageReadError)) throw err;
     reportError('applyPrivacySettings:storageRead', err);
     return;
   }
+
+  if (isFeatureEnabled('privacyApplyOnChange')) await applyBrowserControlsOnChange(settings);
+  else await applyBrowserControls(settings);
+
+  // §5.2 (A2c) — flag `privacyRulesDiff`. Dynamic rules persist across worker
+  // lives, but the six writers below rewrote theirs on every start: six
+  // updateDynamicRules calls per wake on a profile where nothing had changed.
+  // With the flag on they only state their desired rules here and one diffed
+  // batch is issued at the end; with it off each writer issues exactly the
+  // call it issued before.
+  const plan = isFeatureEnabled('privacyRulesDiff') ? [] : null;
+
+  // Update header stripping rules
+  await applyHeaderRules(settings.stripTrackingHeaders !== false, plan);
+
+  // Upgrade insecure requests where possible.
+  await applyUpgradeSchemeRules(settings.upgradeInsecureRequests !== false, plan);
+
+  // Update stealth rules (CSP stripping)
+  await applyStealthRules(plan);
+
+  // Update persona rules
+  await applyPersonaRules(settings.stealthPersona || 'default', plan);
+
+  // Update cache protection rules
+  await applyCacheProtectionRules(settings.cacheProtection !== false, plan);
+
+  // Update referrer control rules
+  await applyReferrerControlRules(settings.referrerControl !== false, plan);
+
+  if (plan) await commitPrivacyRulePlan(plan);
+}
+
+/**
+ * The three browser privacy controls, written unconditionally: what every
+ * worker start and every settings change did before `privacyApplyOnChange`,
+ * and still does with that flag off.
+ */
+async function applyBrowserControls(settings) {
+  // No record may outlive a write it did not see.
+  await dropPrivacyRecord();
 
   // Block WebRTC IP leaks
   if (chrome.privacy?.network?.webRTCIPHandlingPolicy) {
@@ -2419,34 +3193,151 @@ async function _applyPrivacySettingsNow() {
       }
     });
   }
+}
 
-  // §5.2 (A2c) — flag `privacyRulesDiff`. Dynamic rules persist across worker
-  // lives, but the six writers below rewrote theirs on every start: six
-  // updateDynamicRules calls per wake on a profile where nothing had changed.
-  // With the flag on they only state their desired rules here and one diffed
-  // batch is issued at the end; with it off each writer issues exactly the
-  // call it issued before.
-  const plan = isFeatureEnabled('privacyRulesDiff') ? [] : null;
+// ── The browser controls, written on change (`privacyApplyOnChange`) ───────
+// `chrome.privacy` settings are kept by Chrome. Settings set in the regular
+// scope "are stored to disk and remain in place until they are cleared by the
+// governing extension, or the governing extension is disabled or uninstalled"
+// (chrome.types, "Scope and lifecycle"). Writing all three again on every
+// worker start, some thirty seconds after the last event, repeats what Chrome
+// already holds.
+//
+// With the flag on, what was last written is on record and a control is
+// written only when what it should be differs from the record. What the
+// record can be trusted across decides where it is kept:
+//
+//   - storage.session, so it is gone when the browser restarts and when the
+//     extension is reloaded, updated, or disabled and enabled again. Those are
+//     exactly the moments after which Chrome may no longer hold what was set,
+//     and the first worker after each of them writes all three as before.
+//   - A control is recorded only once Chrome has accepted the write, so a
+//     write that failed is made again by the next start.
+//   - Another extension, or a policy, taking the setting over is not a reason
+//     to write again. Chrome gives it to the most recently installed
+//     extension and to policy above any extension (chrome.types, Precedence),
+//     and a second `set` from here changes neither; when they let go, the
+//     value this extension set is in force again without a call. `get()`
+//     reports who is in control (`levelOfControl`), and nothing it could
+//     answer changes what should be written, so it is not asked.
+//   - The user cannot change a setting this extension controls (Chrome's own
+//     page shows it as managed by the extension), and one this extension has
+//     cleared is the user's to set and is left alone here.
+//   - A write the record did not see makes it wrong, and the unconditional
+//     path makes such writes. So the two never mix. Which path runs is
+//     decided only once the flag has been read (`_applyPrivacySettingsNow`
+//     waits for it: a settings change that starts the worker used to be
+//     applied before that, the unconditional way, and the next one was then
+//     compared with a record that no longer said what Chrome held). The
+//     unconditional path drops the record before it writes
+//     (`dropPrivacyRecord`). And a record kept while the flag was on is
+//     removed by the first worker start that finds the flag off, before
+//     anything is applied ("Records kept for a flag"): after on, off, on, the
+//     worker starts from no record and writes all three.
+//
+// The record says what was asked for, not that it was asked: settings that
+// changed without an apply (a worker stopped between the two) differ from it
+// and are written.
+const PRIVACY_APPLIED_KEY = 'nullify:privacyApplied';
+// control -> 'set' | 'clear', as last accepted by Chrome in this browser
+// session. Null until the record has been read in this worker life.
+let privacyApplied = null;
+// Does this worker life have reason to think storage.session holds a record:
+// it read one, wrote one, or failed to remove one.
+let privacyRecordStored = false;
 
-  // Update header stripping rules
-  await applyHeaderRules(settings.stripTrackingHeaders !== false, plan);
+/**
+ * The unconditional path is about to write the controls. Whatever the
+ * on-change path had on record is void from here: in memory at once, and in
+ * storage.session where a record may be. With the flag never switched on
+ * there is none, and this is two assignments and no call.
+ */
+async function dropPrivacyRecord() {
+  privacyApplied = null;
+  recordVoid.privacyApplyOnChange = true;
+  if (!privacyRecordStored) return;
+  try {
+    await chrome.storage.session.remove(PRIVACY_APPLIED_KEY);
+    privacyRecordStored = false;
+  } catch { /* still there: tried again before the next unconditional write */ }
+}
 
-  // Upgrade insecure requests where possible.
-  await applyUpgradeSchemeRules(settings.upgradeInsecureRequests !== false, plan);
+/**
+ * What each control should be asked, in the order they are written:
+ * `[control, 'set' | 'clear', write, mayFail]`. The same decisions as
+ * `applyBrowserControls`; tests/sw-harness/sw-privacy-on-change.test.mjs
+ * compares the calls of the two for every combination of the settings.
+ */
+function browserControlsFor(settings) {
+  const controls = [];
+  const webRtc = chrome.privacy?.network?.webRTCIPHandlingPolicy;
+  if (webRtc) {
+    controls.push(settings.blockWebRTC !== false
+      ? ['webRTC', 'set', () => webRtc.set({ value: 'disable_non_proxied_udp' }), false]
+      : ['webRTC', 'clear', () => webRtc.clear({}), false]);
+  }
+  const auditing = chrome.privacy?.websites?.hyperlinkAuditingEnabled;
+  if (auditing) {
+    controls.push(settings.blockHyperlinkAuditing !== false
+      ? ['hyperlinkAuditing', 'set', () => auditing.set({ value: false }), false]
+      : ['hyperlinkAuditing', 'clear', () => auditing.clear({}), false]);
+  }
+  // Callback form, as above (thirdPartyCookiesAllowed went away in Chrome
+  // 112). A failure here never stopped the apply and does not now; it is only
+  // no longer invisible to the record.
+  const cookies = chrome.privacy?.websites?.thirdPartyCookiesAllowed;
+  if (cookies) {
+    const ask = (method, details) => new Promise((resolve, reject) => {
+      cookies[method](details, () => {
+        const err = chrome.runtime.lastError;
+        if (err) reject(new Error(err.message || 'thirdPartyCookiesAllowed refused'));
+        else resolve();
+      });
+    });
+    if (settings.blockThirdPartyCookies === true) {
+      controls.push(['thirdPartyCookies', 'set', () => ask('set', { value: false }), true]);
+    } else if (typeof cookies.clear === 'function') {
+      controls.push(['thirdPartyCookies', 'clear', () => ask('clear', {}), true]);
+    }
+  }
+  return controls;
+}
 
-  // Update stealth rules (CSP stripping)
-  await applyStealthRules(plan);
-
-  // Update persona rules
-  await applyPersonaRules(settings.stealthPersona || 'default', plan);
-
-  // Update cache protection rules
-  await applyCacheProtectionRules(settings.cacheProtection !== false, plan);
-
-  // Update referrer control rules
-  await applyReferrerControlRules(settings.referrerControl !== false, plan);
-
-  if (plan) await commitPrivacyRulePlan(plan);
+async function applyBrowserControlsOnChange(settings) {
+  if (!privacyApplied) {
+    // A record this worker life does not believe is not asked for: it starts
+    // from nothing, writes every control and puts that on record.
+    const stored = recordVoid.privacyApplyOnChange ? null : (await readSessionNotes())?.[PRIVACY_APPLIED_KEY];
+    const believed = Boolean(stored) && typeof stored === 'object' && !Array.isArray(stored);
+    // Still unset: nothing else assigns it, and privacy ops run one at a time.
+    privacyApplied = believed ? { ...stored } : {};
+    if (believed) privacyRecordStored = true;
+  }
+  let moved = false;
+  try {
+    for (const [control, wanted, write, mayFail] of browserControlsFor(settings)) {
+      if (privacyApplied[control] === wanted) continue;
+      // Not known to hold either value while the write is out, or if it fails.
+      delete privacyApplied[control];
+      moved = true;
+      try {
+        await write();
+      } catch (err) {
+        if (!mayFail) throw err;
+        continue;
+      }
+      privacyApplied[control] = wanted;
+    }
+  } finally {
+    // Also after a write that threw: what was accepted before it is on
+    // record, and the control that failed is not.
+    if (moved) {
+      try {
+        await chrome.storage.session.set({ [PRIVACY_APPLIED_KEY]: { ...privacyApplied } });
+        privacyRecordStored = true;
+      } catch { /* not recorded: the next worker writes the controls again */ }
+    }
+  }
 }
 
 /**
@@ -2460,7 +3351,7 @@ async function emitPrivacyRules(plan, removeRuleIds, addRules) {
     plan.push({ removeRuleIds, addRules: addRules || [] });
     return;
   }
-  await chrome.declarativeNetRequest.updateDynamicRules(
+  await updateDynamicRules(
     addRules ? { removeRuleIds, addRules } : { removeRuleIds }
   );
 }
@@ -2505,12 +3396,16 @@ async function commitPrivacyRulePlan(plan) {
     for (const rule of entry.addRules) desired.set(rule.id, rule);
   }
 
-  const snapshot = await chrome.declarativeNetRequest.getDynamicRules().catch((err) => {
+  // The start's own reading when it is still good (see "Readings a start
+  // takes once"): nothing has written dynamic rules since it was taken.
+  const atStart = dynamicRulesReadAtStart;
+  dynamicRulesReadAtStart = null;
+  const snapshot = atStart ? atStart.rules : await chrome.declarativeNetRequest.getDynamicRules().catch((err) => {
     console.warn('[AdBlock] Could not read dynamic rules; writing every privacy rule:', err?.message || err);
     return null;
   });
   if (!snapshot) {
-    await chrome.declarativeNetRequest.updateDynamicRules({
+    await updateDynamicRules({
       removeRuleIds: ownedIds,
       addRules: [...desired.values()],
     });
@@ -2533,7 +3428,7 @@ async function commitPrivacyRulePlan(plan) {
   }
 
   if (removeRuleIds.length === 0 && addRules.length === 0) return;
-  await chrome.declarativeNetRequest.updateDynamicRules({ removeRuleIds, addRules });
+  await updateDynamicRules({ removeRuleIds, addRules });
 }
 
 const DNR_HEADER_RULES_START = 800_000;
@@ -2741,14 +3636,14 @@ async function scheduleFilterUpdateAlarm() {
       const elapsedMinutes = (Date.now() - lastCheck) / 60000;
       delayInMinutes = Math.max(1, periodInMinutes - elapsedMinutes);
     }
-    chrome.alarms.create(ALARM_FILTER_UPDATE, {
+    void chrome.alarms.create(ALARM_FILTER_UPDATE, {
       delayInMinutes,
       periodInMinutes,
     });
   }
 
   if (!(await chrome.alarms.get(ALARM_STATS_CLEANUP))) {
-    chrome.alarms.create(ALARM_STATS_CLEANUP, {
+    void chrome.alarms.create(ALARM_STATS_CLEANUP, {
       delayInMinutes: STATS_CLEANUP_INTERVAL_MINUTES,
       periodInMinutes: STATS_CLEANUP_INTERVAL_MINUTES,
     });
@@ -2861,7 +3756,7 @@ async function reconcileFilterUpdateAlarmPeriod(meta) {
   const periodInMinutes = filterUpdatePeriodMinutes(meta);
   const alarm = await chrome.alarms.get(ALARM_FILTER_UPDATE);
   if (alarm && alarm.periodInMinutes === periodInMinutes) return;
-  chrome.alarms.create(ALARM_FILTER_UPDATE, { delayInMinutes: periodInMinutes, periodInMinutes });
+  void chrome.alarms.create(ALARM_FILTER_UPDATE, { delayInMinutes: periodInMinutes, periodInMinutes });
   log(`[AdBlock] Filter update period is now ${periodInMinutes} min`);
 }
 
@@ -2948,6 +3843,13 @@ function mirrorStatsToSession() {
     ensureStatsRestored().then(mirrorStatsToSession, () => { });
     return;
   }
+  if (isFeatureEnabled('quietStats')) {
+    mirrorStatsIfChanged();
+    return;
+  }
+  // Written without looking at what was written last, so nothing is known
+  // about the session copy any more (`mirrorStatsIfChanged`).
+  _mirroredStatsJson = null;
   try {
     chrome.storage.session
       ?.set({ [SESSION_STATS_KEY]: snapshotStatsForSession() })
@@ -3059,16 +3961,95 @@ async function restorePersistedStats() {
 }
 
 // Kick the restore off at module load — before any listener can fire.
-ensureStatsRestored();
+void ensureStatsRestored();
+
+// ---------------------------------------------------------------------------
+// Statistics without a call per request (`quietStats`)
+// ---------------------------------------------------------------------------
+// On an unpacked install every matched network rule reaches the listener
+// below, and each one used to cost four Chrome calls: the badge text, the
+// badge colour, a write of every tab's counters to storage.session, and a
+// broadcast to a logger that is almost never open. With the flag on:
+//
+//   - the session copy is written once for a burst of changes
+//     (`scheduleStatsMirror`), and not at all when it would store what it
+//     already holds (`mirrorStatsIfChanged`);
+//   - a tab's badge is updated at once, then at most once per
+//     STATS_QUIET_INTERVAL_MS while its count keeps moving, and only with a
+//     text Chrome is not already showing; the colour is set once in a worker
+//     life, for every tab at the same time (`updateBadgeQuietly`);
+//   - nothing is broadcast, and nothing is worked out for a broadcast, unless
+//     a logger page has said that it is reading (`publishLoggerEvent`).
+//
+// With the flag off none of this runs: every call is the one made before.
+// The flag is known a few milliseconds into a worker life (stage 1 of the
+// start reads it). The requests matched before that, the one that woke the
+// worker among them, are handled the old way: nothing is lost, and the pacing
+// begins with the first request after.
+
+// The session copy as it was last handed to storage.session by
+// `mirrorStatsIfChanged` in this worker life, as JSON. Null when that is not
+// known: nothing written yet, a write refused, or one made the old way since.
+let _mirroredStatsJson = null;
+// The one pending write of the session copy.
+let _mirrorTimer = null;
+
+/**
+ * The session copy, written once for a burst instead of once per change. The
+ * first change starts the timer; the write it makes carries every change made
+ * up to that moment, and the next change after it starts another.
+ *
+ * What a stopped worker loses (§5.9 is about exactly this). Chrome stops an
+ * idle worker thirty seconds after its last event, and this timer is far
+ * shorter, so a worker that is stopped for being idle has written everything.
+ * A worker that is stopped abruptly (a crash, the extension reloaded or
+ * updated) loses the counts of the last STATS_QUIET_INTERVAL_MS before the
+ * stop at most, and nothing older: every change is in storage.session at most
+ * that long after it was made.
+ */
+function scheduleStatsMirror() {
+  if (_mirrorTimer) return;
+  _mirrorTimer = setTimeout(() => {
+    _mirrorTimer = null;
+    mirrorStatsToSession();
+  }, CONFIG.STATS_QUIET_INTERVAL_MS);
+}
+
+/**
+ * Write the session copy unless storage.session already holds exactly this.
+ * Compared as JSON rather than tracked by a "dirty" mark, so that a counter
+ * changed by a path nobody thought to mark is still written. Only reached
+ * once the restore is done (`mirrorStatsToSession`).
+ */
+function mirrorStatsIfChanged() {
+  if (_mirrorTimer) {
+    clearTimeout(_mirrorTimer);
+    _mirrorTimer = null;
+  }
+  const snapshot = snapshotStatsForSession();
+  const json = JSON.stringify(snapshot);
+  if (json === _mirroredStatsJson) return;
+  _mirroredStatsJson = json;
+  const forget = () => { if (_mirroredStatsJson === json) _mirroredStatsJson = null; };
+  try {
+    const written = chrome.storage.session?.set({ [SESSION_STATS_KEY]: snapshot });
+    if (written?.catch) written.catch(forget);
+    else if (!written) forget();
+  } catch {
+    forget(); // storage.session unavailable — nothing to mirror to
+  }
+}
 
 let _persistTimeout = null;
 function schedulePersistTabStats() {
   // The session mirror is written immediately — an SW kill before the
-  // debounced local write then loses nothing (§5.9).
-  mirrorStatsToSession();
+  // debounced local write then loses nothing (§5.9). With `quietStats` it is
+  // written once per burst; `scheduleStatsMirror` says what that can lose.
+  if (isFeatureEnabled('quietStats')) scheduleStatsMirror();
+  else mirrorStatsToSession();
   if (_persistTimeout) clearTimeout(_persistTimeout);
   _persistTimeout = setTimeout(() => {
-    persistTabStats();
+    void persistTabStats();
     _persistTimeout = null;
   }, 1500);
 }
@@ -3076,6 +4057,7 @@ function schedulePersistTabStats() {
 chrome.tabs.onRemoved.addListener((tabId) => {
   tabStats.delete(tabId);
   clearEarlyCssForTab(tabId); // §5.11
+  forgetBadge(tabId, { closed: true });
 
   // Delete again after the restore: closing a tab is one of the events that
   // wakes a terminated worker, and the restore would otherwise resurrect the
@@ -3114,12 +4096,20 @@ if (networkStatsAvailable) chrome.declarativeNetRequest.onRuleMatchedDebug.addLi
   const id = rule.ruleId;
   const ruleset = rule.rulesetId || '';
 
-  // Check static rulesets (exceptions assigned 1,000,000+ range by compiler)
-  if (id >= 1000000) {
+  // Static rulesets the compiler writes are numbered by what a rule does:
+  // header rules (`$csp=`, `$inline-script`) from 2,000,000, exceptions from
+  // 1,000,000, and everything that blocks or redirects below
+  // (HEADER_RULE_ID_START in scripts/header-rules.mjs). A header rule matches
+  // on every load of a page it names and blocks nothing, so it is not counted.
+  if (id >= 2000000) {
+    actionLabel = 'modify';
+  } else if (id >= 1000000) {
     actionLabel = 'allow';
   } 
-  // Check known allow-only static rulesets
-  else if (['ubo-unbreak', 'anti-adblock', 'system-unbreak', '_allowlist'].some(r => ruleset.includes(r))) {
+  // Rulesets that are not numbered that way. `ubo-unbreak` and `anti-adblock`
+  // used to be listed here as allow-only; both are compiled, both hold blocks,
+  // and their ids say which is which.
+  else if (['system-unbreak', '_allowlist'].some(r => ruleset.includes(r))) {
     actionLabel = 'allow';
   }
   // Handle Dynamic Rules categorization
@@ -3149,28 +4139,32 @@ if (networkStatsAvailable) chrome.declarativeNetRequest.onRuleMatchedDebug.addLi
     schedulePersistTabStats();
   }
 
-  // Broadcast to Logger
-  let entity = '';
-  try {
-    const hostname = normalizeHostname(new URL(request.url).hostname);
-    entity = wasmReady ? resolve_entity(hostname) : '';
-  } catch {}
+  // Broadcast to Logger. What the row needs is worked out only when it is
+  // about to be sent: the URL parse, the entity lookup and a second run of
+  // the tracker matcher are the cost of a broadcast nobody may be reading.
+  publishLoggerEvent((timestamp) => {
+    let entity = '';
+    try {
+      const hostname = normalizeHostname(new URL(request.url).hostname);
+      entity = wasmReady ? resolve_entity(hostname) : '';
+    } catch {}
 
-  broadcastLoggerEvent({
-    type: 'network',
-    action: actionLabel,
-    isTracker: actionLabel === 'block' && (
-      ruleset === 'easyprivacy' ||
-      ruleset === 'malware' ||
-      !!trackerMatcher?.matches(request.url)
-    ),
-    url: request.url,
-    method: request.method,
-    resourceType: request.type,
-    rulesetId: rule.rulesetId,
-    ruleId: rule.ruleId,
-    entity,
-    timestamp: Date.now(),
+    return {
+      type: 'network',
+      action: actionLabel,
+      isTracker: actionLabel === 'block' && (
+        ruleset === 'easyprivacy' ||
+        ruleset === 'malware' ||
+        !!trackerMatcher?.matches(request.url)
+      ),
+      url: request.url,
+      method: request.method,
+      resourceType: request.type,
+      rulesetId: rule.rulesetId,
+      ruleId: rule.ruleId,
+      entity,
+      timestamp,
+    };
   });
 });
 
@@ -3182,15 +4176,514 @@ function broadcastLoggerEvent(event) {
   }).catch(() => { }); // Ignore if no one is listening
 }
 
+// ── Who is reading the logger (`quietStats`) ───────────────────────────────
+// The logger is a tab of the options page. When the page opens it says so
+// (LOGGER_SUBSCRIBE, with an id of its own), when it closes it says that
+// (LOGGER_UNSUBSCRIBE), and it answers every LOGGER_EVENT with its id
+// (src/options/logger-link.js). The worker broadcasts only while a page is on
+// record, and keeps the record in storage.session, which outlives a worker
+// and not the browser session: the next worker reads it and goes on.
+//
+// A page can go without saying so (a crash, a discarded tab, a message lost
+// in the unload). The answer is the check: the first event nobody answers
+// ends the subscription, so a vanished page costs the events of one message
+// round trip and nothing after. An event sent before the latest hello proves
+// nothing about the page that said it, and is not counted (`loggerHello`).
+//
+// Three states: pages on record (send), none (send nothing, work out
+// nothing), and no record at all, which is the first worker life of a browser
+// session with the flag on, or a record that could not be read. Then one event
+// is sent as a question, the ones behind it are held, and its answer decides.
+// While the record is still being read, events are held as well.
+const LOGGER_PAGES_KEY = 'nullify:loggerPages';
+// What the logger view keeps (options.js, `maxEvents`): an older held event
+// would be pushed out of the view by the newer ones behind it.
+const LOGGER_HELD_MAX = 1000;
+const LOGGER_PAGES_MAX = 8;
+const loggerPages = new Set();
+let loggerPagesKnown = false;   // has this worker life read the record, or been told by a page?
+let loggerUndecided = false;    // there was no record to read
+let loggerQuestionOut = false;  // an event is out as the question
+let loggerHello = 0;            // counts LOGGER_SUBSCRIBE messages
+let loggerHeld = [];            // [{ at, make }] waiting for the record or for the answer
+let loggerRowsBuilt = 0;        // how many rows were worked out (tests)
+let _loggerRecordRead = null;
+
+let _sessionNotesPromise = null;
+/**
+ * What earlier worker lives of this browser session left in storage.session
+ * for this one, read once in a worker life and only when something asks.
+ * Never rejects: what cannot be read is null.
+ */
+function readSessionNotes() {
+  if (!_sessionNotesPromise) {
+    _sessionNotesPromise = (async () => {
+      try {
+        const data = await chrome.storage.session.get([LOGGER_PAGES_KEY, PRIVACY_APPLIED_KEY]);
+        return data && typeof data === 'object' ? data : null;
+      } catch {
+        return null;
+      }
+    })();
+  }
+  return _sessionNotesPromise;
+}
+
+// ── Records kept for a flag, and the value they were kept under ────────────
+// `quietStats` keeps a record in storage.session that the next worker
+// believes: who is reading the logger. Such a record is true only for as long
+// as every worker since it was written ran with the flag on. A worker with
+// the flag off broadcasts to everyone, is told nothing and records nothing,
+// so a record that sat through one describes another time: after on, off, on
+// in one browser session it said "nobody is reading" to a logger that had
+// been opened in between.
+//
+// So the value each such flag had at the last worker start is itself on
+// record, in storage.local under FLAGS_SEEN, which the start-up read of the
+// memory cache carries at no call of its own. A start that finds a flag
+// switched differently removes the record kept under the other value before
+// anything acts on it, and only then notes the new value. With no flag ever
+// stored there is nothing to compare and nothing is written or removed.
+//
+// The order is such that a worker stopped half way never leaves a record that
+// will be believed: turning off, the note goes first and the record second;
+// turning on, the record goes first and the note last. Where the start-up
+// read failed the last value is not known: the record is removed and not
+// believed in this worker life, and the note is left for a start that can
+// read it. A flag whose value changes within a worker life (a later refresh
+// of the memory cache reads it differently) is dealt with the same way.
+// `privacyApplyOnChange` keeps one as well: what the browser's privacy
+// controls were last told. A worker with that flag off writes the controls
+// without looking at the record or touching it, so the same holds.
+const RECORD_KEYS = { quietStats: LOGGER_PAGES_KEY, privacyApplyOnChange: PRIVACY_APPLIED_KEY };
+// flag -> what this worker life forgets with the record.
+const RECORD_RESETS = {
+  quietStats: () => resetLoggerRecord(),
+  privacyApplyOnChange: () => { privacyApplied = null; privacyRecordStored = false; },
+};
+// flag -> true once this worker life has stopped believing what
+// storage.session holds for it: it starts from nothing and writes its own.
+const recordVoid = {};
+// flag -> the value this worker life last settled (absent before the first).
+const recordFlagSettled = {};
+// FLAGS_SEEN as this worker life read or wrote it; null while not known.
+let recordFlagsSeen = null;
+// Has this worker life been handed the flags and what they were last seen as,
+// or been told that they could not be read? From then on there is nothing
+// left to read for (`recordFlagsReady`).
+let recordFlagsNoted = false;
+let _recordFlagsChain = Promise.resolve();
+
+/**
+ * The flags have just been read (`refreshMemoryCache`): compare them with
+ * what they were last seen as. One comparison at a time. Never rejects: a
+ * step that fails leaves the distrust in place and is reported.
+ */
+function noteRecordFlags(seenStored, { read = true } = {}) {
+  recordFlagsNoted = true;
+  _recordFlagsChain = _recordFlagsChain
+    .then(() => settleRecordFlags(seenStored, read))
+    .catch((err) => { reportError('recordFlags', err); });
+  return _recordFlagsChain;
+}
+
+async function settleRecordFlags(seenStored, read) {
+  if (read && recordFlagsSeen === null) {
+    recordFlagsSeen = seenStored && typeof seenStored === 'object' && !Array.isArray(seenStored)
+      ? { ...seenStored }
+      : {};
+  }
+  const turnedOn = [];
+  const turnedOff = [];
+  for (const flag of Object.keys(RECORD_KEYS)) {
+    const on = isFeatureEnabled(flag);
+    // What it was: as this life settled it, else as the last start noted it,
+    // else not known, which is a change whichever way the flag is now.
+    const was = flag in recordFlagSettled
+      ? recordFlagSettled[flag]
+      : (recordFlagsSeen ? recordFlagsSeen[flag] === true : null);
+    recordFlagSettled[flag] = on;
+    if (was !== on) (on ? turnedOn : turnedOff).push(flag);
+  }
+  const changed = [...turnedOn, ...turnedOff];
+  if (changed.length === 0) return;
+  for (const flag of changed) {
+    recordVoid[flag] = true;
+    RECORD_RESETS[flag]();
+  }
+  const note = async (flags, value) => {
+    if (!recordFlagsSeen) return true; // never read: left for a start that can read it
+    const next = { ...recordFlagsSeen };
+    for (const flag of flags) {
+      if (value) next[flag] = true;
+      else delete next[flag];
+    }
+    try {
+      await setStorage(StorageKeys.FLAGS_SEEN, next);
+      recordFlagsSeen = next;
+      return true;
+    } catch (err) {
+      reportError('recordFlags:note', err);
+      return false;
+    }
+  };
+  if (turnedOff.length > 0) await note(turnedOff, false);
+  let removed = true;
+  try {
+    await chrome.storage.session.remove(changed.map((flag) => RECORD_KEYS[flag]));
+  } catch (err) {
+    removed = false;
+    // The privacy record may still be there: the unconditional path tries
+    // again before it writes (`dropPrivacyRecord`).
+    if (changed.includes('privacyApplyOnChange')) privacyRecordStored = true;
+    reportError('recordFlags:remove', err);
+  }
+  // Only a record that is gone may be followed by "this flag is on": with the
+  // note unwritten, the next start does all of this again.
+  if (turnedOn.length > 0 && removed) await note(turnedOn, true);
+}
+
+/**
+ * Resolves once this worker life knows what its record flags' records are
+ * worth: the flags have been read, and what they were last seen as, and the
+ * two have been compared (`settleRecordFlags`). Whatever believes a record,
+ * or chooses a path by a record flag, waits for this first. Never rejects.
+ *
+ * It waits for those two keys of storage.local and for nothing else. Not for
+ * the start: the start's critical stages include the rule-data pass and, on
+ * the first start after an install or an update, the index build, which
+ * takes seconds and can hang on a stuck IndexedDB transaction. A settings
+ * change that arrived during that waited for all of it, with every flag
+ * unset, before it was applied; before there were record flags it was
+ * applied at once.
+ *
+ * So: where the start's own read of the memory cache has delivered the two
+ * keys (or has failed to), there is nothing to wait for but a comparison
+ * that may be running. Where it has not yet, they are read here, in one
+ * call, and compared; the start's read of the same keys, when it comes,
+ * finds the comparison made and changes nothing. That read is the whole
+ * cost: for a user who never stored a flag, the earliest settings change of
+ * a worker life makes one read it did not make before, and no other call.
+ */
+async function recordFlagsReady() {
+  // Delivered already: nothing is read, and this is the two turns it was
+  // when it waited for a start that had long finished, so that the order of
+  // an ordinary start's calls is the recorded one.
+  await (recordFlagsNoted ? null : readRecordFlagsNow());
+  await _recordFlagsChain;
+}
+
+let _recordFlagsOwnRead = null;
+
+/**
+ * The two keys, read ahead of the start. A read that fails is what a failed
+ * start-up read is: the flags stay as they are, and no record is believed
+ * (`settleRecordFlags` with nothing read). Never rejects.
+ */
+function readRecordFlagsNow() {
+  if (!_recordFlagsOwnRead) {
+    _recordFlagsOwnRead = (async () => {
+      let data = null;
+      try {
+        data = await getStorageBulk([StorageKeys.FEATURE_FLAGS, StorageKeys.FLAGS_SEEN]);
+      } catch (err) {
+        if (!(err instanceof StorageReadError)) throw err;
+        reportError('recordFlags:storageRead', err);
+      }
+      // The start's own read came in while this one was out: its comparison stands.
+      if (recordFlagsNoted) return;
+      if (!data) {
+        await noteRecordFlags(undefined, { read: false });
+        return;
+      }
+      // The flags as stored, which is what the start's reads will make them.
+      cachedFeatureFlags = normalizeFeatureFlags(data[StorageKeys.FEATURE_FLAGS]);
+      cachedStoredFeatureFlags = data[StorageKeys.FEATURE_FLAGS];
+      await noteRecordFlags(data[StorageKeys.FLAGS_SEEN]);
+    })().catch((err) => { reportError('recordFlags:ownRead', err); });
+  }
+  return _recordFlagsOwnRead;
+}
+
+let loggerRecordEpoch = 0;
+
+/** The flag changed, or its record is not to be believed: forget who was reading. */
+function resetLoggerRecord() {
+  loggerRecordEpoch++;
+  _loggerRecordRead = null;
+  loggerPages.clear();
+  loggerPagesKnown = false;
+  loggerUndecided = false;
+  loggerQuestionOut = false;
+  const held = loggerHeld;
+  loggerHeld = [];
+  if (held.length === 0) return;
+  if (isFeatureEnabled('quietStats')) {
+    // Still held, now for the question that a missing record asks.
+    loggerHeld = held;
+    void readLoggerRecord(); // never rejects
+  } else {
+    // The flag went off with rows waiting: everyone is sent everything again.
+    for (const { at, make } of held) broadcastLoggerEvent(make(at));
+  }
+}
+
+function readLoggerRecord() {
+  if (!_loggerRecordRead) {
+    const epoch = loggerRecordEpoch;
+    _loggerRecordRead = recordFlagsReady()
+      .then(() => (recordVoid.quietStats ? null : readSessionNotes()))
+      .then((notes) => {
+        // Forgotten meanwhile (`resetLoggerRecord`), or a page has said hello.
+        if (epoch !== loggerRecordEpoch || loggerPagesKnown) return;
+        const stored = recordVoid.quietStats ? undefined : notes?.[LOGGER_PAGES_KEY];
+        if (Array.isArray(stored)) {
+          for (const id of stored) if (isLoggerPageId(id)) rememberLoggerPage(id);
+        } else {
+          loggerUndecided = true;
+        }
+        loggerPagesKnown = true;
+        releaseHeldLoggerEvents();
+      })
+      .catch((err) => { reportError('logger:record', err); });
+  }
+  return _loggerRecordRead;
+}
+
+const isLoggerPageId = (id) => typeof id === 'string' && id.length > 0 && id.length <= 64;
+
+function rememberLoggerPage(id) {
+  loggerPages.delete(id);
+  loggerPages.add(id);
+  while (loggerPages.size > LOGGER_PAGES_MAX) loggerPages.delete(loggerPages.values().next().value);
+}
+
+function storeLoggerPages() {
+  try {
+    // A write that is refused is made good by the answers: see the states above.
+    return Promise.resolve(chrome.storage.session.set({ [LOGGER_PAGES_KEY]: [...loggerPages] })).catch(() => { });
+  } catch {
+    return Promise.resolve();
+  }
+}
+
+/**
+ * Hand a row to the logger, if one is reading. `make(timestamp)` builds the
+ * row and is called only for a row that is sent. With `quietStats` off it is
+ * called at once and the row is broadcast, as it always was.
+ */
+function publishLoggerEvent(make) {
+  if (!isFeatureEnabled('quietStats')) {
+    broadcastLoggerEvent(make(Date.now()));
+    return;
+  }
+  const at = Date.now();
+  if (!loggerPagesKnown) {
+    holdLoggerEvent(at, make);
+    void readLoggerRecord(); // never rejects; `releaseHeldLoggerEvents` is its end
+    return;
+  }
+  if (loggerPages.size > 0) {
+    sendLoggerEvent(at, make);
+  } else if (loggerUndecided) {
+    if (loggerQuestionOut) {
+      holdLoggerEvent(at, make);
+    } else {
+      loggerQuestionOut = true;
+      sendLoggerEvent(at, make);
+    }
+  }
+}
+
+function holdLoggerEvent(at, make) {
+  loggerHeld.push({ at, make });
+  if (loggerHeld.length > LOGGER_HELD_MAX) loggerHeld.shift();
+}
+
+function releaseHeldLoggerEvents() {
+  if (!loggerPagesKnown || loggerHeld.length === 0) return;
+  const held = loggerHeld;
+  loggerHeld = [];
+  if (loggerPages.size > 0) {
+    for (const { at, make } of held) sendLoggerEvent(at, make);
+  } else if (loggerUndecided) {
+    // The oldest goes out as the question (unless one is out); the rest wait for its answer.
+    loggerHeld = held;
+    if (!loggerQuestionOut) {
+      loggerQuestionOut = true;
+      const { at, make } = loggerHeld.shift();
+      sendLoggerEvent(at, make);
+    }
+  }
+  // Nobody is reading: the held rows are dropped, unbuilt.
+}
+
+function sendLoggerEvent(at, make) {
+  const hello = loggerHello;
+  loggerRowsBuilt++;
+  let payload;
+  try {
+    payload = make(at);
+  } catch (err) {
+    // A row that cannot be built says nothing about who is reading. If it was
+    // to be the question, the next row is.
+    loggerQuestionOut = false;
+    reportError('logger:row', err);
+    return;
+  }
+  let sent;
+  try {
+    sent = chrome.runtime.sendMessage({ type: 'LOGGER_EVENT', payload });
+  } catch (err) {
+    sent = Promise.reject(err);
+  }
+  Promise.resolve(sent).then(
+    (answer) => loggerAnswered(hello, isLoggerPageId(answer?.logger) ? answer.logger : null),
+    () => loggerAnswered(hello, null), // no extension page is open at all
+  );
+}
+
+function loggerAnswered(hello, id) {
+  if (id) {
+    const news = !loggerPages.has(id) || loggerUndecided;
+    rememberLoggerPage(id);
+    loggerUndecided = false;
+    loggerQuestionOut = false;
+    if (news) {
+      void storeLoggerPages(); // never rejects
+      releaseHeldLoggerEvents();
+    }
+    return;
+  }
+  // Sent before the latest hello: it may have left before that page listened.
+  if (hello !== loggerHello) return;
+  if (loggerPages.size === 0 && !loggerUndecided) return;
+  loggerPages.clear();
+  loggerUndecided = false;
+  loggerQuestionOut = false;
+  loggerHeld = [];
+  void storeLoggerPages(); // never rejects
+}
+
+/**
+ * A logger page says that it reads. The answer says whether that made it a
+ * subscriber: only a page that was told `subscribed: true` says goodbye
+ * (src/options/logger-link.js), so with the flag off a closing options page
+ * sends nothing, as before there was anything to say.
+ *
+ * With the flag off this waits for what the start does anyway and makes no
+ * call of its own. With it on, the pages already on record are read first: a
+ * hello that starts a worker must not replace the record of a logger that
+ * has been reading in another tab all along.
+ */
+async function subscribeLogger(id) {
+  await recordFlagsReady();
+  if (!isFeatureEnabled('quietStats')) return { ok: true, subscribed: false };
+  if (!loggerPagesKnown) await readLoggerRecord();
+  loggerHello++;
+  rememberLoggerPage(id);
+  loggerPagesKnown = true;
+  loggerUndecided = false;
+  loggerQuestionOut = false;
+  releaseHeldLoggerEvents();
+  await storeLoggerPages();
+  return { ok: true, subscribed: true };
+}
+
+async function unsubscribeLogger(id) {
+  await recordFlagsReady();
+  if (!isFeatureEnabled('quietStats')) return { ok: true };
+  if (!loggerPagesKnown) await readLoggerRecord();
+  if (loggerPages.delete(id)) await storeLoggerPages();
+  return { ok: true };
+}
+
 async function refreshAllBadges() {
   const tabs = await chrome.tabs.query({});
+  // `quietStats` — this is the pass that puts every badge right, so it does
+  // not take the worker's word for what is showing.
+  badgeTextShown.clear();
   for (const tab of tabs) {
     if (tab.id != null) updateBadge(tab.id);
   }
 }
 
+// ── The badge (`quietStats`) ───────────────────────────────────────────────
+// What this worker life last asked Chrome to show on a tab, for as long as
+// nothing has cleared it since. A tab that is not in the map is one whose
+// badge is not known, and is set. Chrome drops a tab's own badge text when the
+// tab commits a new document, so the entry goes with the commit
+// (`forgetBadge` in `handleCommitted`); a worker that restarts knows nothing
+// and sets every tab once (`refreshAllBadges`).
+const badgeTextShown = new Map(); // tabId -> text
+// The colour never changes and is the same on every tab, so it is set as the
+// extension's default, without a tab: nothing a tab does can clear that, and
+// one call in a worker life is enough.
+let badgeColourSet = false;
+const badgeTimers = new Map(); // tabId -> the pause after an update
+const badgeDue = new Set(); // tabs whose count moved during their pause
+
+function badgeTextFor(tabId) {
+  if (cachedSettings?.showBadge === false) return '';
+  const count = tabStats.get(tabId)?.blocked || 0;
+  return count > 999 ? '999+' : count > 0 ? String(count) : '';
+}
+
+/**
+ * Show a tab's count now, then leave its badge alone for
+ * STATS_QUIET_INTERVAL_MS; a count that moves meanwhile is shown when the
+ * pause ends. A page that gets a hundred requests blocked while it loads has
+ * its badge set a few times, not a hundred. The last value always arrives:
+ * the pause is far shorter than the thirty seconds Chrome gives an idle
+ * worker, and a worker stopped abruptly has every badge put right by the next
+ * one (`refreshAllBadges`).
+ */
+function updateBadgeQuietly(tabId) {
+  if (badgeTimers.has(tabId)) {
+    badgeDue.add(tabId);
+    return;
+  }
+  showBadge(tabId);
+  badgeTimers.set(tabId, setTimeout(() => {
+    badgeTimers.delete(tabId);
+    if (badgeDue.delete(tabId)) updateBadgeQuietly(tabId);
+  }, CONFIG.STATS_QUIET_INTERVAL_MS));
+}
+
+function showBadge(tabId) {
+  const text = badgeTextFor(tabId);
+  if (text && !badgeColourSet) {
+    badgeColourSet = true;
+    chrome.action.setBadgeBackgroundColor({ color: '#E74C3C' }).catch(() => { badgeColourSet = false; });
+  }
+  if (badgeTextShown.get(tabId) === text) return;
+  badgeTextShown.set(tabId, text);
+  chrome.action.setBadgeText({ text, tabId }).catch(() => {
+    // Not shown after all (the tab is gone, as a rule): not known any more.
+    if (badgeTextShown.get(tabId) === text) badgeTextShown.delete(tabId);
+  });
+}
+
+/** The tab's badge is no longer what this worker set: the tab committed a new document, or closed. */
+function forgetBadge(tabId, { closed = false } = {}) {
+  badgeTextShown.delete(tabId);
+  if (!closed) return;
+  clearTimeout(badgeTimers.get(tabId));
+  badgeTimers.delete(tabId);
+  badgeDue.delete(tabId);
+}
+
 function updateBadge(tabId) {
   if (tabId == null || tabId < 0) return; // ignore non-tab requests (tabId = -1)
+
+  if (isFeatureEnabled('quietStats')) {
+    updateBadgeQuietly(tabId);
+    return;
+  }
+
+  // Set the old way (the flag is off, or not read yet): what the paced path
+  // believes this tab shows is no longer known to be so.
+  badgeTextShown.delete(tabId);
 
   if (cachedSettings?.showBadge === false) {
     chrome.action.setBadgeText({ text: '', tabId }).catch(() => { });
@@ -3487,22 +4980,69 @@ async function _applyUserFiltersNow(filtersText, { appendedLine } = {}) {
     });
   }
 
+  let appliedNetworkRules = 0;
+  const appliedIds = new Set();
+
+  // `userFiltersOneUpdate` — the removal and every add in one call.
+  //
+  // The steps below are a removal of every user rule, then an add for each
+  // fifty rules: three calls for a hundred rules. A worker that is stopped
+  // between them leaves the user with none of their network rules, or with
+  // the first fifty, hundred, ... of them. Where the text was changed the
+  // next worker start sees that the applied marker is not the text and
+  // applies again. Where the same text was applied again (saved unchanged
+  // from the options page) the marker already is the text, nothing applies
+  // again, and the rules stay missing until the user next edits their
+  // filters. Blocking rules and the user's own `@@` exceptions alike.
+  //
+  // One call cannot leave that: Chrome applies an `updateDynamicRules` whole
+  // or not at all, removals before additions. A worker stopped before Chrome
+  // has taken the call leaves the old rules live; stopped after, the new
+  // ones. Nothing in between exists.
+  //
+  // A batch Chrome refuses (a rule the preflight above could not vet, or no
+  // room left) changes nothing, so the old rules are still live, and which
+  // rule was at fault is found the way it always was: by the steps below,
+  // with the window they have. That is the one case left with a window, and
+  // it needs a rule Chrome refuses.
+  //
+  // And nothing to remove with nothing to add is no call at all: a filter
+  // text with no network line, which is every picker save of a user who has
+  // none, used to send an empty removal.
+  let replacedAtOnce = false;
+  if (isFeatureEnabled('userFiltersOneUpdate')) {
+    if (userRuleIds.length === 0 && vetted.length === 0) {
+      replacedAtOnce = true;
+    } else {
+      try {
+        await updateDynamicRules({ removeRuleIds: userRuleIds, addRules: vetted });
+        replacedAtOnce = true;
+        appliedNetworkRules = vetted.length;
+        for (const rule of vetted) appliedIds.add(rule.id);
+      } catch {
+        // Refused whole. The steps below say which rule, and report it.
+      }
+    }
+  }
+  // What the steps still have to add: everything, unless the one call did it.
+  const pending = replacedAtOnce ? [] : vetted;
+
   // Clear the existing user-range IDs first. If even the removal fails, old
   // rules stay active; report failure to the caller instead of recording
   // success — storage and DNR must not diverge silently.
-  try {
-    await chrome.declarativeNetRequest.updateDynamicRules({ removeRuleIds: userRuleIds });
-  } catch (err) {
-    reportError('userFilters:updateDynamicRules', err);
-    return { error: `Failed to apply user filters: ${err?.message || String(err)}` };
+  if (!replacedAtOnce) {
+    try {
+      await updateDynamicRules({ removeRuleIds: userRuleIds });
+    } catch (err) {
+      reportError('userFilters:updateDynamicRules', err);
+      return { error: `Failed to apply user filters: ${err?.message || String(err)}` };
+    }
   }
 
-  let appliedNetworkRules = 0;
-  const appliedIds = new Set();
-  for (let i = 0; i < vetted.length; i += USER_RULE_ADD_CHUNK) {
-    const chunk = vetted.slice(i, i + USER_RULE_ADD_CHUNK);
+  for (let i = 0; i < pending.length; i += USER_RULE_ADD_CHUNK) {
+    const chunk = pending.slice(i, i + USER_RULE_ADD_CHUNK);
     try {
-      await chrome.declarativeNetRequest.updateDynamicRules({ addRules: chunk });
+      await updateDynamicRules({ addRules: chunk });
       appliedNetworkRules += chunk.length;
       for (const rule of chunk) appliedIds.add(rule.id);
     } catch (chunkErr) {
@@ -3511,7 +5051,7 @@ async function _applyUserFiltersNow(filtersText, { appendedLine } = {}) {
       // subsequent call fails identically, so the per-rule retry degenerates
       // into 50 guaranteed failures per chunk and never converges. Stop.
       if (isDnrCapacityError(chunkErr)) {
-        const remaining = vetted.length - i;
+        const remaining = pending.length - i;
         skipped.push({
           id: chunk[0]?.id ?? null,
           reason: `dynamic rule capacity reached — ${remaining} rule(s) not applied: ${chunkErr?.message || String(chunkErr)}`,
@@ -3521,17 +5061,17 @@ async function _applyUserFiltersNow(filtersText, { appendedLine } = {}) {
       // Chunk rejected — isolate the offender(s) by retrying rule-by-rule.
       for (const rule of chunk) {
         try {
-          await chrome.declarativeNetRequest.updateDynamicRules({ addRules: [rule] });
+          await updateDynamicRules({ addRules: [rule] });
           appliedNetworkRules += 1;
           appliedIds.add(rule.id);
         } catch (ruleErr) {
           if (isDnrCapacityError(ruleErr)) {
-            const remaining = vetted.length - i - chunk.indexOf(rule);
+            const remaining = pending.length - i - chunk.indexOf(rule);
             skipped.push({
               id: rule.id,
               reason: `dynamic rule capacity reached — ${remaining} rule(s) not applied: ${ruleErr?.message || String(ruleErr)}`,
             });
-            i = vetted.length; // stop the outer loop too
+            i = pending.length; // stop the outer loop too
             break;
           }
           skipped.push({ id: rule.id, reason: ruleErr?.message || String(ruleErr) });
@@ -3593,7 +5133,7 @@ async function _applyUserFiltersNow(filtersText, { appendedLine } = {}) {
   _inFlightRules.clear();
   await db.clearPageBundles();
 
-  // A user exception for a generic list selector can only be honoured by
+  // A user exception for a generic list selector can only be honored by
   // taking that selector out of the shared generic sheet, which is decided
   // when the index is built (publishGenericCosmetics). Compare against the
   // exception list the current split was built with — not against the
@@ -3608,6 +5148,14 @@ async function _applyUserFiltersNow(filtersText, { appendedLine } = {}) {
   if (splitIsStale && (await db.hasFilterSources().catch(() => false))) {
     await queueActiveIndexRebuild();
   }
+
+  // `docStartScriptlets` — the user's table is put on record as behind their
+  // rules; compiling it is started and not waited for. This can reject (the
+  // record could not be written), so it stands after everything that must
+  // happen once the new rules are stored, the cache clears above among them,
+  // and only the applied marker stands behind it: an apply cut short here is
+  // applied again.
+  await rebuildScriptletTables({ userOnly: true });
 
   // §4.15 — the marker is written LAST, after every piece of state it
   // certifies. It is the sole guard that lets startup skip the re-apply, so a
@@ -3793,6 +5341,8 @@ const PICKER_EXTENDED_MARKER = /#[@?$%+]/;
 // The picker's own hostname (the page's host less `www.`) for a scoped hide
 // or `domain=`: ASCII lowercase labels, no wildcard, list or negation.
 const PICKER_HOSTNAME = /^[a-z0-9-]+(?:\.[a-z0-9-]+)*$/;
+// The longest a hostname can be (253 characters as written).
+const MAX_HOSTNAME_LENGTH = 253;
 // A last label the URL parser reads as a number (WHATWG "ends in a number":
 // decimal, or `0x` hex), and the dotted quad it then serializes the host as.
 // The parser yields no other numeric-tailed host, so nothing it produces is
@@ -3837,13 +5387,27 @@ function rustTrim(text) {
 
 /** Would a rule scoped to `host` reach past one site? See 3. above. */
 function isPickerScopeTooBroad(host) {
-  return isPublicSuffix(host)
+  // Longer than a hostname can be: not a host to block, and no scope.
+  return host.length > MAX_HOSTNAME_LENGTH
+    || isPublicSuffix(host)
     || (PICKER_NUMERIC_TAIL.test(host) && !PICKER_IPV4.test(host))
     // Code review R10 — the list's implicit `*` rule: a single label it does
     // not know (`lan`, `local`, `corp`, `home`) is a suffix all the same, so
     // `lan##.login-form` reached every *.lan router page. `localhost` too:
     // every *.localhost is loopback. A bracketed IPv6 literal is one host.
-    || (!host.startsWith('[') && !host.replace(/\.+$/, '').includes('.'));
+    || isPickerSingleLabel(host);
+}
+
+/**
+ * Its trailing dots aside, has `host` no dot? Counted by hand:
+ * `host.replace(/\.+$/, '')` is quadratic in a run of dots that is not at the
+ * end, and a renderer chooses the `||` host of an APPEND_USER_FILTER line.
+ */
+function isPickerSingleLabel(host) {
+  if (host.startsWith('[')) return false;
+  let end = host.length;
+  while (end > 0 && host.charCodeAt(end - 1) === 46) end -= 1;
+  return end === 0 || host.lastIndexOf('.', end - 1) === -1;
 }
 
 /**
@@ -4232,7 +5796,7 @@ async function rebuildAllowlistRules(allowlist) {
 
   applyAllowlistPriorityBand(newRules);
 
-  await chrome.declarativeNetRequest.updateDynamicRules({
+  await updateDynamicRules({
     removeRuleIds: allowlistRuleIds,
     addRules: newRules,
   });
@@ -4254,22 +5818,24 @@ const RULESET_GROUPS = {
 let RULESET_RULE_COUNTS = {
   // Keep in sync with rules/ruleset-counts.json (the authoritative build
   // artifact loaded just below) — e.g. system-unbreak gained a scoped-gstatic
-  // rule (18 → 19).
+  // rule (18 → 19). The large lists fell to one file each when bare
+  // `||host^` filters began to share `requestDomains` rules: a stale number
+  // here that is too high makes the budget fallback skip a ruleset that fits.
   'system-unbreak': 19,
-  'ubo-unbreak': 1479,
-  'anti-adblock': 4172,
-  'malware': 5236,
-  'ubo-filters': 4579,
+  'ubo-unbreak': 1504,
+  'anti-adblock': 1220,
+  'malware': 9023,
+  'ubo-filters': 3770,
   'ubo-filters_2': 0,
-  'ubo-cookie-annoyances': 46,
-  'ubo-quick-fixes': 28,
-  'annoyances': 272,
-  'easyprivacy': 25000,
-  'easyprivacy_2': 25000,
-  'easyprivacy_3': 3411,
-  'easylist': 25000,
-  'easylist_2': 25000,
-  'easylist_3': 15183,
+  'ubo-cookie-annoyances': 51,
+  'ubo-quick-fixes': 25,
+  'annoyances': 173,
+  'easyprivacy': 9012,
+  'easyprivacy_2': 0,
+  'easyprivacy_3': 0,
+  'easylist': 4022,
+  'easylist_2': 0,
+  'easylist_3': 0,
   'easylist_4': 0,
 };
 
@@ -4501,12 +6067,18 @@ async function _applyRulesetsNow() {
   let deltaOnly = false;
   let toEnable = enableRulesetIds;
   let toDisable = disableRulesetIds;
+  // What Chrome has enabled, for as long as nothing below has changed it. On
+  // a start where nothing is to be done this one reading also serves the log
+  // line and the map this returns: they used to ask twice more.
+  let enabledNow = null;
   if (isFeatureEnabled('rulesetDeltaApply')) {
     try {
-      const alreadyEnabled = new Set(await chrome.declarativeNetRequest.getEnabledRulesets());
+      const alreadyEnabledIds = await chrome.declarativeNetRequest.getEnabledRulesets();
+      const alreadyEnabled = new Set(alreadyEnabledIds);
       toEnable = enableRulesetIds.filter((id) => !alreadyEnabled.has(id));
       toDisable = disableRulesetIds.filter((id) => alreadyEnabled.has(id));
       deltaOnly = true;
+      enabledNow = alreadyEnabledIds;
     } catch (snapshotErr) {
       console.warn('[AdBlock] Could not read enabled rulesets; applying the full set:', snapshotErr?.message || snapshotErr);
     }
@@ -4515,6 +6087,7 @@ async function _applyRulesetsNow() {
   try {
     // 1. Try batch operation first (most efficient)
     if (!deltaOnly || toEnable.length > 0 || toDisable.length > 0) {
+      enabledNow = null; // about to change
       await chrome.declarativeNetRequest.updateEnabledRulesets({
         enableRulesetIds: toEnable,
         disableRulesetIds: toDisable,
@@ -4538,14 +6111,17 @@ async function _applyRulesetsNow() {
     }
   }
 
-  try {
-    const enabledRulesets = await chrome.declarativeNetRequest.getEnabledRulesets();
-    log('[AdBlock] Enabled static rulesets:', enabledRulesets.join(', '));
-  } catch (err) {
-    console.warn('[AdBlock] Failed to read enabled static rulesets:', err);
+  if (!enabledNow) {
+    try {
+      enabledNow = await chrome.declarativeNetRequest.getEnabledRulesets();
+    } catch (err) {
+      console.warn('[AdBlock] Failed to read enabled static rulesets:', err);
+    }
   }
+  if (enabledNow) log('[AdBlock] Enabled static rulesets:', enabledNow.join(', '));
 
-  return getEffectiveEnabledRulesetsMap();
+  // Without a reading (the read just failed) the map asks once more itself.
+  return getEffectiveEnabledRulesetsMap(enabledNow);
 }
 
 // Debounced cosmetic index rebuild — toggling several rulesets in quick
@@ -4605,13 +6181,14 @@ function setRulesetEnabled(rulesetId, enabled) {
     await setStorage(StorageKeys.ENABLED_RULESETS, meta);
 
     const enabledMap = await _applyRulesetsNow();
-    scheduleActiveIndexRebuild();
+    void scheduleActiveIndexRebuild();
     return enabledMap;
   });
 }
 
-async function getEffectiveEnabledRulesetsMap() {
-  const activeRulesets = new Set(await chrome.declarativeNetRequest.getEnabledRulesets().catch(() => []));
+/** @param {string[]|null} [enabledIds] what Chrome has enabled, when the caller has just read it */
+async function getEffectiveEnabledRulesetsMap(enabledIds = null) {
+  const activeRulesets = new Set(enabledIds ?? await chrome.declarativeNetRequest.getEnabledRulesets().catch(() => []));
   const effective = normalizeEnabledRulesetsMap({});
 
   for (const listId of ALL_KNOWN_LIST_IDS) {
@@ -4675,6 +6252,7 @@ const TRUSTED_ONLY_SCRIPTLETS = new Set([
   'trusted-set-constant', 'tsc', 'trusted-set',
   'trusted-click-element', 'tce',
   'trusted-edit-inbound-object', 'trusted-prevent-dom-bypass',
+  'trusted-replace-argument', 'trusted-suppress-native-method',
   'trusted-replace-fetch-response', 'trfr', 'trusted-rpfr',
   'trusted-replace-xhr-response', 'trxr',
   'trusted-set-cookie', 'trusted-set-cookie-reload',
@@ -4701,7 +6279,10 @@ const TRUSTED_FILTER_LIST_IDS = new Set(ALL_KNOWN_LIST_IDS);
  * corpus names scriptlets with no implementation, and until now nothing in the
  * worker, popup, options page or build read `getUnknownScriptlets()`, so a
  * coverage regression was invisible in production. `refusedUntrusted` counts
- * specs this gate dropped. Both surface through GET_ERROR_REPORT.
+ * specs this gate dropped, and `heldOnShieldHosts` the specs not dispatched
+ * beside the YouTube shield (SHIELD_HELD_SCRIPTLETS): a rule that is held back
+ * must not do nothing without a trace. All three surface through
+ * GET_ERROR_REPORT.
  *
  * Bounded: a hostile page cannot make either map grow without limit.
  */
@@ -4709,6 +6290,7 @@ const MAX_SCRIPTLET_DIAGNOSTIC_KEYS = 200;
 const scriptletDiagnostics = {
   unknown: new Map(),           // name -> misses observed in pages
   refusedUntrusted: new Map(),  // name -> specs refused by the trust gate
+  heldOnShieldHosts: new Map(), // name -> specs held back on the shield's hosts
 };
 // REVIEW-2026-09 §5.4 — CHECK_SEMANTIC_AD counters. `attempted` counts texts
 // that passed validation and reached the engine call; `refused` counts the
@@ -4718,6 +6300,11 @@ const scriptletDiagnostics = {
 // is otherwise a silent defense.
 let semanticChecksAttempted = 0;
 let semanticChecksRefused = 0;
+// Injections Chrome refused because the document they named was gone by then
+// (`injectionTargetGone`). A plain total: nothing about the page is kept.
+// Like the maps above it lives as long as the worker does and is emptied by
+// CLEAR_ERROR_REPORT, so it is read soon after what it is to measure.
+let scriptletInjectionsPastTheirDocument = 0;
 
 function bumpScriptletDiagnostic(map, name, count) {
   const key = typeof name === 'string' ? name.slice(0, 100) : String(name).slice(0, 100);
@@ -4734,8 +6321,11 @@ function scriptletDiagnosticsSnapshot() {
     unknownTotal: total(scriptletDiagnostics.unknown),
     refusedUntrusted: toObject(scriptletDiagnostics.refusedUntrusted),
     refusedUntrustedTotal: total(scriptletDiagnostics.refusedUntrusted),
+    heldOnShieldHosts: toObject(scriptletDiagnostics.heldOnShieldHosts),
+    heldOnShieldHostsTotal: total(scriptletDiagnostics.heldOnShieldHosts),
     semanticChecksAttempted,
     semanticChecksRefused,
+    injectionsPastTheirDocument: scriptletInjectionsPastTheirDocument,
   };
 }
 
@@ -4761,15 +6351,20 @@ function isTrustedScriptletSource(rule, origin) {
   return TRUSTED_FILTER_LIST_IDS.has(listId);
 }
 
+/**
+ * The trust gate as one question: may a rule from `origin` run at all? Asked
+ * here for every page lookup, and by the scriptlet-table compiler for every
+ * rule it is about to put where no lookup will see it (`docStartScriptlets`).
+ */
+function mayRunScriptlet(rule, origin) {
+  return !TRUSTED_ONLY_SCRIPTLETS.has(rule?.name) || isTrustedScriptletSource(rule, origin);
+}
+
 /** Drop specs naming a trust-gated scriptlet that `origin` may not invoke. */
 function filterTrustedScriptlets(rules, origin) {
   const allowed = [];
   for (const rule of rules) {
-    if (!TRUSTED_ONLY_SCRIPTLETS.has(rule?.name)) {
-      allowed.push(rule);
-      continue;
-    }
-    if (isTrustedScriptletSource(rule, origin)) {
+    if (mayRunScriptlet(rule, origin)) {
       allowed.push(rule);
       continue;
     }
@@ -4779,22 +6374,139 @@ function filterTrustedScriptlets(rules, origin) {
 }
 
 /**
+ * Scriptlets that did not exist when the YouTube shield was last tested beside
+ * the rest of the bundle (plan item 13, first leg; aliases included). The
+ * shield's hosts are where a new hook costs most and where nothing here can
+ * check it, so a rule naming one of these is not dispatched on them until
+ * `shieldHostNewScriptlets` is on. Elsewhere they are scriptlets like any
+ * other.
+ */
+const SHIELD_HELD_SCRIPTLETS = new Set([
+  'noeval-if', 'prevent-eval-if',
+  'prevent-bab', 'nobab', 'bab-defuser',
+  'trusted-suppress-native-method',
+  'trusted-replace-argument',
+  'nowebrtc',
+]);
+
+/**
+ * Everything one frame is to run: the rules that matched its hostname, plus
+ * the scriptlets the user's settings add to a top frame. Shared by
+ * GET_INIT_DATA and the `docStartScriptlets` fallback so the two can never
+ * disagree about a frame.
+ */
+function frameScriptlets({ hostname, settings, isTopFrame, scriptletRules, countHeld = true }) {
+  const youtubeHostnames = new Set(YOUTUBE_SHIELD_TARGETS.map(t => t.hostname));
+  // The one gate for scriptlets held back beside the shield: every way a
+  // frame's scriptlets leave the worker (injected before the reply, handed
+  // over in it, injected by the fallback) is built from this list.
+  const scriptletsToRun = youtubeHostnames.has(hostname) && !isFeatureEnabled('shieldHostNewScriptlets')
+    ? scriptletRules.filter((rule) => {
+      if (!SHIELD_HELD_SCRIPTLETS.has(rule?.name)) return true;
+      // Once for a frame: the fallback goes over the list the reply was built from.
+      if (countHeld) bumpScriptletDiagnostic(scriptletDiagnostics.heldOnShieldHosts, rule.name, 1);
+      return false;
+    })
+    : [...scriptletRules];
+
+  if (!youtubeHostnames.has(hostname) && isTopFrame && settings.fingerprintProtection === true) {
+    scriptletsToRun.push({ name: 'fingerprint-noise', args: [] });
+    scriptletsToRun.push({ name: 'battery-spoof', args: [] });
+  }
+  if (isTopFrame && settings.enhancedStealth === true) {
+    scriptletsToRun.push({ name: 'bot-stealth', args: [settings.stealthPersona || 'default'] });
+  }
+  if (isTopFrame && settings.stealthPersona && settings.stealthPersona !== 'default') {
+    scriptletsToRun.push({ name: 'persona-spoof', args: [settings.stealthPersona] });
+  }
+  return scriptletsToRun;
+}
+
+/**
+ * `docStartScriptlets` — drop specs naming a scriptlet the bundle does not
+ * have, counting each miss when asked to.
+ *
+ * On the executeScript path the page bundle counts these and
+ * `executeScriptlets` carries the counters back (§5.22). The document-start
+ * boot sends nothing back, so the worker counts them itself, from the same
+ * names (src/shared/scriptlet-names.js is pinned against the registry), and
+ * spares the page the dead entries.
+ */
+function knownScriptletsOnly(specs, { count }) {
+  const known = [];
+  for (const spec of specs) {
+    if (KNOWN_SCRIPTLET_NAMES.has(spec?.name)) {
+      known.push(spec);
+    } else if (count) {
+      bumpScriptletDiagnostic(scriptletDiagnostics.unknown, spec?.name, 1);
+    }
+  }
+  return known;
+}
+
+/**
+ * `docStartScriptlets` — the specs a frame's boot reports having run from
+ * tables, out of a SCRIPTLETS_UNDELIVERED message. Everything here is
+ * renderer-supplied: each entry must be a string holding a JSON list of
+ * `[name, args]` pairs, within the bounds a relay keeps to. Anything else is
+ * read as "nothing ran", which is what a frame with no boot reports.
+ *
+ * @returns {Set<string>|null} encoded specs to leave out of the injection;
+ *   null when the report says it is not known what ran
+ */
+function earlyRunFromReport(payload) {
+  if (payload?.ranUnknown === true) return null;
+  const ran = new Set();
+  const told = payload?.ran;
+  if (!Array.isArray(told) || told.length > EARLY_RUN_MAX_ENTRIES) return ran;
+  let chars = 0;
+  for (const text of told) {
+    if (typeof text !== 'string') return ran;
+    chars += text.length;
+  }
+  if (chars > EARLY_RUN_MAX_CHARS) return ran;
+  for (const text of told) {
+    let pairs;
+    try {
+      pairs = JSON.parse(text);
+    } catch {
+      continue;
+    }
+    if (!Array.isArray(pairs)) continue;
+    for (const pair of pairs) {
+      if (!Array.isArray(pair) || typeof pair[0] !== 'string' || !Array.isArray(pair[1])) continue;
+      ran.add(encodeScriptletSpec({ name: pair[0], args: pair[1] }));
+    }
+  }
+  return ran;
+}
+
+/**
  * Inject scriptlets into a tab/frame via chrome.scripting.executeScript
  * in the MAIN world — this allows intercepting window-level properties.
+ *
+ * Only a name and its arguments cross into the page. A stored rule also
+ * carries every domain it is scoped to and excluded from — the user's own
+ * rules for other sites among them — and the injected function runs where the
+ * page can replace the array iterator and read whatever is walked with it.
  */
-async function injectScriptlets(tabId, frameId, scriptletRules) {
+async function injectScriptlets(tabId, frameId, scriptletRules, documentId = null) {
   if (!scriptletRules || scriptletRules.length === 0) return;
 
   try {
-    const registryReady = await ensureScriptletRegistry(tabId, frameId);
+    const registryReady = await ensureScriptletRegistry(tabId, frameId, documentId);
     if (!registryReady) return;
 
+    const specs = scriptletRules.map((rule) => ({
+      name: rule.name,
+      args: Array.isArray(rule.args) ? rule.args : [],
+    }));
     const [{ result: diagnostics = null } = {}] = await chrome.scripting.executeScript({
-      target: { tabId, frameIds: [frameId] },
+      target: injectionTarget(tabId, frameId, documentId),
       world: 'MAIN',
       injectImmediately: true,
       func: executeScriptlets,
-      args: [SCRIPTLET_REGISTRY_KEY, scriptletRules],
+      args: [SCRIPTLET_REGISTRY_KEY, specs],
     });
 
     // §5.22 — pull the page bundle's unknown-name counters back across the
@@ -4802,10 +6514,67 @@ async function injectScriptlets(tabId, frameId, scriptletRules) {
     // runs in the page's MAIN world and cannot message the worker.
     recordUnknownScriptletsFromPage(diagnostics);
   } catch (err) {
-    if (!err.message?.includes('No frame with id')) {
+    if (!injectionTargetGone(err, documentId)) {
       reportError('scriptlet:inject', err);
     }
   }
+}
+
+/**
+ * Where an injection goes.
+ *
+ * Every injection is the answer to a message from one document, and it is
+ * five `executeScript` calls behind several awaits. Named by frame, one that
+ * loses a race with a reload or a redirect lands in whatever document the
+ * frame holds by then: the old page's scriptlets run in the new page, and
+ * after a navigation to another site, one site's scriptlets run on the other.
+ * Named by document (`documentIds`), the call reaches that document or none:
+ * Chrome refuses it when the document is gone, which `injectionTargetGone`
+ * takes for what it is.
+ *
+ * By document (`documentId` given), always, for the two injections the
+ * document-start path makes into a top-level document: the fallback after a
+ * hand-over nobody took, and a document that said it is left to the worker.
+ * The next document in that tab has a registered boot of its own, which runs
+ * its own specs and shares no guard with the injected bundle, so an injection
+ * by frame id that lost the race would run them there a second time.
+ *
+ * On the path that injects every document (`docStartScriptlets` off, and
+ * every frame under it) the flag `injectByDocument` decides. Off, which is
+ * how it ships, that path names the frame exactly as it always has: those
+ * arguments do not move until the flag does. On, it names the document too.
+ * The flag is there because the one way this can go wrong is silent and
+ * reaches every user: should Chrome not find a live document by the id its
+ * sender carried, the page runs without its scriptlets and nothing says so
+ * but the counter below.
+ *
+ * By frame also wherever there is no document id to name. Chrome has put one
+ * on every sender since 106 and the floor is 130, so that is a sender this
+ * worker did not get from Chrome (`senderDocumentId`).
+ */
+function injectionTarget(tabId, frameId, documentId) {
+  return documentId === null ? { tabId, frameIds: [frameId] } : { tabId, documentIds: [documentId] };
+}
+
+/**
+ * Did an injection fail only because what it was meant for is no longer
+ * there? Then there is nothing to do and nothing to report. A frame that is
+ * gone has always been quiet. A named document that is gone, or whose tab is,
+ * is the very race the name is there for: a quiet no-op.
+ */
+function injectionTargetGone(err, documentId) {
+  const message = err?.message;
+  if (message?.includes('No frame with id')) return true;
+  if (documentId === null) return false;
+  // Counted, because it is quiet: named by frame, this injection would have
+  // reached whatever document took this one's place (GET_ERROR_REPORT,
+  // `scriptlets.injectionsPastTheirDocument`). A tab that closed is quiet too
+  // and is not counted: nothing took its place.
+  if (message?.includes('No document with id') === true) {
+    scriptletInjectionsPastTheirDocument += 1;
+    return true;
+  }
+  return message?.includes('No tab with id') === true;
 }
 
 /**
@@ -4859,10 +6628,17 @@ function verifyScriptletRegistry(key) {
     const reg = desc.value;
     if (!reg || typeof reg.run !== 'function') return false;
     if (!Object.isFrozen(reg)) return false;
-    const allowedKeys = ['run', 'getUnknownScriptlets'];
+    // Index loops, not `includes`/`every`: this runs in the page's world, where
+    // every Array.prototype method is the page's to replace.
     const ownKeys = Reflect.ownKeys(reg);
-    if (!ownKeys.includes('run')) return false;
-    return ownKeys.every((k) => allowedKeys.includes(k) && typeof reg[k] === 'function');
+    let hasRun = false;
+    for (let i = 0; i < ownKeys.length; i++) {
+      const k = ownKeys[i];
+      if (k === 'run') hasRun = true;
+      else if (k !== 'getUnknownScriptlets') return false;
+      if (typeof reg[k] !== 'function') return false;
+    }
+    return hasRun;
   } catch {
     return false;
   }
@@ -4895,10 +6671,10 @@ function seedBootKey(key) {
   return globalThis.__nullifyBootKey === key;
 }
 
-async function ensureScriptletRegistry(tabId, frameId) {
+async function ensureScriptletRegistry(tabId, frameId, documentId = null) {
   try {
     const [{ result: ready = false } = {}] = await chrome.scripting.executeScript({
-      target: { tabId, frameIds: [frameId] },
+      target: injectionTarget(tabId, frameId, documentId),
       world: 'MAIN',
       injectImmediately: true,
       func: verifyScriptletRegistry,
@@ -4908,7 +6684,7 @@ async function ensureScriptletRegistry(tabId, frameId) {
     if (ready === true) return true;
 
     const [{ result: seeded = false } = {}] = await chrome.scripting.executeScript({
-      target: { tabId, frameIds: [frameId] },
+      target: injectionTarget(tabId, frameId, documentId),
       world: 'MAIN',
       injectImmediately: true,
       func: seedBootKey,
@@ -4921,7 +6697,7 @@ async function ensureScriptletRegistry(tabId, frameId) {
     if (!seeded) return false;
 
     await chrome.scripting.executeScript({
-      target: { tabId, frameIds: [frameId] },
+      target: injectionTarget(tabId, frameId, documentId),
       world: 'MAIN',
       injectImmediately: true,
       files: [runtimeAssetPath('scriptlets-world.js')],
@@ -4932,7 +6708,7 @@ async function ensureScriptletRegistry(tabId, frameId) {
     // and the object sitting at the key is page-controlled — verify the
     // registry's exact shape before any specs are ever handed to it.
     const [{ result: verified = false } = {}] = await chrome.scripting.executeScript({
-      target: { tabId, frameIds: [frameId] },
+      target: injectionTarget(tabId, frameId, documentId),
       world: 'MAIN',
       injectImmediately: true,
       func: verifyScriptletRegistry,
@@ -4941,7 +6717,7 @@ async function ensureScriptletRegistry(tabId, frameId) {
 
     return verified === true;
   } catch (err) {
-    if (!err.message?.includes('No frame with id')) {
+    if (!injectionTargetGone(err, documentId)) {
       reportError('scriptlet:bootstrap', err);
     }
     return false;
@@ -4957,9 +6733,11 @@ function executeScriptlets(key, specs) {
   const registry = window[key];
   if (!registry || typeof registry.run !== 'function') return null;
 
-  for (const spec of specs) {
+  // An index loop: `for…of` walks Array.prototype[Symbol.iterator], which is
+  // the page's to replace, and would hand it each spec.
+  for (let i = 0; i < specs.length; i++) {
     try {
-      registry.run(spec.name, spec.args);
+      registry.run(specs[i].name, specs[i].args);
     } catch { }
   }
 
@@ -5045,6 +6823,13 @@ const MESSAGE_SENDER_POLICY = {
   APPEND_USER_FILTER: SENDER_ANY,     // element picker; single validated line
   REPORT_CONTENT_ERROR: SENDER_ANY,
   CHECK_SEMANTIC_AD: SENDER_ANY,
+  // docStartScriptlets: "no boot took this frame's specs". Carries nothing the
+  // worker acts on; the frame is the sender's own and the specs are recomputed.
+  SCRIPTLETS_UNDELIVERED: SENDER_ANY,
+  // "Is this host a public suffix?", so that the element picker, the popup
+  // and the options page need not carry the table. The answer is the public
+  // list's and says nothing about the user.
+  ARE_PUBLIC_SUFFIXES: SENDER_ANY,
 
   // Extension pages only — settings/allowlist/filter/ruleset writers, bulk
   // readers of user data, diagnostics, and destructive operations.
@@ -5069,6 +6854,9 @@ const MESSAGE_SENDER_POLICY = {
   GET_DAILY_BLOCKED_TOTAL: SENDER_EXTENSION_PAGE,
   CHECK_FILTER_UPDATES: SENDER_EXTENSION_PAGE,
   GET_ERROR_REPORT: SENDER_EXTENSION_PAGE,
+  GET_SCRIPTLET_PATH_STATUS: SENDER_EXTENSION_PAGE, // options page: is the early path in use?
+  LOGGER_SUBSCRIBE: SENDER_EXTENSION_PAGE,   // `quietStats`: the logger page is open
+  LOGGER_UNSUBSCRIBE: SENDER_EXTENSION_PAGE, // and is closing
   CLEAR_ERROR_REPORT: SENDER_EXTENSION_PAGE,
 };
 
@@ -5086,6 +6874,10 @@ const NEEDS_CRITICAL_CACHE = new Set([
   'GET_TAB_STATS',
   'GET_DAILY_BLOCKED_TOTAL',
   'GET_INIT_DATA',
+  'SCRIPTLETS_UNDELIVERED', // reads the allowlist, like GET_INIT_DATA
+  // Reads the flag and the registration's state: answered from a worker that
+  // has not loaded its flags yet, the options page was told "flag unset".
+  'GET_SCRIPTLET_PATH_STATUS',
 ]);
 
 /**
@@ -5159,7 +6951,11 @@ function isExtensionPageSender(sender) {
  * hostname visits both keys.
  */
 function ruleLookupHostname(input) {
-  return normalizeHostname(input, { stripWww: false });
+  const hostname = normalizeHostname(input, { stripWww: false });
+  // No document is served from a name longer than a hostname can be, and a
+  // renderer chooses this string (`payload.hostname` of a frame that has no
+  // URL of its own). Every lookup made with it walks the name label by label.
+  return hostname.length > MAX_HOSTNAME_LENGTH ? '' : hostname;
 }
 
 function hostnameFromSenderUrl(url) {
@@ -5254,69 +7050,148 @@ async function handleMessage(message, sender) {
       const hostname = resolveRequestHostname(sender, payload?.hostname);
       const [isAllowed, settings, cosmeticBundle, scriptletRules] = await Promise.all([
         isHostnameAllowedCached(hostname),
-        getStorageOrDefault(StorageKeys.SETTINGS, {}),
+        storedOrDefault(StorageKeys.SETTINGS, {}),
         getCosmeticBundleForPage(hostname),
         getScriptletRulesForPage(hostname),
       ]);
 
       const isTopFrame = (sender.frameId || 0) === 0;
 
-      if (!isAllowed && sender.tab?.id) {
-        const scriptletsToRun = [...scriptletRules];
+      // `docStartScriptlets` — with the flag on the specs of a top-level
+      // document travel in this reply and the content script hands them to
+      // the registered boot: no executeScript, and the reply no longer waits
+      // behind five of them. The same holds while a boot may still be
+      // registered although the flag is not on (`docStartHandsOver`).
+      //
+      // Top-level documents only. The pair and the tables are registered with
+      // `allFrames: false`, and each of them does nothing in a frame even
+      // where a registration says otherwise (src/shared/left-to-worker.js). So
+      // a frame holds no boot that could have run anything: it is injected
+      // right here, exactly as without the flag, its reply carries no
+      // `scriptlets` field, and nothing is asked about what is registered on
+      // its account.
+      //
+      // A top-level document can say the same of itself (`payload.declined`:
+      // a window its opener could have prepared, a page being prerendered).
+      // Its content script asks the question the relay asks, in the relay's
+      // world and by the same function, so when it says so that relay has
+      // said nothing and no boot has run anything: the injection here is the
+      // only run. The field comes from a renderer. A false "yes" buys what
+      // every document gets without the flag, an injection into the sender's
+      // own frame; anything but `true` is the hand-over it had coming.
+      const handsOver = isTopFrame && (await docStartHandsOver());
+      const declined = handsOver && payload?.declined === true;
+      const docStart = handsOver && !declined;
+      let handedOver = '';
 
-        const youtubeHostnames = new Set(YOUTUBE_SHIELD_TARGETS.map(t => t.hostname));
-        if (!youtubeHostnames.has(hostname) && isTopFrame && settings.fingerprintProtection === true) {
-          scriptletsToRun.push({ name: 'fingerprint-noise', args: [] });
-          scriptletsToRun.push({ name: 'battery-spoof', args: [] });
-        }
-        if (isTopFrame && settings.enhancedStealth === true) {
-          scriptletsToRun.push({ name: 'bot-stealth', args: [settings.stealthPersona || 'default'] });
-        }
-        if (isTopFrame && settings.stealthPersona && settings.stealthPersona !== 'default') {
-          scriptletsToRun.push({ name: 'persona-spoof', args: [settings.stealthPersona] });
-        }
+      if (!isAllowed && sender.tab?.id) {
+        const scriptletsToRun = frameScriptlets({ hostname, settings, isTopFrame, scriptletRules });
         if (scriptletsToRun.length > 0) {
-          await injectScriptlets(sender.tab.id, sender.frameId || 0, scriptletsToRun);
+          if (docStart) {
+            handedOver = encodeScriptletSpecs(knownScriptletsOnly(scriptletsToRun, { count: true }));
+          } else {
+            // A declined top-level document is injected by document, not by
+            // frame (`injectionTarget`). Everything else here is the path that
+            // injects every document: it names the frame as it always has,
+            // and with `injectByDocument` on, the document that asked.
+            await injectScriptlets(sender.tab.id, sender.frameId || 0, scriptletsToRun,
+              declined || isFeatureEnabled('injectByDocument') ? senderDocumentId(sender) : null);
+          }
         }
       }
 
+      // §5.11 (A2f) — flag `singleCssInjection`. Reported only under the
+      // flag, so with it off the content script injects its own sheet exactly
+      // as before.
+      //
+      // When the insertion for this document is still out, its answer is
+      // waited for (`earlyCssAnswered`). Everything else this handler needs
+      // is in memory for most frames, so without the wait it would usually
+      // say "not applied" a moment before the sheet landed, send the sheet,
+      // and have the content script add the second copy the flag is there to
+      // remove. The insertion was started at the commit, before this request;
+      // the wait runs beside the work above, not after it.
+      //
+      // Not when the reply carries scriptlets. Those are the reason a page
+      // wants this reply early, and insertCSS is answered only once the page's
+      // main thread has taken it: holding them for the sheet's sake would let
+      // the page's own scripts run first, which is what handing them over in
+      // the reply is there to prevent. Such a reply says what is true when it
+      // is ready, and where that is "not applied" the frame gets the sheet
+      // twice.
+      let earlyCssApplied = null;
+      if (isFeatureEnabled('singleCssInjection')) {
+        const documentId = senderDocumentId(sender);
+        const out = documentId === null ? undefined : earlyCssPending.get(documentId);
+        if (out && handedOver !== '') {
+          earlyCssReplies.notHeld += 1;
+        } else if (out) {
+          earlyCssReplies.waited += 1;
+          if (!(await earlyCssAnswered(out))) earlyCssReplies.gaveUp += 1;
+        }
+        earlyCssApplied = isEarlyCssApplied(documentId);
+        if (earlyCssApplied) earlyCssReplies.applied += 1;
+        else earlyCssReplies.notApplied += 1;
+      }
+
+      // This reply goes to every frame of every page, so it holds what the
+      // content script reads and nothing else (`main` in content-main.js and
+      // `resolvePageRules`; tests/sw-harness/sw-init-reply.test.mjs keeps the
+      // two in step). It used to carry `settings`, `networkStatsAvailable`
+      // and a `sanitizedUrl` that cost a WASM call per frame, none of which
+      // was read there.
+      // `declarativeStyleRules` — with the document's sheet confirmed in, and
+      // its translated `:style()` rules in it, the procedural rules travel
+      // without them; otherwise all of them, as always (`rulesForDocument`).
+      const engineRules = rulesForDocument(cosmeticBundle, senderDocumentId(sender), earlyCssApplied);
       let responseData = {
         isAllowed,
-        networkStatsAvailable, // §4.25 — false in packed builds (no onRuleMatchedDebug)
-        settings,
-        cosmeticRules: cosmeticBundle.rules,
-        cssText: cosmeticBundle.cssText || '',
-        genericProceduralRules: shouldSkipGenericCosmeticForHostname(hostname, cachedGenericCosmeticExcludedDomains)
-          ? []
-          : cachedGenericProceduralRules,
+        cosmeticRules: engineRules.rules,
       };
-
-      // §5.11 (A2f) — flag `singleCssInjection`. Present only under the flag,
-      // so with it off the reply is byte-for-byte what it was and the content
-      // script injects its own pair exactly as before.
-      if (isFeatureEnabled('singleCssInjection')) {
-        responseData.earlyCssApplied =
-          isEarlyCssApplied(sender.tab?.id, sender.frameId || 0, sender.url);
+      // The content script adds this sheet only when the early one did not
+      // apply. When it did, the same CSS is already in the frame, and the
+      // sheet (6 KB for a host with no rules of its own) does not travel to be
+      // dropped on arrival.
+      if (earlyCssApplied !== true) {
+        responseData.cssText = cosmeticBundle.cssText || '';
+      }
+      responseData.genericProceduralRules =
+        shouldSkipGenericCosmeticForHostname(hostname, cachedGenericCosmeticExcludedDomains)
+          ? []
+          : cachedGenericProceduralRules;
+      if (earlyCssApplied !== null) {
+        responseData.earlyCssApplied = earlyCssApplied;
+      }
+      // `attributeHides` — the name this document's engine hides by. Told
+      // only from the record of this document's own token insertion, which
+      // is made when Chrome has fulfilled it: the rule that answers to the
+      // name is then in the document, whatever became of the sheet. Every
+      // other reply says nothing, and the engine then hides with an inline
+      // style as it always has.
+      if (isFeatureEnabled('attributeHides')) {
+        const hideToken = hideTokenOf(senderDocumentId(sender));
+        if (hideToken !== null) {
+          responseData.hideToken = hideToken;
+          hideTokenCounts.told += 1;
+        }
       }
 
-      if (wasmReady && !isAllowed && cosmeticBundle.cosmeticRulesBinary) {
+      // Present only under the flag, so with it off the reply is byte-for-byte
+      // what it was. Always a string: empty means "nothing to run here".
+      if (docStart) {
+        responseData.scriptlets = handedOver;
+      }
+
+      if (wasmReady && !isAllowed && engineRules.cosmeticRulesBinary) {
         try {
           // Base64, not the raw Uint8Array: runtime messages are JSON-
           // serialized, so a typed array reaches the content script as a plain
           // object with no `.buffer` and the decode throws. `cosmeticRules` is
           // deliberately left in place as the fallback.
           responseData.cosmeticRulesBinary =
-            encodeBinaryRules(cosmeticBundle.cosmeticRulesBinary);
-
-          // Also provide a sanitized URL for privacy reporting/cleanup.
-          // `urlSanitizer` is initialized alongside WASM readiness, so if
-          // it is missing we skip sanitization rather than reconstructing
-          // the AC per call (the standalone fn has been removed).
-          if (sender.tab?.url && urlSanitizer) {
-            responseData.sanitizedUrl = urlSanitizer.sanitize(sender.tab.url);
-          }
+            encodeBinaryRules(engineRules.cosmeticRulesBinary);
         } catch (err) {
-          console.error('[Nullify] Rule serialization/sanitization failed:', err);
+          console.error('[Nullify] Rule serialization failed:', err);
         }
       }
 
@@ -5411,6 +7286,10 @@ async function handleMessage(message, sender) {
     case 'IS_SITE_ALLOWED': {
       return { allowed: isHostnameAllowedCached(normalizeHostname(payload.domain)) };
     }
+    case 'ARE_PUBLIC_SUFFIXES':
+      // Not in NEEDS_CRITICAL_CACHE: the table is part of this bundle, so a
+      // worker woken by the question answers it before anything is loaded.
+      return answerSuffixQuestion(payload, isPublicSuffix);
     case 'GET_USER_FILTERS':
       return { filters: (await getStorage(StorageKeys.USER_FILTERS)) || '' };
     case 'SET_USER_FILTERS': {
@@ -5522,6 +7401,48 @@ async function handleMessage(message, sender) {
       // "Update All" ignores each list's Expires window (§4.5, A2a).
       return await checkFilterListUpdates({ force: true });
     }
+    case 'SCRIPTLETS_UNDELIVERED': {
+      // `docStartScriptlets` — a content script got specs in its reply and no
+      // boot took them: the pair is not registered yet, an update cleared it,
+      // the frame's scheme is not http(s), or an injection failed. Inject the
+      // way the flag-off path does.
+      //
+      // The message is a trigger and nothing else. The frame is the sender's
+      // own (`sender.tab.id`/`frameId`), the hostname is derived from
+      // `sender.url` exactly as GET_INIT_DATA derives it, and the specs are
+      // recomputed here: nothing in the payload is run. With the flag off this
+      // same injection is what GET_INIT_DATA performs for any content script
+      // that asks, so a hostile renderer gains no capability it did not have.
+      //
+      // `payload.ran` is what the frame's boot says it had already run from
+      // tables. Those specs are left out, by their encoded form; the list can
+      // take specs away from the injection and can add nothing to it.
+      // Top-level documents only: a frame was injected when it asked, and has
+      // no relay whose delivery could have failed.
+      if (!sender.tab?.id || (sender.frameId || 0) !== 0 || !(await docStartHandsOver())) return { ok: false };
+      const ranEarly = earlyRunFromReport(payload);
+      // Not known what ran: inject nothing rather than run a spec twice.
+      if (ranEarly === null) return { ok: true };
+      const hostname = resolveRequestHostname(sender, payload?.hostname);
+      const [isAllowed, settings, scriptletRules] = await Promise.all([
+        isHostnameAllowedCached(hostname),
+        storedOrDefault(StorageKeys.SETTINGS, {}),
+        getScriptletRulesForPage(hostname),
+      ]);
+      if (isAllowed) return { ok: false };
+      // GET_INIT_DATA already counted this frame's unknown names; leaving them
+      // out here keeps the page bundle from reporting them a second time.
+      const scriptletsToRun = knownScriptletsOnly(
+        frameScriptlets({ hostname, settings, isTopFrame: (sender.frameId || 0) === 0, scriptletRules, countHeld: false }),
+        { count: false }
+      ).filter((spec) => !ranEarly.has(encodeScriptletSpec(spec)));
+      if (scriptletsToRun.length > 0) {
+        // Into the document that reported, and no other (`injectionTarget`).
+        await injectScriptlets(sender.tab.id, sender.frameId || 0, scriptletsToRun, senderDocumentId(sender));
+      }
+      return { ok: true };
+    }
+
     case 'REPORT_CONTENT_ERROR': {
       // Content-script init failures used to die in a bare `.catch(() => {})`.
       // Funnel them here so GET_ERROR_REPORT reflects a broken content side
@@ -5531,6 +7452,18 @@ async function handleMessage(message, sender) {
       reportError(`content:${host}`, new Error(detail));
       return { ok: true };
     }
+    case 'GET_SCRIPTLET_PATH_STATUS': {
+      // Read-only, for the options page: the flag as this worker sees it, and
+      // what `chrome.userScripts` answered when this worker asked.
+      const flag = docStartFlagState();
+      if (flag !== 'on') return { flag };
+      await getScriptletRegistration().settled();
+      // `capped`: what the compiles of this worker life left out at their
+      // bound. Absent when that is nothing, or when nothing was compiled.
+      const capped = (scriptletTableBound.lists ?? 0) + (scriptletTableBound.user ?? 0);
+      return { flag, ...getScriptletRegistration().tableStatus(), ...(capped > 0 ? { capped } : {}) };
+    }
+
     case 'GET_ERROR_REPORT': {
       // Return structured error report for diagnostics
       return {
@@ -5543,6 +7476,28 @@ async function handleMessage(message, sender) {
         // bundle's own miss counter, which had no consumer anywhere until now;
         // `refusedUntrusted` is what the trust gate dropped.
         scriptlets: scriptletDiagnosticsSnapshot(),
+        // Page replies under `singleCssInjection`, since this worker started:
+        // how many could say the early sheet was applied (only those save the
+        // frame a second copy), how many found the insertion still out and
+        // waited for it, how many of those gave up waiting, and how many found
+        // it out and were not held because they carried scriptlets.
+        earlyCss: { ...earlyCssReplies },
+        // What the early sheets of this worker life came to: insertions
+        // Chrome fulfilled and refused, and the bytes handed to it, for
+        // top-level documents and for every other frame; and how often the
+        // sheet's text had to be put together (`earlySheetText`). A browser
+        // run reads here how many frames a real page costs, and what each is
+        // handed.
+        earlySheets: {
+          top: { ...earlySheetsHandedOver.top },
+          other: { ...earlySheetsHandedOver.other },
+          joins: earlySheetJoins,
+        },
+        // `attributeHides` — insertions of a document's token rule that
+        // Chrome fulfilled and refused, and how many replies told a token.
+        // Those insertions name a document; `refused` is where a browser run
+        // sees whether Chrome takes that for every kind of frame.
+        hideTokens: { ...hideTokenCounts },
       };
     }
     case 'CLEAR_ERROR_REPORT': {
@@ -5551,6 +7506,8 @@ async function handleMessage(message, sender) {
       errorReport.lastError = null;
       scriptletDiagnostics.unknown.clear();
       scriptletDiagnostics.refusedUntrusted.clear();
+      scriptletDiagnostics.heldOnShieldHosts.clear();
+      scriptletInjectionsPastTheirDocument = 0;
       return { ok: true };
     }
     case 'CONTENT_BLOCKED': {
@@ -5591,16 +7548,23 @@ async function handleMessage(message, sender) {
       }
 
       // Broadcast to Logger
-      broadcastLoggerEvent({
+      publishLoggerEvent((timestamp) => ({
         type: 'cosmetic',
         action,
         hostname: payload?.hostname || sender.tab?.url || '',
         selector: typeof payload?.selector === 'string' ? payload.selector : '',
         count: increment,
-        timestamp: Date.now(),
-      });
+        timestamp,
+      }));
 
       return { ok: true };
+    }
+    case 'LOGGER_SUBSCRIBE':
+    case 'LOGGER_UNSUBSCRIBE': {
+      // `quietStats` — a logger page saying that it reads, or that it stops.
+      const id = payload?.id;
+      if (!isLoggerPageId(id)) return { error: `${type}: invalid id` };
+      return type === 'LOGGER_SUBSCRIBE' ? subscribeLogger(id) : unsubscribeLogger(id);
     }
     default:
       return { error: `Unknown message type: ${type}` };
@@ -5615,6 +7579,104 @@ async function handleMessage(message, sender) {
 // user and list selectors were still joined is a miss (rebuilt once) rather
 // than served until the lists next change.
 const PAGE_BUNDLE_FORMAT = 'user-css-apart';
+// `declarativeStyleRules` — a bundle built with the flag on holds `:style()`
+// rules as CSS text and not as procedural rules. It is another format, so
+// that a bundle built under one state of the flag is a miss under the other,
+// in memory and in the store, and is built again. With the flag off the name
+// is the one above, and what is stored is byte for byte what it was.
+const PAGE_BUNDLE_FORMAT_STYLE_CSS = 'user-css-apart+style-css';
+
+function pageBundleFormat() {
+  return isFeatureEnabled('declarativeStyleRules') ? PAGE_BUNDLE_FORMAT_STYLE_CSS : PAGE_BUNDLE_FORMAT;
+}
+
+// A bundle's page CSS for the early sheet, by the bundle's `sheet` object:
+// the text is built once per bundle in memory and is not stored.
+const pageSheetTexts = new WeakMap();
+
+/**
+ * The page's part of the early sheet. For a bundle with translated `:style()`
+ * rules: the lists' hides, then those rules, then the user's own CSS, which
+ * comes last so that it has the last word where two rules are otherwise
+ * equal. For any other bundle: its `cssText`, as always.
+ */
+function pageSheetCss(bundle) {
+  const sheet = bundle.sheet;
+  if (!sheet) return bundle.cssText;
+  let text = pageSheetTexts.get(sheet);
+  if (text === undefined) {
+    const listCss = bundle.cssText.slice(0, sheet.listCssLength);
+    const userCss = bundle.cssText.slice(sheet.listCssLength).replace(/^\n/, '');
+    text = [listCss, sheet.styleCss, userCss].filter(Boolean).join('\n');
+    pageSheetTexts.set(sheet, text);
+  }
+  return text;
+}
+
+/** The bundle the worker holds in memory for a hostname, when it was built for the flags as they are now. */
+function cachedPageBundle(hostname) {
+  const cached = domainRulesCache.get(hostname);
+  return cached && cached.format === pageBundleFormat() ? cached : undefined;
+}
+
+// Writes of page bundles that have been started and have not ended, each with
+// the pruning pass it may have started.
+const _pageBundleWrites = new Set();
+// A pruning pass is running. It reads the whole store, so there is one at a time.
+let _pageBundlePruning = false;
+// The first write to fail in this worker life has been reported.
+let _pageBundleWriteFailureReported = false;
+
+/**
+ * Store a page's bundle for the next worker life, and do not make the page
+ * wait for it. A lookup used to: with a slow store the commit that was first
+ * to look a host up issued its insertCSS only after the write, and the page's
+ * reply, which waits for that insertion, was held as long.
+ *
+ * Called in the same turn in which the lookup decides that its bundle may be
+ * kept, so the write's transaction is created before that of any clear that
+ * is asked for later (the end of a rebuild, a save of the user's filters).
+ * IndexedDB runs read-write transactions on one store in the order they were
+ * created: a row that is on its way when the store is cleared lands first and
+ * is cleared with the rest.
+ *
+ * The write says how many rows the store holds. A pruning pass has to read
+ * all of them to rank them, so it is not started for every new hostname: the
+ * store runs a batch past its cap, and one pass brings it back down; while
+ * one is running, a second write that finds the store over starts no other.
+ * Given the cap, the write also carries the uses recorded in memory to their
+ * rows once the store is past it, so that they do not wait for a pass this
+ * worker may not live to see.
+ *
+ * A write or a pass that fails costs the next worker life a recompile and
+ * nothing else. The first failure is reported; the rest would repeat it.
+ */
+function persistPageBundle(hostname, bundle) {
+  const write = (async () => {
+    const stored = await db.putPageBundle(hostname, bundle, activeRuleDataVersion, CONFIG.PAGE_BUNDLE_DB_MAX);
+    if (stored <= CONFIG.PAGE_BUNDLE_DB_MAX + CONFIG.PAGE_BUNDLE_DB_PRUNE_BATCH || _pageBundlePruning) return;
+    _pageBundlePruning = true;
+    try {
+      await db.prunePageBundles(CONFIG.PAGE_BUNDLE_DB_MAX);
+    } finally {
+      _pageBundlePruning = false;
+    }
+  })().catch((err) => {
+    if (_pageBundleWriteFailureReported) return;
+    _pageBundleWriteFailureReported = true;
+    reportError('pageBundle:persist', err);
+  }).finally(() => {
+    _pageBundleWrites.delete(write);
+  });
+  // Kept, so that it is not a promise nobody holds, and so that a test can
+  // wait for the store without sleeping (`whenPageBundleWritesSettled`).
+  _pageBundleWrites.add(write);
+}
+
+/** Resolves when no write of a page bundle, and no pruning pass one started, is still out. */
+async function whenPageBundleWritesSettled() {
+  while (_pageBundleWrites.size > 0) await Promise.all([..._pageBundleWrites]);
+}
 
 async function getCosmeticBundleForPage(hostname) {
   // Wait for critical caches if they aren't ready yet
@@ -5624,13 +7686,13 @@ async function getCosmeticBundleForPage(hostname) {
   }
 
   // Cache hit — onBeforeNavigate pre-warms this; GET_INIT_DATA reuses it.
-  const cached = domainRulesCache.get(hostname);
+  const cached = cachedPageBundle(hostname);
   if (cached) return cached;
 
   const persistedBundle = normalizeStoredBundle(
     await db.getPageBundle(hostname, activeRuleDataVersion)
   );
-  if (persistedBundle?.format === PAGE_BUNDLE_FORMAT) {
+  if (persistedBundle?.format === pageBundleFormat()) {
     setCachedDomainRules(hostname, persistedBundle);
     return persistedBundle;
   }
@@ -5683,7 +7745,7 @@ async function getCosmeticBundleForPage(hostname) {
       }
     }
 
-    const userRules = await getStorageOrDefault(StorageKeys.USER_COSMETIC_RULES, {});
+    const userRules = await storedOrDefault(StorageKeys.USER_COSMETIC_RULES, {});
     const userGeneric = userRules.generic || [];
     const userExceptions = new Set([...(userRules.genericExceptions || []), ...domainExceptions]);
     const userDomainSelectors = [];
@@ -5718,7 +7780,10 @@ async function getCosmeticBundleForPage(hostname) {
     // gates and exception suppression; user procedural selectors stay with the
     // lists', since each plan is its own rule.
     const exceptions = [...userExceptions];
-    const format = PAGE_BUNDLE_FORMAT;
+    // Read once: the format a bundle names and what it holds come from the
+    // same answer, whatever the flags are by the time it is stored.
+    const styleRulesAsCss = isFeatureEnabled('declarativeStyleRules');
+    const format = styleRulesAsCss ? PAGE_BUNDLE_FORMAT_STYLE_CSS : PAGE_BUNDLE_FORMAT;
     const userSelectors = [...userGeneric, ...userDomainSelectors].filter((sel) => typeof sel === 'string');
     // Generic selectors that some site excepts are not in the shared generic
     // sheet (publishGenericCosmetics); they are applied here, per page, so
@@ -5727,16 +7792,48 @@ async function getCosmeticBundleForPage(hostname) {
     const pageGeneric = shouldSkipGenericCosmeticForHostname(hostname, cachedGenericCosmeticExcludedDomains)
       ? []
       : cachedGenericExceptionProne;
+    const pageSelectors = domainSpecific.concat(userSelectors.filter((sel) => isProceduralSelector(sel)));
+    // `declarativeStyleRules` — `selector:style(declarations)` with a plain
+    // selector is a CSS rule, and is written as one: one rule each, each
+    // self-contained, so that it costs no other rule anything if a browser
+    // cannot parse it (./style-rules.js). The page's exceptions are applied
+    // first, by the builder's own rule (the exact string): an excepted rule
+    // is not translated, and the builder deals with it as before.
+    const styled = styleRulesAsCss
+      ? splitStyleRules(pageSelectors, exceptions, isSafeCssSelector)
+      : { rest: pageSelectors, css: '' };
+    // The bundle as it always was: every rule in the form the engine applies.
+    // This is what a document is sent when the worker cannot say that its
+    // early sheet is in.
     const bundle = buildPageBundle({
       generic: pageGeneric,
-      domainSpecific: domainSpecific.concat(userSelectors.filter((sel) => isProceduralSelector(sel))),
+      domainSpecific: pageSelectors,
       exceptions,
     });
     const userCss = userSelectors.filter((sel) => !isProceduralSelector(sel));
     const userCssText = userCss.length
       ? buildPageBundle({ generic: [], domainSpecific: userCss, exceptions }, 1).cssText
       : '';
-    return { ...bundle, cssText: [bundle.cssText, userCssText].filter(Boolean).join('\n'), format };
+    const pageBundle = { ...bundle, cssText: [bundle.cssText, userCssText].filter(Boolean).join('\n'), format };
+    if (styled.css !== '') {
+      // And, beside it, the other form of the same rules: the translated ones
+      // as text for the early sheet, and the procedural rules without them,
+      // for a document whose sheet is known to hold that text. Two forms, so
+      // that a translated rule is only ever CSS in the user-origin sheet: in
+      // the sheet the content script adds as a fallback it would be an author
+      // rule a page can read and outrank, where the engine's inline style,
+      // which is what the first form gives it, is neither.
+      const withoutStyled = buildPageBundle({ generic: pageGeneric, domainSpecific: styled.rest, exceptions });
+      pageBundle.sheet = {
+        styleCss: styled.css,
+        // Where the lists' CSS ends in `cssText`: the translated rules go
+        // after it and before the user's own (`pageSheetCss`).
+        listCssLength: bundle.cssText.length,
+        rules: withoutStyled.rules,
+        cosmeticRulesBinary: withoutStyled.cosmeticRulesBinary,
+      };
+    }
+    return pageBundle;
   })();
 
   _inFlightRules.set(hostname, promise);
@@ -5756,9 +7853,10 @@ async function getCosmeticBundleForPage(hostname) {
       // rebuild's `domainRulesCache.clear()` has already run by then, so an
       // ungated write reseeds the memory cache the rebuild just emptied.
       setCachedDomainRules(hostname, bundle);
-      await db.putPageBundle(hostname, bundle, activeRuleDataVersion)
-        .then(() => db.prunePageBundles(CONFIG.PAGE_BUNDLE_DB_MAX))
-        .catch(() => {});
+      // The page has its bundle. The store is for the next worker life, and
+      // nothing here waits for it: the write is started, and answers for
+      // itself (`persistPageBundle`).
+      persistPageBundle(hostname, bundle);
     }
     return bundle;
   } finally {
@@ -5791,8 +7889,52 @@ function isScriptletExcludedForHostname(rule, hostname) {
   return excluded.some((domain) => domainCoversHostname(domain, hostname));
 }
 
+/**
+ * Whether the active index holds a scriptlet with no domain, which runs on
+ * every host. The store is asked once per index, not once per frame: the
+ * answer is kept until something starts to write the store again.
+ *
+ * Resolves true whenever it cannot vouch for a "no": the store is being
+ * written, the read failed, or a writer started while the read was out. True
+ * only costs the lookup that was always made; a wrong false drops a rule.
+ *
+ * @returns {Promise<boolean>}
+ */
+async function indexHasGenericScriptlets() {
+  if (_scriptletStoreWriters > 0) return true;
+  let probe = _genericScriptletProbe;
+  if (!probe) {
+    probe = { answer: null };
+    const asked = probe;
+    probe.answer = db.hasGenericScriptletRules().catch(() => {
+      if (_genericScriptletProbe === asked) _genericScriptletProbe = null;
+      return true;
+    });
+    _genericScriptletProbe = probe;
+  }
+  const answer = await probe.answer;
+  // A writer that started meanwhile dropped this probe: its answer is about
+  // an index that is being replaced, or has been.
+  return _genericScriptletProbe === probe ? answer : true;
+}
+
+/**
+ * Whether the host filter holds any key `db.getScriptletRules` reads for this
+ * hostname, the empty key aside: the host and its parents up to the registrable
+ * domain (or the host alone when it is itself a public suffix), and its entity
+ * keys (`google.*`). Every domain a scriptlet is filed under is in the filter
+ * (`rebuildActiveRuleIndexFromStoredSources`, `ingestLegacyRules`), so a "no"
+ * here means the store has no row under any of them.
+ */
+function filterHoldsScriptletKeyFor(hostname) {
+  for (const domain of lookupDomains(hostname)) {
+    if (bloom.has(domain)) return true;
+  }
+  return entityKeys(hostname).some((key) => bloom.has(key));
+}
+
 async function getScriptletRulesForPage(hostname) {
-  const userScriptlets = await getStorageOrDefault(StorageKeys.USER_SCRIPTLET_RULES, []);
+  const userScriptlets = await storedOrDefault(StorageKeys.USER_SCRIPTLET_RULES, []);
   // §5.25 — the trust gate runs here, before a single spec can be handed to
   // `injectScriptlets`. User filters can never invoke a trust-gated scriptlet,
   // whichever path wrote them (the options textarea or the element picker's
@@ -5805,20 +7947,14 @@ async function getScriptletRulesForPage(hostname) {
 
   if (!bloom) return activeUserScriptlets;
 
-  // Entity keys (`google.*`) are stored under exactly those strings; neither
-  // bloom walk below visits them (S1).
-  const mightHaveRules = entityKeys(hostname).some((key) => bloom.has(key)) || (wasmReady
-    ? bloom.check_hostname(hostname)
-    : (bloom.has('') || (() => {
-        let d = hostname;
-        while (d) {
-          if (bloom.has(d)) return true;
-          const dotIdx = d.indexOf('.');
-          if (dotIdx === -1) break;
-          d = d.slice(dotIdx + 1);
-        }
-        return false;
-      })()));
+  // Is there anything in the store for this host? This is asked for every
+  // frame of every site, and a yes costs an IndexedDB transaction the reply
+  // waits for. The filter's empty key cannot answer it: the index puts that
+  // key in whenever a generic *cosmetic* selector exists, which is always, so
+  // `check_hostname` (true on the empty key) said yes to every host there is.
+  // The filter is asked for the host's own keys instead, and the store, once
+  // per index, whether it holds a scriptlet that has no domain.
+  const mightHaveRules = filterHoldsScriptletKeyFor(hostname) || await indexHasGenericScriptlets();
 
   if (!mightHaveRules) return activeUserScriptlets;
   const dbRules = filterTrustedScriptlets(
@@ -5880,44 +8016,289 @@ function isHostnameAllowedCached(hostname) {
 //   - the record is made only in the FULFILLED branch of the insertCSS (the
 //     production call swallows rejections, and Chrome rejects for a removed
 //     frame, a closed tab or a restricted page);
-//   - it is keyed per frame, because the content script runs in every frame
-//     and GET_INIT_DATA answers sub-frames;
-//   - it stores the document URL it was made for, and GET_INIT_DATA matches
-//     it against `sender.url`. A document_start content script can ask before
-//     the worker has processed that frame's `onCommitted`: both wake the
-//     worker, and the order is not guaranteed. So a bare boolean could hand a
-//     new document the previous one's `true`, whose sheet died with it.
+//   - it is kept per document, under the `documentId` Chrome gives both the
+//     commit and the sender of a message (since 106; the floor is 130). Tab,
+//     frame and URL do not name a document: a reload is the same three, a
+//     document_start content script can ask before the worker has seen its
+//     frame's commit, and an insertion can be answered after its frame has
+//     moved on. A mark made for one document must never answer for another,
+//     whose own insertion may yet fail. A prerendered page changes its frame
+//     id when it is shown and keeps its document id, as does a page that
+//     comes back from the back/forward cache, sheet included;
+//   - a commit or a sender that names no document gets no record and no
+//     "applied": the answer is then `false`, never a guess.
 // Every failure mode above resolves to `false`, i.e. one duplicated sheet in
 // that frame, which is exactly what shipped before this flag.
 // ---------------------------------------------------------------------------
 const MAX_EARLY_CSS_FRAMES = 200;
-const earlyCssFrames = new Map(); // `${tabId}:${frameId}` -> document URL
+// documentId -> { tabId, styleCss }, for every document whose user-origin
+// sheet has landed. `styleCss` is the text of the translated `:style()` rules
+// that sheet carried (`declarativeStyleRules`), or null when it carried none.
+const earlyCssDocuments = new Map();
 
-const earlyCssKey = (tabId, frameId) => `${tabId}:${frameId}`;
-
-function markEarlyCssApplied(tabId, frameId, urlStr) {
-  const key = earlyCssKey(tabId, frameId);
-  // Bounded: a page that opens frames without end must not grow this map.
-  // Evicting a live record only ever costs a duplicated sheet.
-  if (!earlyCssFrames.has(key) && earlyCssFrames.size >= MAX_EARLY_CSS_FRAMES) {
-    earlyCssFrames.delete(earlyCssFrames.keys().next().value);
-  }
-  earlyCssFrames.set(key, urlStr);
+/** `details.documentId` of a navigation event, or null when there is none. */
+function navigationDocumentId(details) {
+  return typeof details?.documentId === 'string' && details.documentId !== '' ? details.documentId : null;
 }
 
-function isEarlyCssApplied(tabId, frameId, urlStr) {
-  return typeof urlStr === 'string' &&
-    earlyCssFrames.get(earlyCssKey(tabId, frameId)) === urlStr;
+function markEarlyCssApplied(tabId, documentId, styleCss = null) {
+  if (documentId === null) return;
+  // Bounded: a page that opens frames without end must not grow this map.
+  // Evicting a live record only ever costs a duplicated sheet.
+  if (!earlyCssDocuments.has(documentId) && earlyCssDocuments.size >= MAX_EARLY_CSS_FRAMES) {
+    earlyCssDocuments.delete(earlyCssDocuments.keys().next().value);
+  }
+  earlyCssDocuments.set(documentId, { tabId, styleCss });
+}
+
+/**
+ * The rules to send a document for `bundle`: the set without the translated
+ * `:style()` rules when the document's own sheet is known to hold exactly
+ * those rules as CSS, and the whole set, in the engine's form, in every other
+ * case. "Known" is the record of the insertion that was fulfilled for this
+ * document, and the text that insertion carried: a flag that changed or an
+ * index that was rebuilt between the commit and the request makes the two
+ * differ, and the document is then sent everything. Sent everything when its
+ * sheet does hold the rules, a rule is applied twice, which is harmless;
+ * sent the short set when it does not, a rule would be lost.
+ */
+function rulesForDocument(bundle, documentId, earlyCssApplied) {
+  const sheet = bundle.sheet;
+  if (!sheet || earlyCssApplied !== true || documentId === null) return bundle;
+  return earlyCssDocuments.get(documentId)?.styleCss === sheet.styleCss ? sheet : bundle;
+}
+
+function isEarlyCssApplied(documentId) {
+  return documentId !== null && earlyCssDocuments.has(documentId);
+}
+
+// `attributeHides` — documentId -> { tabId, token }, for every document whose
+// token rule was inserted and the insertion fulfilled (see `injectEarlyCss`).
+// Bounded like the record of sheets; losing an entry costs that document's
+// engine the token, and it then hides with an inline style.
+const hideTokens = new Map();
+// For GET_ERROR_REPORT: insertions of a token's rule that Chrome fulfilled and
+// refused, and replies that told a document its token.
+const hideTokenCounts = { inserted: 0, refused: 0, told: 0 };
+
+/** The attribute name whose rule is in this document, or null. */
+function hideTokenOf(documentId) {
+  return (documentId === null ? undefined : hideTokens.get(documentId))?.token ?? null;
+}
+
+function recordHideToken(tabId, documentId, token) {
+  if (!hideTokens.has(documentId) && hideTokens.size >= MAX_EARLY_CSS_FRAMES) {
+    hideTokens.delete(hideTokens.keys().next().value);
+  }
+  hideTokens.set(documentId, { tabId, token });
 }
 
 function clearEarlyCssForTab(tabId) {
-  const prefix = `${tabId}:`;
-  for (const key of earlyCssFrames.keys()) {
-    if (key.startsWith(prefix)) earlyCssFrames.delete(key);
+  for (const [documentId, record] of earlyCssDocuments) {
+    if (record.tabId === tabId) earlyCssDocuments.delete(documentId);
+  }
+  for (const [documentId, record] of hideTokens) {
+    if (record.tabId === tabId) hideTokens.delete(documentId);
+  }
+  // Insertions that are still out for the tab: nobody will ask about them.
+  for (const [documentId, pending] of earlyCssPending) {
+    if (pending.tabId === tabId) earlyCssPending.delete(documentId);
   }
 }
 
-async function performEarlyInjection(tabId, frameId, urlStr) {
+// An early injection that has been started for a document and not answered
+// yet: documentId -> { tabId, answered: Promise<void> }. From the first
+// statement of `performEarlyInjection` (which the commit handler reaches
+// before it yields) until the insertCSS has been answered either way, or the
+// injection turned out to have nothing to insert, or failed before it got
+// that far.
+const earlyCssPending = new Map();
+
+// What GET_INIT_DATA told pages about their early sheet (see GET_ERROR_REPORT).
+const earlyCssReplies = { applied: 0, notApplied: 0, waited: 0, gaveUp: 0, notHeld: 0 };
+
+/**
+ * Wait for an early injection that is out (an entry of `earlyCssPending`), so
+ * that `isEarlyCssApplied` is asked after it has been answered.
+ *
+ * The caller looks the entry up by the document that is asking. A request
+ * that reaches the worker before its document's commit finds none and is not
+ * held, as before; it is told "not applied" and adds its own sheet.
+ *
+ * The wait is bounded. An insertCSS that is never answered must not keep a
+ * page from its rules: after EARLY_CSS_REPLY_WAIT_MS the reply goes out as
+ * "not applied", which costs that frame a second copy of the sheet and
+ * nothing else.
+ *
+ * @returns {Promise<boolean>} false when the wait was given up
+ */
+async function earlyCssAnswered(pending) {
+  let timer = null;
+  const gaveUp = new Promise((resolve) => {
+    timer = setTimeout(() => resolve(false), CONFIG.EARLY_CSS_REPLY_WAIT_MS);
+    // Node (test harness) only, as for the stall timer above.
+    timer?.unref?.();
+  });
+  const answered = await Promise.race([pending.answered.then(() => true), gaveUp]);
+  clearTimeout(timer);
+  return answered;
+}
+
+// ---------------------------------------------------------------------------
+// The early sheet's text.
+//
+// A frame's sheet is the shared generic sheet, a line break, and the page's
+// own CSS. The shared sheet is the same string from frame to frame (221 KB
+// with the shipped lists), and the page's CSS is the same text for every host
+// the lists have no rules of their own for. Joining the two anew for each
+// frame copied those 221 KB each time: most of the worker's time for a frame,
+// and nearly all of what it allocated.
+//
+// The joined text is kept for the last few page texts and handed over again
+// when both parts are equal. What `insertCSS` is given is the same text, in
+// the same one call, at the same moment. A shared sheet that has been rebuilt
+// differs from every kept one, so nothing stale can be handed over; at most
+// EARLY_SHEET_TEXTS_KEPT joined texts are held.
+// ---------------------------------------------------------------------------
+const EARLY_SHEET_TEXTS_KEPT = 4;
+// [{ shared, page, text, bytes }], the one used longest ago first.
+const earlySheetTexts = [];
+let earlySheetJoins = 0;
+// The shared sheet's size in bytes, measured once per sheet and not per frame.
+let sharedSheetMeasured = { text: null, bytes: 0 };
+
+function sharedSheetBytes(shared) {
+  if (sharedSheetMeasured.text !== shared) sharedSheetMeasured = { text: shared, bytes: utf8ByteLength(shared) };
+  return sharedSheetMeasured.bytes;
+}
+
+/**
+ * The text of a frame's early sheet and its size: `shared` (the generic
+ * sheet, or null where generic hiding is off), a line break, `page` (the
+ * page's CSS, possibly empty). With only one of the two it is that one, as it
+ * stands.
+ *
+ * @returns {{text: string, bytes: number}}
+ */
+function earlySheetText(shared, page) {
+  if (!shared) return { text: page || '', bytes: page ? utf8ByteLength(page) : 0 };
+  if (!page) return { text: shared, bytes: sharedSheetBytes(shared) };
+  for (let i = earlySheetTexts.length - 1; i >= 0; i--) {
+    const kept = earlySheetTexts[i];
+    if (kept.shared !== shared || kept.page !== page) continue;
+    // Equal text can be another string (the sheet read again from storage, a
+    // second host's copy of the same page CSS). Kept as the one that was just
+    // compared, so that the next comparison is of one string with itself.
+    kept.shared = shared;
+    kept.page = page;
+    if (i !== earlySheetTexts.length - 1) {
+      earlySheetTexts.splice(i, 1);
+      earlySheetTexts.push(kept);
+    }
+    return kept;
+  }
+  earlySheetJoins += 1;
+  const joined = { shared, page, text: `${shared}\n${page}`, bytes: sharedSheetBytes(shared) + 1 + utf8ByteLength(page) };
+  earlySheetTexts.push(joined);
+  if (earlySheetTexts.length > EARLY_SHEET_TEXTS_KEPT) earlySheetTexts.shift();
+  return joined;
+}
+
+// Insertions of this worker life, for GET_ERROR_REPORT: see there.
+const earlySheetsHandedOver = {
+  top: { inserted: 0, refused: 0, bytes: 0 },
+  other: { inserted: 0, refused: 0, bytes: 0 },
+};
+
+// ---------------------------------------------------------------------------
+// `attributeHides` — hiding by an attribute instead of an inline style.
+//
+// The procedural engine hides an element by writing `display: none
+// !important` onto it. The page can read that (`getAttribute('style')`, a
+// `style` mutation record) and take it off again, after which the engine
+// never looks at the element a second time. With the flag on the engine sets
+// an attribute instead, and the rule that hides whatever carries it is where
+// a page can neither read nor override it: a user-origin sheet of its own,
+// inserted below beside the early sheet.
+//
+// Its own insertion, and not a line of the early sheet, for two reasons. The
+// early sheet is text the worker did not write; a rule at its end is only a
+// rule if everything before it ended where it should, and "inserted" says
+// nothing about that. And the early sheet stays the same text from frame to
+// frame, which is what lets it be kept (`earlySheetText`).
+//
+// The attribute's name is drawn here, once per document, and is only ever
+// given to the document whose token insertion Chrome fulfilled (see
+// GET_INIT_DATA): a name with no rule behind it would hide nothing. It is not a secret, since
+// a page can read it off any element the engine has hidden. What it buys is
+// that no two documents share one, so there is no name to probe for.
+// ---------------------------------------------------------------------------
+const HIDE_TOKEN_FIRST = 'abcdefghijklmnopqrstuvwxyz';
+const HIDE_TOKEN_SECOND = '0123456789';
+const HIDE_TOKEN_REST = HIDE_TOKEN_FIRST + HIDE_TOKEN_SECOND;
+
+/**
+ * Ten characters, `[a-z][0-9][a-z0-9]{8}`. A letter first, so that it is an
+ * attribute name and a CSS identifier as it stands. A digit second, so that it
+ * can never spell an attribute a browser acts on (`spellcheck`, `onkeypress`):
+ * none of those has a digit there.
+ */
+function drawHideToken() {
+  const random = crypto.getRandomValues(new Uint8Array(10));
+  let token = HIDE_TOKEN_FIRST[random[0] % HIDE_TOKEN_FIRST.length]
+    + HIDE_TOKEN_SECOND[random[1] % HIDE_TOKEN_SECOND.length];
+  for (let i = 2; i < random.length; i++) token += HIDE_TOKEN_REST[random[i] % HIDE_TOKEN_REST.length];
+  return token;
+}
+
+// The last step of a rule that acts on its element and hides nothing.
+const PROCEDURAL_STEPS_THAT_DO_NOT_HIDE = new Set(['remove', 'remove-attr', 'remove-class', 'style']);
+
+/**
+ * Can this procedural rule make the engine hide an element? Every rule can,
+ * except one that ends by taking something away or restyling (the engine's
+ * `ACTION_OPS`, and `:style()`, after which it does not hide). In doubt the
+ * answer is yes: a token nobody uses costs forty bytes of sheet.
+ */
+function proceduralRuleCanHide(rule) {
+  const plan = Array.isArray(rule?.plan) ? rule.plan : null;
+  const last = plan?.[plan.length - 1];
+  return !(last?.type === 'op' && PROCEDURAL_STEPS_THAT_DO_NOT_HIDE.has(String(last.op).toLowerCase()));
+}
+
+/** Will the engine of a frame on `hostname`, given `bundle`, have anything to hide? */
+function frameHidesProcedurally(hostname, bundle) {
+  if ((bundle.rules?.domainSpecific || []).some(proceduralRuleCanHide)) return true;
+  // The generic procedural rules travel in the reply under the same condition.
+  return !shouldSkipGenericCosmeticForHostname(hostname, cachedGenericCosmeticExcludedDomains)
+    && cachedGenericProceduralRules.some(proceduralRuleCanHide);
+}
+
+async function performEarlyInjection(tabId, frameId, urlStr, documentId = null, frameType = undefined) {
+  if (documentId === null) {
+    // No document to speak for: inserted all the same, recorded for no one.
+    await injectEarlyCss(tabId, frameId, urlStr, null, frameType);
+    return;
+  }
+  let answer;
+  const pending = { tabId, answered: new Promise((resolve) => { answer = resolve; }) };
+  // Bounded like the record of applied sheets. Dropping an entry only means
+  // a reply is not held for it.
+  if (!earlyCssPending.has(documentId) && earlyCssPending.size >= MAX_EARLY_CSS_FRAMES) {
+    earlyCssPending.delete(earlyCssPending.keys().next().value);
+  }
+  earlyCssPending.set(documentId, pending);
+  try {
+    await injectEarlyCss(tabId, frameId, urlStr, documentId, frameType);
+  } finally {
+    // The same document can commit again (a back/forward-cache restore): a
+    // later injection's entry is not this one's to remove.
+    if (earlyCssPending.get(documentId) === pending) earlyCssPending.delete(documentId);
+    answer();
+  }
+}
+
+async function injectEarlyCss(tabId, frameId, urlStr, documentId, frameType) {
   if (!urlStr?.startsWith('http')) return;
   let url;
   try {
@@ -5938,7 +8319,7 @@ async function performEarlyInjection(tabId, frameId, urlStr) {
   // §5.5 — no setCachedDomainRules here. getCosmeticBundleForPage caches the
   // bundle itself, gated on the rebuild generation; re-seeding it from out
   // here overrode that gate and kept exactly the bundles it had refused.
-  let bundle = domainRulesCache.get(hostname);
+  let bundle = cachedPageBundle(hostname);
   if (!bundle) {
     bundle = await getCosmeticBundleForPage(hostname);
   }
@@ -5947,26 +8328,69 @@ async function performEarlyInjection(tabId, frameId, urlStr) {
   // the bundle was being built.
   if (isHostnameAllowedCached(hostname)) return;
 
-  const cssText = [
+  const sheet = earlySheetText(
     shouldSkipGenericCosmeticForHostname(hostname, cachedGenericCosmeticExcludedDomains) ? null : cachedGenericCss,
-    bundle.cssText,
-  ].filter(Boolean).join('\n');
+    pageSheetCss(bundle)
+  );
+  // `declarativeStyleRules` — which translated rules this sheet carries, for
+  // the record: the reply follows what is in the document's sheet, not what
+  // the flag or the index have become since.
+  const styleCss = bundle.sheet ? bundle.sheet.styleCss : null;
+  const cssText = sheet.text;
 
+  // `attributeHides` — the attribute this document's engine will hide by.
+  // Only for a document that can be named, and only where the engine has
+  // something to hide: every other frame costs what it always cost. A
+  // document that commits a second time (it came back from the back/forward
+  // cache, or was prerendered and is now shown) keeps the token it has: its
+  // engine was told that one, and is not asked again.
+  const hideToken = documentId !== null && isFeatureEnabled('attributeHides') && frameHidesProcedurally(hostname, bundle)
+    ? (hideTokenOf(documentId) ?? drawHideToken())
+    : null;
+
+  let sheetInsertion = null;
   if (cssText) {
+    // Told apart by what the commit says its frame is; a commit that does not
+    // say (before Chrome 106, and the tests' own) is the top when its frame is 0.
+    const handedOver = (frameType === undefined ? frameId === 0 : frameType === 'outermost_frame')
+      ? earlySheetsHandedOver.top
+      : earlySheetsHandedOver.other;
+    handedOver.bytes += sheet.bytes;
     // §5.11 — `.then(onFulfilled, onRejected)` rather than `.catch`: the
     // rejection stays swallowed exactly as before, but the record is made
     // only on the fulfilled path. An awaited `.catch(() => {})` resolves for
     // a failed injection too, and a record placed after it would report
     // `true` for a frame that has no CSS.
-    await chrome.scripting.insertCSS({
+    sheetInsertion = chrome.scripting.insertCSS({
       target: { tabId, frameIds: [frameId] },
       css: cssText,
       origin: 'USER',
     }).then(
-      () => { markEarlyCssApplied(tabId, frameId, urlStr); },
-      () => { }
+      () => { handedOver.inserted += 1; markEarlyCssApplied(tabId, documentId, styleCss); },
+      () => { handedOver.refused += 1; }
     );
   }
+  let tokenInsertion = null;
+  if (hideToken !== null) {
+    // The token's rule, alone, into the document by its id and not into the
+    // frame: the token is told to this document, and by frame "fulfilled"
+    // would mean the rule is in whatever document the frame shows by then.
+    // That Chrome refuses an insertion for a document that is gone is what
+    // its documentation says of `documentIds`; no browser run has shown it
+    // here, and `hideTokens.refused` in GET_ERROR_REPORT is where one would.
+    tokenInsertion = chrome.scripting.insertCSS({
+      target: { tabId, documentIds: [documentId] },
+      css: `[${hideToken}]{display:none!important}`,
+      origin: 'USER',
+    }).then(
+      () => { hideTokenCounts.inserted += 1; recordHideToken(tabId, documentId, hideToken); },
+      () => { hideTokenCounts.refused += 1; }
+    );
+  }
+  // Both are out before either is waited for. Without the flag there is one,
+  // awaited where it always was.
+  if (sheetInsertion) await sheetInsertion;
+  if (tokenInsertion) await tokenInsertion;
 }
 
 /**
@@ -5998,11 +8422,11 @@ async function handleBeforeNavigate(details) {
  */
 async function handleCommitted(details) {
   const frameId = details.frameId || 0;
-  // §5.11 — a commit means this frame is showing a NEW document, whose
-  // user-origin sheet does not exist yet. Drop the previous document's record
-  // before re-injecting so nothing can read it in between.
-  earlyCssFrames.delete(earlyCssKey(details.tabId, frameId));
-  await performEarlyInjection(details.tabId, frameId, details.url);
+  // `quietStats` — with this commit Chrome dropped the badge the tab had.
+  if (frameId === 0) forgetBadge(details.tabId);
+  // §5.11 — the record of an applied sheet is kept by document, so the one a
+  // frame showed before this commit cannot be taken for the new document's.
+  await performEarlyInjection(details.tabId, frameId, details.url, navigationDocumentId(details), details.frameType);
 }
 
 // Listener bodies route failures to reportError (§5.6): a persistent
@@ -6060,9 +8484,13 @@ export const __testHooks = {
   disallowSite,
   addAllowlistDomains,
   refreshMemoryCache,
+  setStorage,
+  storedOrDefault,
+  storedCopies,
   isAllowlistCacheTrusted: () => allowlistCacheTrusted,
   isHostnameAllowedCached,
   allowlistCoversHostname,
+  ruleLookupHostname,
   partitionAllowlistInput,
   // Scriptlet boot-key hardening (§4.24)
   seedBootKey,
@@ -6071,6 +8499,12 @@ export const __testHooks = {
   injectScriptlets,
   getScriptletRulesForPage,
   filterTrustedScriptlets,
+  mayRunScriptlet,
+  whenScriptletRegistrationSettled: () => getScriptletRegistration().settled(),
+  executeScriptlets,
+  docStartHandsOver,
+  getDocStartRecord: () => (docStartRecordKnown ? cachedDocStartRecord : undefined),
+  rebuildScriptletTables,
   TRUSTED_ONLY_SCRIPTLETS,
   TRUSTED_FILTER_LIST_IDS,
   SCRIPTLET_REGISTRY_KEY,
@@ -6092,12 +8526,34 @@ export const __testHooks = {
   clearInMemoryStatsForTest: () => { tabStats.clear(); totalBlockedToday = 0; },
   cancelPendingStatsPersistForTest: () => {
     if (_persistTimeout) { clearTimeout(_persistTimeout); _persistTimeout = null; }
+    if (_mirrorTimer) { clearTimeout(_mirrorTimer); _mirrorTimer = null; }
+    for (const timer of badgeTimers.values()) clearTimeout(timer);
+    badgeTimers.clear();
+    badgeDue.clear();
   },
+  // Readings a start takes once
+  startReadingsForTest: () => ({
+    wanted: startReadingsWanted, bloom: Boolean(bloomReadAtStart && 'data' in bloomReadAtStart),
+    dynamicRules: Boolean(dynamicRulesReadAtStart), writesOut: dynamicRuleWritesOut,
+  }),
+  // `quietStats`
+  loggerStateForTest: () => ({
+    known: loggerPagesKnown, pages: [...loggerPages], undecided: loggerUndecided,
+    questionOut: loggerQuestionOut, held: loggerHeld.length, rowsBuilt: loggerRowsBuilt,
+  }),
+  recordFlagsForTest: () => ({
+    seen: recordFlagsSeen && { ...recordFlagsSeen }, settled: { ...recordFlagSettled }, void: { ...recordVoid },
+    noted: recordFlagsNoted,
+  }),
+  badgeBelievedShownForTest: (tabId) => badgeTextShown.get(tabId),
   // Cosmetic index / navigation
   getCosmeticBundleForPage,
+  whenPageBundleWritesSettled,
   hasCachedDomainRules: (hostname) => domainRulesCache.has(hostname),
   buildPageBundle,
+  isSafeCssSelector,
   queueActiveIndexRebuild,
+  ingestLegacyRules,
   isActiveIndexRebuildInFlight,
   currentRebuildGeneration,
   isRuleIndexInterrupted,
@@ -6105,8 +8561,13 @@ export const __testHooks = {
   RULE_DATA_SCHEMA_VERSION,
   checkFilterListUpdates,
   getActiveRuleDataVersion: () => activeRuleDataVersion,
+  digestPackagedSources,
   performEarlyInjection,
-  earlyCssRecordCount: () => earlyCssFrames.size,
+  earlyCssRecordCount: () => earlyCssDocuments.size,
+  earlySheetJoinCount: () => earlySheetJoins,
+  earlySheetTextsKept: () => earlySheetTexts.length,
+  earlyCssPendingCount: () => earlyCssPending.size,
+  filterHolds: (key) => Boolean(bloom) && bloom.has(key) === true,
   MAX_EARLY_CSS_FRAMES,
   handleBeforeNavigate,
   handleCommitted,

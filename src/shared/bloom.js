@@ -32,6 +32,19 @@ export const MAX_BLOOM_BITS = 1 << 27;
  */
 export const MAX_BLOOM_HASHES = 255;
 
+/**
+ * The smallest filter built for an index, by either engine: 64 Kbit, 8 KB.
+ *
+ * Ten bits a key is the right density for the shipped lists (some 42,000 keys)
+ * and far too little room for a handful: a filter of a few hundred bits answers
+ * yes by accident for about one key in a hundred, and which keys those are
+ * changes with every key added. With this floor a small index (few lists
+ * enabled, or a test's) gives no accidental yes in practice. The WASM filter
+ * is given the same floor where the service worker constructs it; the Rust
+ * constructor has none.
+ */
+export const BLOOM_MIN_BITS = 64 * 1024;
+
 const DEFAULT_SIZE = 256 * 1024;
 const DEFAULT_HASHES = 4;
 
@@ -73,7 +86,7 @@ export class BloomFilter {
    * Uses ~10 bits per item for ~1% false positive rate.
    */
   static forCapacity(itemCount, hashes = 4) {
-    const size = Math.max(64 * 1024, Math.ceil(itemCount * 10 / 32) * 32);
+    const size = Math.max(BLOOM_MIN_BITS, Math.ceil(itemCount * 10 / 32) * 32);
     return new BloomFilter(size, hashes);
   }
 

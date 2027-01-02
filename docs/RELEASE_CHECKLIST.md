@@ -895,6 +895,32 @@ node scripts/serve-detectors.mjs   # loopback only; prints each page load's resu
       Function`, and `Object.getPrototypeOf((async () => {}).constructor) ===
       Function`. Note whether the thrown error's `stack` shows a
       `chrome-extension://` frame.
+- [ ] **An object edited on its way into a method.** The path language
+      behind `edit-inbound-object` (`src/shared/jsonpath.js`) was written
+      again for this release, from a description of its behaviour
+      (`tests/jsonpath-corpus/SPEC.md`), and has never run in a browser.
+      No flag stands in front of it. Add to My Filters
+      `detectors.localhost##+js(edit-inbound-object, JSON.stringify, 0, ..feed[?.adSlot])`,
+      reload the fixture, then in its console:
+  - [ ] `const o = { feed: [{ adSlot: { id: 7 }, id: 1 }, { id: 2 }] }; [JSON.stringify(o), o.feed.length]`
+        is `['{"feed":[{"id":2}]}', 2]`: the tile with the slot is gone
+        from what is serialized, and the caller's own object still has
+        both.
+  - [ ] `JSON.stringify({ feed: [{ id: 2 }], n: 1 })` is
+        `'{"feed":[{"id":2}],"n":1}'`, and `String(JSON.stringify)` reads as
+        native code.
+  - [ ] An object that leads back into itself still fails as it does
+        without the rule:
+        `const a = { feed: [{ adSlot: 1 }] }; a.self = a; try { JSON.stringify(a) } catch (e) { e.name }`
+        is `'TypeError'`, and it answers at once.
+  - [ ] The fixture's verdicts match the run without this line. Remove
+        the line.
+  - [ ] The one rule the lists ship for it. On dobreprogramy.pl the page
+        loads and its own content renders, and in its console
+        `[Object.keys({ context: { bidRequestId: 'x' }, a: 1 }), Object.keys({ a: 1 })]`
+        is `[[], ['a']]`
+        (`trusted-edit-inbound-object, Object.keys, 0, [?.context.bidRequestId].*`).
+        `GET_ERROR_REPORT` shows no new entry.
 - [ ] **Shield hosts.** With `www.youtube.com##+js(noeval-if, zzmarker)` and
       `www.youtube.com##+js(nowebrtc)` in My Filters, `eval('"zzmarker"')` on
       www.youtube.com returns `"zzmarker"` (held back), and from the options
